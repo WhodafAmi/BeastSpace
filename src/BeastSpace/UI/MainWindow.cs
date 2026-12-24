@@ -226,6 +226,13 @@ public sealed class MainWindow : Window
         });
     }
 
+    /// <summary>Ключ --start: то же, что кнопка «В очки», как только компьютер с очками найден.</summary>
+    public async void StartWhenReady()
+    {
+        for (int i = 0; i < 40 && (_busy || !_session.ReadyToStart); i++) await Task.Delay(500);
+        Run(() => _session.StartAsync(false));
+    }
+
     private async void Run(Func<Task> action)
     {
         if (_busy) return;
@@ -685,7 +692,7 @@ public sealed class MainWindow : Window
             Level("Заполнение подсветки", 1, 99, s.DutyCycle, VitureProtocol.SetDutyCycle, 0),
             Ui.Label("Меньшее заполнение делает движение чётче, но темнее.", 12, color: Ui.Muted)));
         panel.Children.Add(Ui.Section("Встроенный режим очков (когда BeastSpace не выводит картинку)",
-            Ui.Row("Видеорежим сейчас", Ui.Combo(VitureProtocol.VideoModes.Select(m => (m.Code, m.Name)), (byte)Math.Max(0, s.VideoMode), v => Run(() => g.SetAsync(VitureProtocol.SetNativeDisplayMode, v)))),
+            Ui.Row("Видеорежим сейчас", Ui.Combo(VitureProtocol.VideoModes.Select(m => (m.Code, m.Name)), (byte)Math.Max(0, s.VideoMode), v => Run(() => _session.SwitchVideoModeAsync(g, v)))),
             Ui.Row("Слежение очков", Ui.Combo([(0, "Выключено"), (1, "3DoF — закрепить картинку"), (2, "Плавное следование")], s.Dof, v => Run(() => g.SetAsync(VitureProtocol.SetDof, (byte)v)))),
             Level("Размер картинки", 0, 4, s.Size, VitureProtocol.SetSize, 0),
             Level("Расстояние", 1, 9, s.Distance, VitureProtocol.SetDistance, 0),

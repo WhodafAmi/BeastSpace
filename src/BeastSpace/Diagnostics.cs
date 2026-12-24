@@ -399,6 +399,44 @@ public static class Diagnostics
         return 0;
     }
 
+    /// <summary>
+    /// --glasses ФАЙЛ [коды режимов]: берёт очки с выбранного в настройках компьютера и пишет, что он о них сообщает.
+    /// Картинку не выводит и мониторы не создаёт; настройки программы не меняет, видеорежим очков возвращает.
+    /// </summary>
+    public static async Task<int> GlassesAsync(string file, string[] modes)
+    {
+        using var session = new Session(ConfigStore.Load(Session.ConfigPath));
+        var t = new StringBuilder();
+        void Note(string line) { t.AppendLine(line); Log.Info($"Очки: {line}"); File.WriteAllText(file, t.ToString()); }
+        string State() => session.Bridge?.State is { } s
+            ? $"очки 0x{s.ProductId:X4}, дисплей {s.Width}×{s.Height}@{s.Hz}, поколение {s.Generation}, датчики {(s.ImuRunning ? "идут" : "стоят")}{(s.Error.Length > 0 ? $", ошибка: {s.Error}" : "")}"
+            : "состояния нет";
+        try
+        {
+            await session.StartNetworkAsync();
+            await Task.Delay(5000);
+            await session.UseRemoteAsync(true);
+            for (int i = 0; i < 8; i++) { await Task.Delay(1000); await session.TickAsync(); }
+            Note($"Связь: {(session.Bridge is null ? "нет. " + session.BridgeError : "есть")}. {State()}");
+            if (session.Glasses is not { } g) return 1;
+            int original = await g.GetAsync(VitureProtocol.GetNativeDisplayMode);
+            Note($"Видеорежим 0x{original:X2}, свой режим {await g.GetAsync(VitureProtocol.GetNativeMode)}, DoF {await g.GetAsync(VitureProtocol.GetDof)}.");
+            int dof = await g.GetAsync(VitureProtocol.GetDof);
+            // Как при запуске вывода: встроенное слежение выключено.
+            if (modes.Length > 0) await g.SetAsync(VitureProtocol.SetDof, 0);
+            foreach (byte mode in modes.Select(m => Convert.ToByte(m, 16)))
+            {
+                await g.SetAsync(VitureProtocol.SetNativeDisplayMode, mode);
+                await Task.Delay(10_000);
+                Note($"Режим 0x{mode:X2} → читается 0x{await g.GetAsync(VitureProtocol.GetNativeDisplayMode):X2}. {State()}");
+            }
+            if (modes.Length > 0 && original > 0) await g.SetAsync(VitureProtocol.SetNativeDisplayMode, (byte)original);
+            if (modes.Length > 0 && dof >= 0) await g.SetAsync(VitureProtocol.SetDof, (byte)dof);
+            return 0;
+        }
+        catch (Exception e) when (e is InvalidOperationException or IOException) { Note($"Не вышло: {e.Message}"); return 1; }
+    }
+
     /// <summary>--update [аргументы]: обновляется без интерфейса и, если задано, запускает новую версию с этими аргументами.</summary>
     public static async Task<int> UpdateAsync(string[] next)
     {

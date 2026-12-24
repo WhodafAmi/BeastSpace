@@ -9,6 +9,14 @@ namespace BeastSpace.Tests;
 public class ProtocolTests
 {
     [Fact]
+    public void Rejected_video_mode_falls_back_to_working_one_keeping_refresh_rate_first()
+    {
+        Assert.Equal(new byte[] { 0x33, 0x34, 0x31 }, VitureProtocol.VideoModeFallbacks(0x36));
+        Assert.DoesNotContain((byte)0x33, VitureProtocol.VideoModeFallbacks(0x33));
+        Assert.Equal(0x37, VitureProtocol.VideoModeFallbacks(0x3A).First());
+    }
+
+    [Fact]
     public void Commands_match_frames_captured_from_real_glasses()
     {
         // Эталон из открытых захватов: включение потока «поза, 120 Гц» и чтение яркости.

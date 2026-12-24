@@ -74,6 +74,17 @@ public static class VitureProtocol
         new(0x3D, "UltraWide 3840×1080 · 60 Гц", 3840, 1080, 60, false),
     ];
 
+    /// <summary>
+    /// Что пробовать, если очки не приняли режим. На проверенных Beast так вышло с 1920×1200@120:
+    /// режим не меняется, а дисплей пропадает, пока не включить другой. Сначала те, что сохраняют частоту.
+    /// </summary>
+    public static IEnumerable<byte> VideoModeFallbacks(byte wanted)
+    {
+        byte[] flat = [0x33, 0x34, 0x31], stereo = [0x37, 0x3A];
+        byte[] order = IsStereoMode(wanted) == true ? [.. stereo, .. flat] : flat;
+        return order.Where(m => m != wanted);
+    }
+
     /// <summary>true/false — известно по коду режима, null — код неизвестен.</summary>
     public static bool? IsStereoMode(int code) => code switch
     {

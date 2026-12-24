@@ -60,6 +60,9 @@ public sealed class Session : IDisposable, IBridgeOwner
 
     public Workspace Workspace => Config.Active;
     public static List<DisplayInfo> Displays() => DisplayManager.GetDisplays();
+
+    /// <summary>Можно начинать вывод: если очки на другом компьютере, он уже виден в сети.</summary>
+    public bool ReadyToStart => !Config.Bridge.UseRemote || Network?.Devices.Any(d => d.Id == Config.Bridge.Current?.Id) == true;
     public DisplayInfo? GlassesDisplay() => Config.Bridge.UseRemote ? Bridge?.Display : DisplayManager.FindGlasses(Displays(), Config.OutputDisplay);
 
     /// <summary>Создаёт виртуальные мониторы и открывает вывод: в очки или в окно предпросмотра.</summary>
@@ -77,6 +80,12 @@ public sealed class Session : IDisposable, IBridgeOwner
             {
                 SetStatus("Подключаю очки…");
                 await PrepareGlassesAsync();
+                // Без дисплея очков мониторы не создаём: Windows переложила бы на них окна, а видеть их негде.
+                if (await FindGlassesDisplayAsync() is null)
+                {
+                    SetStatus("Дисплей очков не найден. Подключите очки: вывод начнётся сам.");
+                    return;
+                }
             }
             SetStatus("Создаю виртуальные мониторы… В первый раз это занимает до минуты.");
             await ApplyMonitorsCoreAsync();
@@ -163,7 +172,14 @@ public sealed class Session : IDisposable, IBridgeOwner
                 {
                     // После переподключения очки могли вернуться к встроенному слежению.
                     if (Glasses is { } g) await g.SetAsync(VitureProtocol.SetDof, 0);
-                    StartEngine(display);
+                    // Очков не было при запуске: мониторы ещё не созданы.
+                    if (!_monitors)
+                    {
+                        try { await ApplyMonitorsCoreAsync(); }
+                        catch { await StopCoreAsync(keepMonitors: false); throw; }
+                        display = GlassesDisplay();
+                    }
+                    if (display is not null) StartEngine(display);
                 }
             }
             if (Workspace.Screens.Any(s => s is { Enabled: true, Source: ScreenSource.Window })) UpdateScene();
@@ -670,8 +686,45 @@ public sealed class Session : IDisposable, IBridgeOwner
         await g.SetAsync(VitureProtocol.SetDof, 0);
         if (!Config.Glasses.SetModeOnStart || _saved.Value.Mode == Config.Glasses.VideoMode) return;
         SetStatus("Переключаю видеорежим очков…");
-        await g.SetAsync(VitureProtocol.SetNativeDisplayMode, Config.Glasses.VideoMode);
+        await SwitchVideoModeAsync(g, Config.Glasses.VideoMode);
+    }
+
+    /// <summary>Переключает видеорежим и проверяет, что очки его приняли; если нет, включает ближайший рабочий.</summary>
+    public async Task SwitchVideoModeAsync(GlassesLink g, byte wanted)
+    {
+        if (await TryVideoModeAsync(g, wanted)) return;
+        static string Name(byte code) => VitureProtocol.VideoModes.FirstOrDefault(m => m.Code == code)?.Name ?? $"0x{code:X2}";
+        foreach (byte mode in VitureProtocol.VideoModeFallbacks(wanted))
+        {
+            if (!await TryVideoModeAsync(g, mode)) continue;
+            Log.Warn($"Очки не приняли режим «{Name(wanted)}», включён «{Name(mode)}».");
+            // Запоминаем рабочий: иначе при каждом запуске дисплей снова пропадал бы.
+            if (Config.Glasses.VideoMode == wanted) { Config.Glasses.VideoMode = mode; SettingsChanged?.Invoke(); }
+            return;
+        }
+        Log.Warn($"Очки не приняли режим «{Name(wanted)}» и запасные.");
+    }
+
+    private static async Task<bool> TryVideoModeAsync(GlassesLink g, byte mode)
+    {
+        await g.SetAsync(VitureProtocol.SetNativeDisplayMode, mode);
         await Task.Delay(3000);
+        int now = await g.GetAsync(VitureProtocol.GetNativeDisplayMode);
+        // Нет ответа — не повод перебирать режимы.
+        return now < 0 || now == mode;
+    }
+
+    /// <summary>Ждёт дисплей очков; если его нет, один раз переключает режим туда и обратно — так очки объявляют дисплей заново.</summary>
+    private async Task<DisplayInfo?> FindGlassesDisplayAsync()
+    {
+        if (await WaitForGlassesDisplayAsync() is { } found) return found;
+        if (Glasses is not { } g) return null;
+        int current = await g.GetAsync(VitureProtocol.GetNativeDisplayMode);
+        if (current <= 0) return null;
+        SetStatus("Дисплея очков не видно, переключаю видеорежим…");
+        await TryVideoModeAsync(g, VitureProtocol.VideoModeFallbacks((byte)current).First());
+        await TryVideoModeAsync(g, (byte)current);
+        return await WaitForGlassesDisplayAsync();
     }
 
     private async Task<DisplayInfo?> WaitForGlassesDisplayAsync()

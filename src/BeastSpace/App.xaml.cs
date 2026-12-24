@@ -21,6 +21,12 @@ public partial class App : Application
             Shutdown(await Diagnostics.CheckAsync(args));
             return;
         }
+        if (args is ["--glasses", var report, .. var tryModes])
+        {
+            ShutdownMode = ShutdownMode.OnExplicitShutdown;
+            Shutdown(await Diagnostics.GlassesAsync(report, tryModes));
+            return;
+        }
         if (args is ["--check-host", _, ..])
         {
             ShutdownMode = ShutdownMode.OnExplicitShutdown;
@@ -64,6 +70,7 @@ public partial class App : Application
         if (!_session.Config.KeepVirtualMonitors) DesktopPlan.Restore();
         MainWindow = new MainWindow(_session);
         MainWindow.Show();
+        if (args.Contains("--start")) ((MainWindow)MainWindow).StartWhenReady();
     }
 
     private static void OnUnhandled(object sender, DispatcherUnhandledExceptionEventArgs e)
