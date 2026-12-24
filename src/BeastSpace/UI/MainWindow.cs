@@ -5,6 +5,7 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Threading;
+using BeastSpace.Bridge;
 using BeastSpace.Core;
 using BeastSpace.Platform;
 using BeastSpace.Rendering;
@@ -26,7 +27,7 @@ public sealed class MainWindow : Window
     private readonly Dictionary<ushort, NumberRow> _glassesRows = [];
     private Hotkeys? _hotkeys;
     private ScreenConfig? _selected;
-    private TextBlock? _report;
+    private TextBlock? _report, _bridgeStatus;
     private bool _busy, _closing, _glassesSeen, _saveNeeded;
     private int _fastTicks;
 
@@ -42,7 +43,7 @@ public sealed class MainWindow : Window
         MinHeight = 600;
         Background = Ui.Back;
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
-        _pages = [("Экраны", ScreensPage), ("Изображение", ImagePage), ("Слежение", TrackingPage), ("Очки", GlassesPage), ("Клавиши", HotkeysPage), ("Система", SystemPage)];
+        _pages = [("Экраны", ScreensPage), ("Изображение", ImagePage), ("Слежение", TrackingPage), ("Очки", GlassesPage), ("Клавиши", HotkeysPage), ("Мост", BridgePage), ("Система", SystemPage)];
 
         _start = Ui.Button("▶ В очки", () => Run(() => _session.StartAsync(false)), true);
         _preview = Ui.Button("Предпросмотр", () => Run(() => _session.StartAsync(true)));
@@ -89,6 +90,8 @@ public sealed class MainWindow : Window
         RegisterHotkeys();
         _second.Start();
         _fast.Start();
+        // Раздача пережила перезапуск: ноутбук достаточно включить.
+        if (_session.Config.Bridge.Share) Run(() => _session.ShareAsync(true));
     }
 
     protected override async void OnClosing(CancelEventArgs e)
@@ -112,7 +115,7 @@ public sealed class MainWindow : Window
     private void ShowPage()
     {
         _glassesRows.Clear();
-        _report = null;
+        _report = _bridgeStatus = null;
         if (_map.Parent is Panel p) p.Children.Remove(_map);
         if (_nav.SelectedIndex >= 0) _page.Content = _pages[_nav.SelectedIndex].Build();
     }
@@ -174,6 +177,7 @@ public sealed class MainWindow : Window
         if (!_session.Active) _apply.Visibility = Visibility.Collapsed;
         bool glasses = _session.Glasses is not null;
         if (glasses != _glassesSeen) { _glassesSeen = glasses; if (_nav.SelectedIndex == 3) ShowPage(); }
+        if (_bridgeStatus is not null) _bridgeStatus.Text = BridgeStatus();
         if (_report is not null) _report.Text = Diagnostics.Report(_session);
     }
 
@@ -182,8 +186,8 @@ public sealed class MainWindow : Window
         _session.TickCursor();
         if (++_fastTicks % 2 != 0) return;
         var stats = _session.Engine?.Stats;
-        string sensors = _session.Glasses is { } g ? $"Beast: датчики {g.ImuRate:F0} Гц{(g.BiasReady ? "" : ", калибровка — подержите очки неподвижно секунду")}" : "Очки по USB не найдены";
-        _stats.Text = stats is null ? sensors : $"{sensors} · {stats.Width}×{stats.Height}{(stats.Stereo ? " 3D" : "")} · {stats.Fps:F0} кадр/с · {stats.CpuMs:F1} мс";
+        string sensors = _session.Glasses is { } g ? $"Beast: датчики {g.ImuRate:F0} Гц{(g.BiasReady ? "" : ", калибровка — подержите очки неподвижно секунду")}" : _session.Config.Bridge.UseRemote ? _session.Bridge is null ? "Мост: нет связи с компьютером очков" : "Мост: очки к тому компьютеру не подключены" : "Очки по USB не найдены";
+        _stats.Text = stats is null ? sensors : $"{sensors} · {stats.Width}×{stats.Height}{(stats.Stereo ? " 3D" : "")} · {stats.Fps:F0} кадр/с · {stats.CpuMs:F1} мс{(stats.LinkMs > 0 ? $" · мост {stats.LinkMs:F0} мс" : "")}";
         _map.Gaze = stats is null ? null : (stats.YawDeg, stats.PitchDeg);
         if (_map.Parent is not null) _map.InvalidateVisual();
     }
@@ -229,7 +233,7 @@ public sealed class MainWindow : Window
     }
 
     /// <summary>Яркость и громкость очки ждут двумя байтами, затемнение — одним.</summary>
-    private static Task<bool> SendLevel(GlassesDevice g, ushort id, int value) =>
+    private static Task<bool> SendLevel(GlassesLink g, ushort id, int value) =>
         id is VitureProtocol.SetBrightness or VitureProtocol.SetVolume ? g.SetAsync(id, (byte)value, 0) : g.SetAsync(id, (byte)value);
 
     // ───────────── Экраны ─────────────
@@ -487,7 +491,7 @@ public sealed class MainWindow : Window
         return page;
     }
 
-    private async void FillGlasses(StackPanel panel, GlassesDevice g)
+    private async void FillGlasses(StackPanel panel, GlassesLink g)
     {
         GlassesState s;
         try { s = await g.ReadStateAsync(); }
@@ -566,6 +570,60 @@ public sealed class MainWindow : Window
         }).ToList();
         rows.Add(Ui.Wrap(Ui.Button("Вернуть стандартные", () => { _session.Config.Hotkeys = AppConfig.DefaultHotkeys(); _saveNeeded = true; ShowPage(); })));
         return Ui.Section("Горячие клавиши работают поверх любых программ", [.. rows]);
+    }
+
+    // ───────────── Мост ─────────────
+
+    private string BridgeStatus()
+    {
+        if (_session.Host is { } h) return h.Status + (h.Viewer?.Stats is { } v ? $" · показ {v.Fps:F0} кадр/с, приходит {v.DecodedFps:F0}" : "");
+        if (!_session.Config.Bridge.UseRemote) return "Мост выключен, очки подключаются к этому компьютеру.";
+        if (_session.Bridge is not { } b) return _session.BridgeError.Length > 0 ? _session.BridgeError : "Подключаюсь…";
+        string display = b.Display is { } d ? $"дисплей {d.Width}×{d.Height} · {d.Hz} Гц" : "дисплей очков там не найден";
+        return $"Связь с {b.Remote}: {(b.Glasses is null ? "очки там не подключены" : "очки на связи")}, {display}{(b.State is { Error.Length: > 0 } s ? $". Ошибка: {s.Error}" : "")}";
+    }
+
+    private UIElement BridgePage()
+    {
+        var c = _session.Config.Bridge;
+        var page = new StackPanel();
+        _bridgeStatus = Ui.Label(BridgeStatus());
+        page.Children.Add(Ui.Section("Состояние", _bridgeStatus));
+
+        void Switch(Func<Task> action) => Run(async () => { try { await action(); } finally { _saveNeeded = true; ShowPage(); } });
+        var code = new TextBox { Text = c.Code, MinHeight = 32, VerticalContentAlignment = VerticalAlignment.Center };
+        var connect = c.UseRemote
+            ? Ui.Button("Отключиться", () => Switch(() => _session.UseRemoteAsync(false)))
+            : Ui.Button("Подключиться", () =>
+            {
+                if (BridgeCode.Parse(code.Text) is not { } parsed) { MessageBox.Show(this, "Код выглядит так: 192.168.1.20/ABCD-EFGH-JKMN-PQRS. Скопируйте его целиком.", Title); return; }
+                c.Code = parsed.ToString();
+                Switch(() => _session.UseRemoteAsync(true));
+            }, true);
+        code.IsEnabled = !c.UseRemote;
+        page.Children.Add(Ui.Section("Очки подключены к другому компьютеру",
+            Ui.Label("Мониторы и программы работают здесь, а очки воткнуты, например, в ноутбук в той же сети. Запустите там BeastSpace, включите раздачу и введите сюда код.", 12, color: Ui.Muted),
+            Ui.Row("Код моста", code),
+            new NumberRow("Качество, Мбит/с", 20, 400, 10, c.BitrateMbps, "", v => { c.BitrateMbps = (int)v; _saveNeeded = true; }),
+            Ui.Label("Для провода 120–250, для Wi-Fi 50–100. Действует со следующего подключения.", 12, color: Ui.Muted),
+            Ui.Wrap(connect)));
+
+        var share = new List<UIElement> { Ui.Label("Для компьютера, в который воткнуты очки. Датчики и картинка пойдут на другой компьютер.", 12, color: Ui.Muted),
+            Ui.Check("Раздавать очки другому компьютеру", _session.Host is not null, v => Switch(() => _session.ShareAsync(v))) };
+        if (_session.Host is { } host)
+        {
+            string text = host.Code;
+            share.Add(Ui.Row("Код для другого компьютера", new TextBox { Text = text, IsReadOnly = true, MinHeight = 32, FontSize = 16, VerticalContentAlignment = VerticalAlignment.Center }));
+            share.Add(Ui.Wrap(Ui.Button("Скопировать", () => Clipboard.SetText(text)), Ui.Button("Новый код", () => Switch(async () =>
+            {
+                await _session.ShareAsync(false);
+                c.ShareSecret = "";
+                await _session.ShareAsync(true);
+            }))));
+            share.Add(Ui.Label("Кто знает код и находится в вашей сети, может показывать картинку в очках и менять их настройки. Соединение зашифровано. Не закрывайте программу и не давайте компьютеру уснуть.", 12, color: Ui.Muted));
+        }
+        page.Children.Add(Ui.Section("Отдать очки этого компьютера", [.. share]));
+        return page;
     }
 
     // ───────────── Система ─────────────

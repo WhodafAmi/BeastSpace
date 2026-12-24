@@ -51,6 +51,12 @@ public static class VitureProtocol
     /// <summary>Частоты IMU по коду. Код 5 (1000 Гц) прошивка Beast отклоняет.</summary>
     public static readonly int[] ImuRates = [60, 90, 120, 240, 500];
 
+    /// <summary>Команды, которые программа отправляет сама. Чужие, например прошивочные, мост не пропускает.</summary>
+    public static bool IsKnownRequest(ushort id) => id is
+        SetBrightness or GetBrightness or SetVolume or GetVolume or SetNativeMode or GetNativeMode or SetNativeDisplayMode or GetNativeDisplayMode
+        or SetDof or GetDof or SetSideMode or GetSideMode or SetDistance or GetDistance or SetSize or GetSize or SetFilm or GetFilm
+        or SetDutyCycle or GetDutyCycle or Recenter or GetWear or GetFirmware or ImuControl;
+
     public static bool IsBeast(int productId) => productId is 0x1201 or 0x1211 or 0x1221;
 
     /// <summary>Режимы видео, которые Beast принимает в родном режиме.</summary>

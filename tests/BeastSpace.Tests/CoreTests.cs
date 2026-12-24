@@ -339,3 +339,89 @@ public class ConfigTests
         Assert.Equal(5, p.Distinct().Count());
     }
 }
+
+public class BridgeTests
+{
+    [Theory]
+    [InlineData("192.168.1.20/ABCD-EFGH-JKMN-PQRS", "192.168.1.20", 47800)]
+    [InlineData("  192.168.1.20:5000/abcd efgh jkmn pqrs ", "192.168.1.20", 5000)]
+    [InlineData("laptop/ABCDEFGHJKMNPQRS", "laptop", 47800)]
+    public void CodeParses(string text, string host, int port) => Assert.Equal(new BridgeCode(host, port, "ABCDEFGHJKMNPQRS"), BridgeCode.Parse(text));
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("192.168.1.20")]
+    [InlineData("192.168.1/ABCD-EFGH-JKMN-PQRS")]
+    [InlineData("192.168.1.20/ABCD-EFGH-JKMN")]
+    [InlineData("192.168.1.20:99999/ABCD-EFGH-JKMN-PQRS")]
+    [InlineData("192.168.1.20/ABCD-EFGH-JKMN-PQR!")]
+    public void BadCodeRejected(string text) => Assert.Null(BridgeCode.Parse(text));
+
+    [Fact]
+    public void CodeRoundTripsAndSecretsDiffer()
+    {
+        var a = new BridgeCode("10.0.0.5", 47801, BridgeCode.NewSecret());
+        Assert.Equal(a, BridgeCode.Parse(a.ToString()));
+        Assert.NotEqual(a.Secret, BridgeCode.NewSecret());
+    }
+
+    [Fact]
+    public void ProofDependsOnSecretRoleAndCertificate()
+    {
+        byte[] one = [1], two = [2];
+        var p = BridgeCode.Proof("A", "client", one);
+        Assert.NotEqual(p, BridgeCode.Proof("B", "client", one));
+        Assert.NotEqual(p, BridgeCode.Proof("A", "host", one));
+        Assert.NotEqual(p, BridgeCode.Proof("A", "client", two));
+    }
+
+    [Theory]
+    [InlineData(1920, 1200, false)]
+    [InlineData(3840, 1200, true)]
+    public void FrameHasMarginAndFitsCodec(int w, int h, bool stereo)
+    {
+        var (fw, fh) = Reprojection.FrameSize(w, h, stereo);
+        Assert.True(fw > w && fh > h && fw <= 4096 && fh <= 2304);
+        Assert.Equal(0, fw % 16 + fh % 16);
+    }
+
+    /// <summary>Довёрнутый кадр обязан совпасть с тем, что нарисовал бы компьютер сразу в новой позе.</summary>
+    [Theory]
+    [InlineData(FrameFlags.None)]
+    [InlineData(FrameFlags.LockRoll)]
+    public void ReprojectionMatchesDirectRendering(FrameFlags flags)
+    {
+        var reference = Quaternion.CreateFromYawPitchRoll(0.7f, 0.1f, 0);
+        var f = new FrameMeta { Flags = flags, Reference = reference, TanX = 0.47f, TanY = 0.294f, OffsetX = 0.02f, OffsetY = -0.01f, MarginX = 1.15f, MarginY = 1.147f };
+        f.Head = Reprojection.Head(f, reference * Quaternion.CreateFromYawPitchRoll(0.10f, -0.05f, 0.03f));
+        var now = Reprojection.Head(f, reference * Quaternion.CreateFromYawPitchRoll(0.14f, -0.02f, 0.06f));
+        var delta = Reprojection.Delta(f, now);
+        var point = Vector3.Transform(new Vector3(0.1f, -0.05f, -2), now);
+        Vector2 Project(Quaternion head, float mx, float my)
+        {
+            var c = Vector4.Transform(new Vector4(point, 1), ScreenGeometry.View(head, 0) * ScreenGeometry.ProjectionFromTangents(f.TanX * mx, f.TanY * my, f.OffsetX, f.OffsetY));
+            return new(c.X / c.W, c.Y / c.W);
+        }
+        var source = Reprojection.Source(f, delta, Project(now, 1, 1))!.Value;
+        var expected = Project(f.Head, f.MarginX, f.MarginY);
+        Assert.Equal(expected.X, source.X, 1e-4f);
+        Assert.Equal(expected.Y, source.Y, 1e-4f);
+        Assert.True((expected - Project(now, f.MarginX, f.MarginY)).Length() > 0.02f);
+    }
+
+    [Fact]
+    public void HeadLockedFrameIsNotTurned()
+    {
+        var f = new FrameMeta { Flags = FrameFlags.HeadLocked, Head = Quaternion.Identity, Reference = Quaternion.Identity };
+        Assert.Equal(Quaternion.Identity, Reprojection.Delta(f, Reprojection.Head(f, Quaternion.CreateFromYawPitchRoll(1, 0, 0))));
+    }
+
+    [Fact]
+    public void UnknownGlassesCommandsAreBlocked()
+    {
+        Assert.True(VitureProtocol.IsKnownRequest(VitureProtocol.SetBrightness));
+        Assert.True(VitureProtocol.IsKnownRequest(VitureProtocol.ImuControl));
+        Assert.False(VitureProtocol.IsKnownRequest(0x0F01));
+        Assert.False(VitureProtocol.IsKnownRequest(0xFFFF));
+    }
+}

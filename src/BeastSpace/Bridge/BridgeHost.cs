@@ -1,0 +1,276 @@
+using System.Diagnostics;
+using System.Net;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Text.Json;
+using BeastSpace.Core;
+using BeastSpace.Platform;
+
+namespace BeastSpace.Bridge;
+
+/// <summary>Компьютер, к которому подключены очки: отдаёт датчики и команды, принимает и показывает картинку. Клиент один.</summary>
+public sealed class BridgeHost : IDisposable
+{
+    public const ushort Recalibrate = 0xFFFF;
+    private const string RuleName = "BeastSpace: мост";
+    private readonly Func<GlassesLink?> _glasses;
+    private readonly Func<DisplayInfo?> _findDisplay;
+    private readonly bool _windowed;
+    private readonly string _secret;
+    private readonly int _port;
+    private readonly TcpListener _listener;
+    private readonly X509Certificate2 _certificate;
+    private readonly CancellationTokenSource _cancel = new();
+    private readonly PoseTracker _tracker;
+    private readonly Thread _pump;
+    private readonly Lock _gate = new();
+    private readonly SemaphoreSlim _pending = new(4);
+    private BridgeConnection? _client;
+    private BridgeViewer? _viewer;
+    private GlassesLink? _subscribed;
+    private volatile DisplayInfo? _display;
+    private volatile string _error = "";
+    private int _generation;
+
+    public event Action? Changed;
+    public BridgeViewer? Viewer => _viewer;
+    public string? Client => _client?.Remote;
+    public string Status { get; private set; } = "Жду подключения";
+
+    /// <param name="findDisplay">Дисплей очков; вызывается раз в секунду из фонового потока.</param>
+    public BridgeHost(BridgeConfig config, Func<GlassesLink?> glasses, Func<DisplayInfo?> findDisplay, bool windowed = false)
+    {
+        (_glasses, _findDisplay, _windowed, _port) = (glasses, findDisplay, windowed, config.Port);
+        if (!BridgeCode.IsSecret(config.ShareSecret)) config.ShareSecret = BridgeCode.NewSecret();
+        _secret = config.ShareSecret;
+        _tracker = new PoseTracker(glasses);
+        _certificate = CreateCertificate();
+        _listener = new TcpListener(IPAddress.Any, _port);
+        try { _listener.Start(4); }
+        catch (SocketException e) { _certificate.Dispose(); throw new InvalidOperationException($"Порт {_port} занят другой программой ({e.SocketErrorCode})."); }
+        // Правило только для своей сети и только пока мост включён.
+        Firewall($"delete rule name=\"{RuleName}\"");
+        Firewall($"add rule name=\"{RuleName}\" dir=in action=allow protocol=TCP localport={_port} remoteip=localsubnet program=\"{Environment.ProcessPath}\"");
+        _ = AcceptLoop();
+        _pump = new Thread(PumpLoop) { IsBackground = true, Name = "Мост: датчики", Priority = ThreadPriority.Highest };
+        _pump.Start();
+        Log.Info($"Мост открыт на порту {_port}.");
+    }
+
+    public string Code => new BridgeCode(LocalAddress(), _port, _secret).ToString();
+
+    /// <summary>Адрес в домашней сети: у интерфейса с шлюзом, а не у виртуальных адаптеров.</summary>
+    private static string LocalAddress() => NetworkInterface.GetAllNetworkInterfaces()
+        .Where(n => n.OperationalStatus == OperationalStatus.Up && n.NetworkInterfaceType != NetworkInterfaceType.Loopback)
+        .Select(n => (Interface: n, Ip: n.GetIPProperties()))
+        .Where(n => n.Ip.GatewayAddresses.Any(g => g.Address.AddressFamily == AddressFamily.InterNetwork && !g.Address.Equals(IPAddress.Any)))
+        // Провод быстрее и ровнее Wi-Fi.
+        .OrderBy(n => n.Interface.NetworkInterfaceType == NetworkInterfaceType.Ethernet ? 0 : 1)
+        .SelectMany(n => n.Ip.UnicastAddresses).FirstOrDefault(a => a.Address.AddressFamily == AddressFamily.InterNetwork)?.Address.ToString() ?? "127.0.0.1";
+
+    private static X509Certificate2 CreateCertificate()
+    {
+        using var key = RSA.Create(2048);
+        var request = new CertificateRequest("CN=BeastSpace", key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        using var temporary = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddYears(1));
+        // Schannel не берёт ключ, существующий только в памяти: нужен круг через PKCS#12.
+        return X509CertificateLoader.LoadPkcs12(temporary.Export(X509ContentType.Pkcs12), null);
+    }
+
+    private static void Firewall(string arguments)
+    {
+        if (!VirtualDisplayDriver.IsAdministrator) return;
+        try
+        {
+            using var p = Process.Start(new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "netsh.exe"), $"advfirewall firewall {arguments}") { CreateNoWindow = true, UseShellExecute = false });
+            if (p is null || !p.WaitForExit(5000)) return;
+            if (p.ExitCode != 0 && arguments.StartsWith("add")) Log.Warn($"Правило брандмауэра не добавлено: код {p.ExitCode}.");
+        }
+        catch (System.ComponentModel.Win32Exception e) { Log.Warn($"Брандмауэр: {e.Message}"); }
+    }
+
+    private async Task AcceptLoop()
+    {
+        while (!_cancel.IsCancellationRequested)
+        {
+            TcpClient tcp;
+            try { tcp = await _listener.AcceptTcpClientAsync(_cancel.Token); }
+            catch (Exception e) when (BridgeConnection.IsLinkError(e)) { if (_cancel.IsCancellationRequested) return; continue; }
+            // Незнакомцы не должны занимать память: одновременно проверяем не больше четырёх.
+            if (!_pending.Wait(0)) { tcp.Dispose(); continue; }
+            _ = Task.Run(() => HandshakeAsync(tcp));
+        }
+    }
+
+    private async Task HandshakeAsync(TcpClient tcp)
+    {
+        string from = tcp.Client.RemoteEndPoint?.ToString() ?? "?";
+        BridgeConnection? connection = null;
+        try
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(_cancel.Token);
+            timeout.CancelAfter(5000);
+            connection = await BridgeConnection.AcceptAsync(tcp, _certificate, _secret, timeout.Token);
+            if (connection is null) Log.Warn($"Мост: {from} не знает кода, отказано.");
+        }
+        catch (Exception e) when (BridgeConnection.IsLinkError(e)) { Log.Warn($"Мост: {from} не подключился: {e.Message}"); }
+        finally { _pending.Release(); }
+        if (connection is null) return;
+        BridgeConnection? old;
+        lock (_gate)
+        {
+            if (_cancel.IsCancellationRequested) { connection.Dispose(); return; }
+            old = _client;
+            _client = connection;
+        }
+        old?.Dispose();
+        CloseViewer();
+        SetStatus($"Подключён компьютер {connection.Remote}");
+        new Thread(() => ReceiveLoop(connection)) { IsBackground = true, Name = "Мост: приём", Priority = ThreadPriority.AboveNormal }.Start();
+    }
+
+    private void ReceiveLoop(BridgeConnection c)
+    {
+        try
+        {
+            while (ReferenceEquals(_client, c))
+            {
+                var packet = c.Receive();
+                if (packet.Type == BridgeMessage.VideoFrame && _viewer is { } v && packet.Length > Marshal.SizeOf<FrameMeta>()) { v.Push(packet); continue; }
+                using (packet)
+                    switch (packet.Type)
+                    {
+                        case BridgeMessage.HidRequest when packet.Length >= 4:
+                            ushort sequence = MemoryMarshal.Read<ushort>(packet.Data), id = MemoryMarshal.Read<ushort>(packet.Data[2..]);
+                            _ = AnswerAsync(c, sequence, id, packet.Data[4..].ToArray());
+                            break;
+                        case BridgeMessage.VideoStart: OpenViewer(c, packet.Read<BridgeVideo>()); break;
+                        case BridgeMessage.VideoStop: CloseViewer(); break;
+                        case BridgeMessage.Hidden when packet.Length == 1 && _viewer is { } h: h.Hidden = packet.Data[0] != 0; break;
+                    }
+            }
+        }
+        catch (Exception e) when (BridgeConnection.IsLinkError(e) || e is ArgumentException) { if (!_cancel.IsCancellationRequested && ReferenceEquals(_client, c)) Log.Warn($"Мост: связь прервана: {e.Message}"); }
+        c.Dispose();
+        lock (_gate) { if (!ReferenceEquals(_client, c)) return; _client = null; }
+        CloseViewer();
+        SetStatus("Жду подключения");
+    }
+
+    private async Task AnswerAsync(BridgeConnection c, ushort sequence, ushort id, byte[] payload)
+    {
+        VitureFrame? reply = null;
+        if (_glasses() is { } g)
+        {
+            if (id == Recalibrate) g.Recalibrate();
+            else if (id == VitureProtocol.ImuControl && payload is [2, var rate]) reply = new VitureFrame(0, [(byte)(await g.StartImuAsync(rate) ? 0 : 1)]);
+            else if (VitureProtocol.IsKnownRequest(id) && payload.Length <= VitureProtocol.ReportSize - VitureProtocol.HeaderSize) reply = await g.RequestAsync(id, payload);
+            else Log.Warn($"Мост: команда 0x{id:X4} не из списка разрешённых.");
+        }
+        var head = new byte[5];
+        MemoryMarshal.Write(head, in sequence);
+        head[2] = (byte)(reply is null ? 0 : 1);
+        ushort message = reply?.MessageId ?? 0;
+        MemoryMarshal.Write(head.AsSpan(3), in message);
+        TrySend(c, () => c.Send(BridgeMessage.HidReply, head, reply?.Payload));
+    }
+
+    private static void TrySend(BridgeConnection c, Action send)
+    {
+        try { send(); }
+        catch (Exception e) when (BridgeConnection.IsLinkError(e)) { c.Dispose(); }
+    }
+
+    private void OpenViewer(BridgeConnection c, BridgeVideo format)
+    {
+        CloseViewer();
+        if (_display is not { } display) return;
+        if (format.Width is < 64 or > 4096 || format.Height is < 64 or > 2304 || format.Hz is < 24 or > 500) return;
+        var viewer = new BridgeViewer(display, format, _windowed, _tracker, tag => TrySend(c, () => c.Send(BridgeMessage.VideoAck, tag)));
+        viewer.Failed += e =>
+        {
+            _error = e.Message;
+            // Новое поколение дисплея заставит рисующий компьютер начать поток заново.
+            Interlocked.Increment(ref _generation);
+        };
+        _error = "";
+        _viewer = viewer;
+        Changed?.Invoke();
+    }
+
+    private void CloseViewer() => Interlocked.Exchange(ref _viewer, null)?.Dispose();
+
+    /// <summary>250 раз в секунду отправляет позу, дважды в секунду — состояние, раз в секунду ищет дисплей очков.</summary>
+    private void PumpLoop()
+    {
+        using var timer = new PreciseTimer(250);
+        for (int tick = 0; !_cancel.IsCancellationRequested; tick++)
+        {
+            timer.Wait();
+            if (tick % 250 == 0) _ = Task.Run(FindDisplay);
+            var g = _glasses();
+            if (!ReferenceEquals(g, _subscribed))
+            {
+                if (_subscribed is not null) _subscribed.Reported -= OnReported;
+                if (g is not null) g.Reported += OnReported;
+                _subscribed = g;
+            }
+            var c = _client;
+            if (tick % 250 == 0) SetThreadExecutionState(c is null ? 0x80000000 : 0x80000003);
+            if (c is null) continue;
+            var pose = _tracker.Update();
+            TrySend(c, () =>
+            {
+                if (pose.Valid) c.Send(BridgeMessage.Pose, new BridgePose { Orientation = pose.Orientation, AngularVelocity = pose.AngularVelocity, AgeSeconds = (float)Stopwatch.GetElapsedTime(pose.Ticks).TotalSeconds });
+                if (tick % 125 != 0) return;
+                var d = _display;
+                var bias = g?.GyroBias ?? default;
+                c.Send(BridgeMessage.State, JsonSerializer.SerializeToUtf8Bytes(new BridgeState(g?.ProductId ?? 0, g?.ImuRate ?? 0, g?.ImuRunning ?? false, g?.Temperature ?? 0, g?.BiasReady ?? false,
+                    [bias.X, bias.Y, bias.Z], d?.Width ?? 0, d?.Height ?? 0, d?.Hz ?? 0, _generation, _viewer?.Stats?.Fps ?? 0, _error)));
+            });
+        }
+        SetThreadExecutionState(0x80000000);
+    }
+
+    private int _finding;
+    private void FindDisplay()
+    {
+        if (Interlocked.Exchange(ref _finding, 1) == 1) return;
+        try
+        {
+            // Без клиента чужой рабочий стол не трогаем: поиск может переключить режим дисплея.
+            var found = _client is null ? null : _findDisplay();
+            if (found == _display) return;
+            _display = found;
+            Interlocked.Increment(ref _generation);
+            Changed?.Invoke();
+        }
+        catch (Exception e) when (e is InvalidOperationException or System.ComponentModel.Win32Exception) { _error = e.Message; Log.Error("Мост: дисплей очков", e); }
+        finally { Volatile.Write(ref _finding, 0); }
+    }
+
+    private void OnReported(ushort id, int value)
+    {
+        if (_client is { } c) TrySend(c, () => c.Send(BridgeMessage.HidReport, (long)id << 32 | (uint)value));
+    }
+
+    private void SetStatus(string text) { Status = text; Log.Info($"Мост: {text}"); Changed?.Invoke(); }
+
+    public void Dispose()
+    {
+        lock (_gate) { _cancel.Cancel(); }
+        _listener.Stop();
+        Interlocked.Exchange(ref _client, null)?.Dispose();
+        CloseViewer();
+        _pump.Join(2000);
+        if (_subscribed is not null) _subscribed.Reported -= OnReported;
+        Firewall($"delete rule name=\"{RuleName}\"");
+        _certificate.Dispose();
+        Log.Info("Мост закрыт.");
+    }
+
+    [DllImport("kernel32")] private static extern uint SetThreadExecutionState(uint flags);
+}

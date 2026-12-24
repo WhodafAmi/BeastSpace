@@ -48,10 +48,14 @@ public static class ScreenGeometry
 
     public static Matrix4x4 Projection(double fovDiagonal, double zoomPercent, float eyeWidth, float eyeHeight, double offsetXDeg = 0, double offsetYDeg = 0)
     {
-        const float near = 0.05f, far = 100f;
         float tx = TanHalfHorizontal(fovDiagonal) / (float)(zoomPercent / 100);
-        float ty = tx * eyeHeight / eyeWidth;
-        float ox = MathF.Tan(Rad(offsetXDeg)), oy = MathF.Tan(Rad(offsetYDeg));
+        return ProjectionFromTangents(tx, tx * eyeHeight / eyeWidth, MathF.Tan(Rad(offsetXDeg)), MathF.Tan(Rad(offsetYDeg)));
+    }
+
+    /// <summary>Проекция по тангенсам половин поля зрения и сдвигу оптической оси.</summary>
+    public static Matrix4x4 ProjectionFromTangents(float tx, float ty, float ox, float oy)
+    {
+        const float near = 0.05f, far = 100f;
         return Matrix4x4.CreatePerspectiveOffCenter((-tx - ox) * near, (tx - ox) * near, (-ty - oy) * near, (ty - oy) * near, near, far);
     }
 

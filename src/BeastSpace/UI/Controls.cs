@@ -49,7 +49,8 @@ public static class Ui
     public static CheckBox Check(string text, bool value, Action<bool> set)
     {
         var c = new CheckBox { Content = text, IsChecked = value, Margin = new Thickness(0, 4, 0, 4) };
-        c.Click += (_, _) => set(c.IsChecked == true);
+        c.Checked += (_, _) => set(true);
+        c.Unchecked += (_, _) => set(false);
         return c;
     }
 

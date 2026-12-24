@@ -19,6 +19,12 @@ public partial class App : Application
             Shutdown(await Diagnostics.CheckAsync(e.Args));
             return;
         }
+        if (e.Args is ["--check-host", _, ..])
+        {
+            ShutdownMode = ShutdownMode.OnExplicitShutdown;
+            Shutdown(await Diagnostics.CheckHostAsync(e.Args));
+            return;
+        }
         if (e.Args is ["--shots", var folder])
         {
             ShutdownMode = ShutdownMode.OnExplicitShutdown;

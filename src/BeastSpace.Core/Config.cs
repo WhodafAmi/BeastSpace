@@ -120,6 +120,7 @@ public sealed class AppConfig
     public List<Workspace> Workspaces { get; set; } = [];
     public GlassesConfig Glasses { get; set; } = new();
     public List<HotkeyConfig> Hotkeys { get; set; } = [];
+    public BridgeConfig Bridge { get; set; } = new();
     public string OutputDisplay { get; set; } = "";
     public bool KeepVirtualMonitors { get; set; }
     public bool KeepCursorOffGlasses { get; set; } = true;
@@ -166,6 +167,11 @@ public sealed class AppConfig
         if (Glasses.GyroBias is not { Length: 3 } || Glasses.GyroBias.Any(v => !float.IsFinite(v) || Math.Abs(v) > 0.2f)) Glasses.GyroBias = [0, 0, 0];
         Glasses.ImuRateCode = Math.Clamp(Glasses.ImuRateCode, 0, VitureProtocol.ImuRates.Length - 1);
         if (VitureProtocol.VideoModes.All(m => m.Code != Glasses.VideoMode)) Glasses.VideoMode = 0x36;
+        Bridge ??= new();
+        Bridge.Code ??= "";
+        Bridge.BitrateMbps = Math.Clamp(Bridge.BitrateMbps, 20, 400);
+        if (Bridge.Port is < 1024 or > 65535) Bridge.Port = BridgeConfig.DefaultPort;
+        if (!BridgeCode.IsSecret(Bridge.ShareSecret ?? "")) Bridge.ShareSecret = "";
         Hotkeys ??= [];
         foreach (var d in DefaultHotkeys())
             if (Hotkeys.All(h => h.Action != d.Action)) Hotkeys.Add(d);

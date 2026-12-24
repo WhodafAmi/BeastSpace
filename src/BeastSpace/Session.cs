@@ -1,6 +1,7 @@
 using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Text;
+using BeastSpace.Bridge;
 using BeastSpace.Core;
 using BeastSpace.Platform;
 using BeastSpace.Rendering;
@@ -21,7 +22,13 @@ public sealed class Session : IDisposable
     private DateTime _gazeSince;
 
     public AppConfig Config { get; }
-    public GlassesDevice? Glasses { get; private set; }
+    public GlassesLink? Glasses { get; private set; }
+    /// <summary>Связь с компьютером, к которому подключены очки.</summary>
+    public BridgeClient? Bridge { get; private set; }
+    /// <summary>Раздача очков этого компьютера.</summary>
+    public BridgeHost? Host { get; private set; }
+    public string BridgeError { get; private set; } = "";
+    private DateTime _bridgeRetry;
     public RenderEngine? Engine { get; private set; }
     public bool Active { get; private set; }
     public string Status { get; private set; } = "Готово к запуску";
@@ -33,7 +40,7 @@ public sealed class Session : IDisposable
 
     public Workspace Workspace => Config.Active;
     public static List<DisplayInfo> Displays() => DisplayManager.GetDisplays();
-    public DisplayInfo? GlassesDisplay() => DisplayManager.FindGlasses(Displays(), Config.OutputDisplay);
+    public DisplayInfo? GlassesDisplay() => Config.Bridge.UseRemote ? Bridge?.Display : DisplayManager.FindGlasses(Displays(), Config.OutputDisplay);
 
     /// <summary>Создаёт виртуальные мониторы и открывает вывод: в очки или в окно предпросмотра.</summary>
     public async Task StartAsync(bool preview)
@@ -41,7 +48,9 @@ public sealed class Session : IDisposable
         await _gate.WaitAsync();
         try
         {
+            if (Host is not null) throw new InvalidOperationException("Очки отданы другому компьютеру. Чтобы работать здесь, выключите раздачу на странице «Мост».");
             await StopCoreAsync(keepMonitors: true);
+            if (!preview && Config.Bridge.UseRemote) await ConnectBridgeAsync(force: true);
             _wantGlasses = !preview;
             Active = true;
             if (!preview)
@@ -88,10 +97,12 @@ public sealed class Session : IDisposable
         if (!await _gate.WaitAsync(0)) return;
         try
         {
-            if (Glasses is null)
+            if (Config.Bridge.UseRemote) await ConnectBridgeAsync(force: false);
+            else DropBridge();
+            if (Glasses is null && !Config.Bridge.UseRemote)
             {
                 var b = Config.Glasses.GyroBias;
-                Glasses = await Task.Run(() => GlassesDevice.TryOpen(new Vector3(b[0], b[1], b[2])));
+                Glasses = await Task.Run(() => (GlassesLink?)GlassesDevice.TryOpen(new Vector3(b[0], b[1], b[2])));
                 if (Glasses is not null)
                 {
                     var opened = Glasses;
@@ -112,12 +123,113 @@ public sealed class Session : IDisposable
                     CloseEngine();
                     if (display is null) SetStatus("Очки отключены. Жду подключения…");
                 }
-                if (Engine is null && display is not null) StartEngine(display);
+                if (Engine is null && display is not null)
+                {
+                    // После переподключения очки могли вернуться к встроенному слежению.
+                    if (Glasses is { } g) await g.SetAsync(VitureProtocol.SetDof, 0);
+                    StartEngine(display);
+                }
             }
             if (Workspace.Screens.Any(s => s is { Enabled: true, Source: ScreenSource.Window })) UpdateScene();
         }
         catch (Exception e) when (e is not OutOfMemoryException) { Log.Error("Проверка состояния", e); }
         finally { _gate.Release(); }
+    }
+
+    private async Task ConnectBridgeAsync(bool force)
+    {
+        if (Bridge is { Closed: true }) DropBridge();
+        if (Bridge is null)
+        {
+            if (!force && DateTime.UtcNow < _bridgeRetry) return;
+            if (BridgeCode.Parse(Config.Bridge.Code) is not { } code)
+            {
+                BridgeError = "Введите код моста с компьютера, к которому подключены очки.";
+                if (force) throw new InvalidOperationException(BridgeError);
+                return;
+            }
+            // Очки могли быть открыты здесь раньше: теперь источник другой.
+            if (Glasses is GlassesDevice local) { Glasses = null; local.Dispose(); }
+            try
+            {
+                Bridge = await BridgeClient.ConnectAsync(code, Config.Bridge.BitrateMbps, TimeSpan.FromSeconds(4));
+                Bridge.Changed += () => Changed?.Invoke();
+                BridgeError = "";
+            }
+            catch (Exception e) when (BridgeConnection.IsLinkError(e))
+            {
+                if (BridgeError != e.Message) Log.Warn($"Мост: {e.Message}");
+                BridgeError = e.Message;
+                _bridgeRetry = DateTime.UtcNow.AddSeconds(5);
+                Changed?.Invoke();
+                if (force) throw new InvalidOperationException(e.Message, e);
+                return;
+            }
+            for (int i = 0; i < 30 && Bridge.State is null && !Bridge.Closed; i++) await Task.Delay(50);
+        }
+        var g = Bridge.Glasses;
+        if (ReferenceEquals(g, Glasses)) return;
+        Glasses = g;
+        if (g is not null)
+        {
+            g.Disconnected += () => { if (ReferenceEquals(Glasses, g)) Glasses = null; Changed?.Invoke(); };
+            g.Reported += (id, value) => GlassesReported?.Invoke(id, value);
+            if (!g.ImuRunning) await g.StartImuAsync(Config.Glasses.ImuRateCode);
+        }
+        Changed?.Invoke();
+    }
+
+    private void DropBridge()
+    {
+        if (Bridge is null) return;
+        // Вывод привязан к этому соединению: новое потребует нового.
+        if (Engine?.Target?.DeviceName.StartsWith(BridgeClient.DisplayPrefix) == true) CloseEngine();
+        Bridge.Dispose();
+        Bridge = null;
+        if (Glasses is RemoteGlasses) Glasses = null;
+        Changed?.Invoke();
+    }
+
+    /// <summary>Переключает источник очков: этот компьютер или другой.</summary>
+    public async Task UseRemoteAsync(bool remote)
+    {
+        await StopAsync();
+        await _gate.WaitAsync();
+        try
+        {
+            Config.Bridge.UseRemote = remote;
+            BridgeError = "";
+            DropBridge();
+            if (remote) { SetHost(false); await ConnectBridgeAsync(force: true); }
+        }
+        finally { _gate.Release(); Changed?.Invoke(); }
+    }
+
+    /// <summary>Включает или выключает раздачу очков этого компьютера.</summary>
+    public async Task ShareAsync(bool share)
+    {
+        if (share) await StopAsync();
+        await _gate.WaitAsync();
+        try
+        {
+            if (share) { Config.Bridge.UseRemote = false; DropBridge(); }
+            await Task.Run(() => SetHost(share));
+        }
+        finally { _gate.Release(); Changed?.Invoke(); }
+    }
+
+    private void SetHost(bool share)
+    {
+        Config.Bridge.Share = share;
+        if (!share) { var h = Host; Host = null; h?.Dispose(); return; }
+        if (Host is not null) return;
+        Host = new BridgeHost(Config.Bridge, () => Glasses, () =>
+        {
+            if (DisplayManager.FindGlasses(Displays(), Config.OutputDisplay) is not { } d) return null;
+            if (d.CloneCount > 1) { DisplayManager.ExtendDesktop(); return null; }
+            return DisplayManager.UseBestMode(d) ? null : d;
+        });
+        Host.Changed += () => Changed?.Invoke();
     }
 
     /// <summary>Каждые 50 мс: держит курсор вне экрана очков и при желании ведёт его за взглядом.</summary>
@@ -164,7 +276,7 @@ public sealed class Session : IDisposable
 
     public void SaveConfig()
     {
-        if (Glasses is { BiasReady: true } g) Config.Glasses.GyroBias = [g.GyroBias.X, g.GyroBias.Y, g.GyroBias.Z];
+        if (Glasses is GlassesDevice { BiasReady: true } g) Config.Glasses.GyroBias = [g.GyroBias.X, g.GyroBias.Y, g.GyroBias.Z];
         ConfigStore.Save(ConfigPath, Config);
     }
 
@@ -218,7 +330,7 @@ public sealed class Session : IDisposable
         var target = _wantGlasses ? GlassesDisplay() : null;
         bool arrange = Config.ArrangeDesktop;
         string gpu = Config.VirtualGpu;
-        _virtual = await Task.Run(() => VirtualDisplayDriver.Apply(wanted, gpu.Length > 0 ? gpu : RenderEngine.AdapterNameFor(target?.DeviceName ?? Displays().FirstOrDefault(d => d.Primary)?.DeviceName), arrange));
+        _virtual = await Task.Run(() => VirtualDisplayDriver.Apply(wanted, gpu.Length > 0 ? gpu : RenderEngine.AdapterNameFor((Config.Bridge.UseRemote ? null : target?.DeviceName) ?? Displays().FirstOrDefault(d => d.Primary)?.DeviceName), arrange));
     }
 
     private async Task PrepareGlassesAsync()
@@ -240,6 +352,8 @@ public sealed class Session : IDisposable
         {
             if (GlassesDisplay() is { } d)
             {
+                // На другом компьютере дисплей готовит он сам.
+                if (Bridge is not null) return d;
                 if (d.CloneCount > 1 && !extended) { extended = true; DisplayManager.ExtendDesktop(); }
                 else
                 {
@@ -256,7 +370,7 @@ public sealed class Session : IDisposable
     private void StartEngine(DisplayInfo? target)
     {
         ScreenCapture.Compatible = Config.CompatibleCapture;
-        var engine = new RenderEngine(target, BuildScene(target), () => Glasses?.Pose ?? default);
+        var engine = new RenderEngine(target, BuildScene(target), () => Glasses?.Pose ?? default, target is null ? null : Bridge);
         engine.Stopped += error =>
         {
             if (!ReferenceEquals(Engine, engine)) return;
@@ -266,7 +380,7 @@ public sealed class Session : IDisposable
         };
         Engine = engine;
         SetThreadExecutionState(0x80000003);
-        SetStatus(target is null ? "Предпросмотр запущен" : $"Вывод в очки: {target.Width}×{target.Height} · {target.Hz} Гц");
+        SetStatus(target is null ? "Предпросмотр запущен" : $"Вывод в очки{(Bridge is null ? "" : " через мост")}: {target.Width}×{target.Height} · {target.Hz} Гц");
     }
 
     private void CloseEngine()
@@ -315,7 +429,9 @@ public sealed class Session : IDisposable
         {
             if (!Config.KeepVirtualMonitors && Active) DisableMonitors();
             Active = false;
+            Host?.Dispose();
             Glasses?.Dispose();
+            Bridge?.Dispose();
         }
         catch (Exception e) { Log.Error("Завершение", e); }
     }

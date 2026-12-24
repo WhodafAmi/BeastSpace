@@ -1,6 +1,9 @@
+using System.Diagnostics;
+using System.Numerics;
 using System.Text;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using BeastSpace.Bridge;
 using BeastSpace.Core;
 using BeastSpace.Platform;
 using BeastSpace.Rendering;
@@ -20,10 +23,12 @@ public static class Diagnostics
             t.AppendLine($"  {d.Title} · позиция {d.X},{d.Y} · {d.AdapterName}{(d.Primary ? " · основной" : "")}{(d.IsVirtual ? " · виртуальный" : "")}{(d.IsGlasses ? " · ОЧКИ" : "")}{(d.CloneCount > 1 ? " · дублируется" : "")}");
         var hid = GlassesDevice.EnumerateHid();
         t.AppendLine($"USB VITURE: {(hid.Count == 0 ? "не найдено" : string.Join(", ", hid.Select(h => $"35CA:{h.ProductId:X4}")))}");
+        if (session.Bridge is { } b) t.AppendLine($"Мост: {b.Remote}, {(b.Display is { } bd ? $"{bd.Width}×{bd.Height}@{bd.Hz}" : "дисплея нет")}, показ {b.State?.Fps:F0} кадр/с");
+        if (session.Host is { } host) t.AppendLine($"Раздача очков: {host.Status}{(host.Viewer?.Stats is { } v ? $", показ {v.Fps:F0} кадр/с, приходит {v.DecodedFps:F0}" : "")}");
         if (session.Glasses is { } g)
             t.AppendLine($"Датчики: {(g.ImuRunning ? $"{g.ImuRate:F0} Гц" : "остановлены")}, {g.Temperature:F1} °C, калибровка {(g.BiasReady ? "готова" : "идёт — положите очки неподвижно")}");
         if (session.Engine?.Stats is { } s)
-            t.AppendLine($"Рендер: {s.Width}×{s.Height}{(s.Stereo ? " стерео" : "")}, {s.Fps:F0} кадр/с, {s.CpuMs:F2} мс на кадр\nЗахват: {s.Captures}");
+            t.AppendLine($"Рендер{(s.LinkMs > 0 ? $" через мост, {s.LinkMs:F0} мс до очков" : "")}: {s.Width}×{s.Height}{(s.Stereo ? " стерео" : "")}, {s.Fps:F0} кадр/с, {s.CpuMs:F2} мс на кадр\nЗахват: {s.Captures}");
         return t.ToString();
     }
 
@@ -73,10 +78,12 @@ public static class Diagnostics
         config.VirtualGpu = Option("--gpu") ?? "";
         if (args.Contains("--fake-glasses")) ws.Screens.Add(new ScreenConfig { Name = "Очки", Width = 3840, Height = 1200, Yaw = 90 });
         if (Option("--window") is { } title) ws.Screens = [new ScreenConfig { Source = ScreenSource.Window, SourceName = title }];
+        if (Option("--bridge") is { } code) { config.Bridge.UseRemote = true; config.Bridge.Code = code; config.Bridge.BitrateMbps = int.Parse(Option("--mbps") ?? "120"); }
+        if (args.Contains("--stereo")) ws.Stereo = StereoMode.SideBySide;
         using var session = new Session(config);
         try
         {
-            await session.StartAsync(preview: true);
+            await session.StartAsync(preview: !config.Bridge.UseRemote);
             if (args.Contains("--animate")) Animate(Session.Displays().First(d => d.IsVirtual));
             if (args.Contains("--no-virtual-capture"))
             {
@@ -88,6 +95,7 @@ public static class Diagnostics
             for (int i = 0; i < seconds; i++)
             {
                 await Task.Delay(1000);
+                if (config.Bridge.UseRemote) await session.TickAsync();
                 Log.Info($"Проверка {i + 1} с: {session.Engine?.Stats}");
             }
             if (session.Engine is null) throw new InvalidOperationException(session.Status);
@@ -113,5 +121,77 @@ public static class Diagnostics
             return 1;
         }
         finally { if (args.Contains("--uninstall")) VirtualDisplayDriver.Uninstall(); }
+    }
+
+    /// <summary>
+    /// --check-host папка [--seconds N] [--still] [--size ШxВ] [--delay мс] [--secret код]: раздаёт поддельные очки, которые крутят головой, и показывает поток в окне.
+    /// Вторая копия с --check --bridge код проверяет весь мост без железа.
+    /// </summary>
+    public static async Task<int> CheckHostAsync(string[] args)
+    {
+        string folder = Path.GetFullPath(args[1]);
+        Directory.CreateDirectory(folder);
+        string? Option(string name) => Array.IndexOf(args, name) is var i and >= 0 && i + 1 < args.Length ? args[i + 1] : null;
+        int[] size = (Option("--size") ?? "1920x1200").Split('x').Select(int.Parse).ToArray();
+        BridgeViewer.TestDelayMs = int.Parse(Option("--delay") ?? "0");
+        using var glasses = new FakeGlasses(args.Contains("--still"));
+        string primary = Session.Displays().First(d => d.Primary).DeviceName;
+        var display = new DisplayInfo(primary, "Поддельные очки", "", 0, 0, size[0], size[1], 120, false, false, 1);
+        using var host = new BridgeHost(new BridgeConfig { Port = 47811, ShareSecret = Option("--secret") ?? "" }, () => glasses, () => display, windowed: true);
+        await File.WriteAllTextAsync(Path.Combine(folder, "code.txt"), host.Code);
+        var report = new StringBuilder();
+        int shot = 0;
+        for (int i = 0; i < int.Parse(Option("--seconds") ?? "20"); i++)
+        {
+            await Task.Delay(1000);
+            if (host.Viewer is not { } viewer) continue;
+            report.AppendLine($"{i}: {viewer.Stats} {host.Client}");
+            if (viewer.Stats is not { Decoded: > 60 } || shot >= 6) continue;
+            try
+            {
+                SavePng(await viewer.SnapshotAsync().WaitAsync(TimeSpan.FromSeconds(3)), Path.Combine(folder, $"host-{shot}.png"));
+                var (m, h) = viewer.SnapshotPose;
+                await File.WriteAllTextAsync(Path.Combine(folder, $"host-{shot++}.txt"), FormattableString.Invariant($"{h.X} {h.Y} {h.Z} {h.W} {m.TanX} {m.TanY} {m.Head.X} {m.Head.Y} {m.Head.Z} {m.Head.W}"));
+            }
+            catch (Exception e) when (e is TimeoutException or OperationCanceledException) { report.AppendLine($"снимок: {e.Message}"); }
+        }
+        await File.WriteAllTextAsync(Path.Combine(folder, "report.txt"), report.ToString());
+        return 0;
+    }
+
+    /// <summary>Очки без железа: плавно качают головой и отвечают на команды.</summary>
+    private sealed class FakeGlasses(bool still) : GlassesLink
+    {
+        private readonly Dictionary<ushort, byte> _values = new() { [0x142] = 0x36, [0x122] = 5, [0x201] = 7, [0x330] = 3 };
+        public override int ProductId => 0x1201;
+        public override double ImuRate => 500;
+        public override bool ImuRunning => true;
+        public override float Temperature => 36.6f;
+        public override bool BiasReady => true;
+        public override Vector3 GyroBias => default;
+
+        private Quaternion At(double t) => still ? Quaternion.Identity : Quaternion.CreateFromYawPitchRoll((float)(0.26 * Math.Sin(t * 3)), (float)(0.09 * Math.Sin(t * 2.1)), (float)(0.05 * Math.Sin(t * 1.3)));
+
+        public override HeadPose Pose
+        {
+            get
+            {
+                // Как у настоящих датчиков: новое значение 500 раз в секунду.
+                long step = Stopwatch.Frequency / 500, ticks = Stopwatch.GetTimestamp() / step * step;
+                double t = ticks / (double)Stopwatch.Frequency;
+                Quaternion a = At(t), d = Quaternion.Conjugate(a) * At(t + 0.001);
+                return new HeadPose(a, new Vector3(d.X, d.Y, d.Z) * 2000 * Math.Sign(d.W), ticks, true);
+            }
+        }
+
+        public override Task<VitureFrame?> RequestAsync(ushort id, byte[] payload, int timeoutMs = 800)
+        {
+            if (id >= 0x3000) return Task.FromResult<VitureFrame?>(new VitureFrame((ushort)(id + VitureProtocol.ReplyOffset), [0, _values.GetValueOrDefault((ushort)(id - 0x3000))]));
+            if (payload.Length > 0) _values[id] = payload[0];
+            return Task.FromResult<VitureFrame?>(new VitureFrame((ushort)(id + VitureProtocol.ReplyOffset), [0]));
+        }
+        public override Task<bool> StartImuAsync(int rateCode) => Task.FromResult(true);
+        public override void Recalibrate() { }
+        public override void Dispose() { }
     }
 }

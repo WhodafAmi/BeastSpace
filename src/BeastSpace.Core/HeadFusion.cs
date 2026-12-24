@@ -112,12 +112,29 @@ public sealed class HeadFusion
 
 public enum FollowMode { Anchored, SmoothFollow, HeadLocked }
 
+/// <summary>Сглаживание дрожания: чем быстрее движение, тем выше частота среза, поэтому в покое картинка стоит, а в повороте не отстаёт.</summary>
+public sealed class PoseSmoother
+{
+    private Quaternion _value = Quaternion.Identity;
+    private bool _has;
+
+    public void Reset() => _has = false;
+
+    public Quaternion Update(Quaternion pose, float smoothing, float speedRad, float dt)
+    {
+        if (!_has || smoothing <= 0) { _value = pose; _has = true; return pose; }
+        float cutoff = 1f + (1f - smoothing) * 14f + speedRad * 60f;
+        _value = Quaternion.Normalize(Quaternion.Slerp(_value, pose, 1f - MathF.Exp(-2f * MathF.PI * cutoff * dt)));
+        return _value;
+    }
+}
+
 /// <summary>Превращает сырую ориентацию в положение камеры: центрирование, сглаживание, режимы следования.</summary>
 public sealed class ViewController
 {
     private Quaternion _reference = Quaternion.Identity;
-    private Quaternion _smoothed = Quaternion.Identity;
-    private bool _hasSmoothed, _following;
+    private readonly PoseSmoother _smoother = new();
+    private bool _following;
 
     public FollowMode Mode { get; set; }
     /// <summary>0 — без сглаживания, 1 — максимальное.</summary>
@@ -125,12 +142,13 @@ public sealed class ViewController
     public float FollowThresholdDeg { get; set; } = 18;
     public float FollowSpeed { get; set; } = 3;
     public bool LockRoll { get; set; }
+    public Quaternion Reference => _reference;
 
     public void Recenter(Quaternion head, bool includePitch)
     {
         var (yaw, pitch) = YawPitch(head);
         _reference = Quaternion.CreateFromYawPitchRoll(yaw, includePitch ? pitch : 0, 0);
-        _hasSmoothed = false;
+        _smoother.Reset();
         _following = false;
     }
 
@@ -145,13 +163,7 @@ public sealed class ViewController
             var (y, p) = YawPitch(view);
             view = Quaternion.CreateFromYawPitchRoll(y, p, 0);
         }
-        if (!_hasSmoothed || Smoothing <= 0) { _smoothed = view; _hasSmoothed = true; return view; }
-
-        // Чем быстрее движение, тем выше частота среза: в покое картинка стоит, в повороте не отстаёт.
-        float cutoff = 1f + (1f - Smoothing) * 14f + speedRad * 60f;
-        float alpha = 1f - MathF.Exp(-2f * MathF.PI * cutoff * dt);
-        _smoothed = Quaternion.Normalize(Quaternion.Slerp(_smoothed, view, alpha));
-        return _smoothed;
+        return _smoother.Update(view, Smoothing, speedRad, dt);
     }
 
     private void Follow(Quaternion head, float dt)
