@@ -102,6 +102,9 @@ public sealed class ScreenConfig
 }
 
 /// <summary>Рабочее пространство: набор экранов плюс параметры изображения и слежения.</summary>
+/// <summary>Готовые наборы «качество против нагрузки на видеокарту».</summary>
+public enum LoadPreset { Quality, Balanced, Game }
+
 public sealed class Workspace
 {
     public string Name { get; set; } = "Основное";
@@ -139,6 +142,20 @@ public sealed class Workspace
     public bool TearGuard { get; set; } = true;
     /// <summary>Рисовать каждый второй кадр очков.</summary>
     public bool HalfRate { get; set; }
+    /// <summary>Сколько раз в секунду обновлять экраны, на которые не смотрят; 0 — каждый кадр.</summary>
+    public int UnfocusedFps { get; set; }
+
+    private static (double Density, int UnfocusedFps, bool HalfRate) LoadOf(LoadPreset preset) => preset switch
+    {
+        LoadPreset.Balanced => (1.5, 30, false),
+        LoadPreset.Game => (1, 10, true),
+        _ => (0, 0, false),
+    };
+
+    public void Apply(LoadPreset preset) => (Density, UnfocusedFps, HalfRate) = LoadOf(preset);
+
+    /// <summary>null — значения выставлены вручную.</summary>
+    [JsonIgnore] public LoadPreset? Preset => Enum.GetValues<LoadPreset>().Where(p => LoadOf(p) == (Density, UnfocusedFps, HalfRate)).Select(p => (LoadPreset?)p).FirstOrDefault();
 
     public Workspace Clone() => JsonSerializer.Deserialize<Workspace>(JsonSerializer.Serialize(this, ConfigStore.Json), ConfigStore.Json)!;
 
@@ -182,6 +199,7 @@ public enum HotkeyAction
     Recenter, ToggleOutput, CycleFollow, CursorToGaze, ZoomIn, ZoomOut,
     BrightnessUp, BrightnessDown, FilmDarker, FilmLighter, NextWorkspace, FocusScreenHere,
     GazeCursor, GazeMove, GazeLeft, GazeRight, GazeHold, GazeTouch,
+    ScreensCloser, ScreensFarther, NextPreset,
 }
 
 public sealed class AppConfig
@@ -242,6 +260,9 @@ public sealed class AppConfig
         new() { Action = HotkeyAction.GazeRight, Keys = "Ctrl+Alt+4" },
         new() { Action = HotkeyAction.GazeHold, Keys = "Ctrl+Alt+5" },
         new() { Action = HotkeyAction.GazeTouch, Keys = "Ctrl+Alt+6" },
+        new() { Action = HotkeyAction.ScreensCloser, Keys = "Ctrl+Alt+Home" },
+        new() { Action = HotkeyAction.ScreensFarther, Keys = "Ctrl+Alt+End" },
+        new() { Action = HotkeyAction.NextPreset, Keys = "Ctrl+Alt+P" },
     ];
 
     /// <summary>Приводит значения из файла к допустимым, чтобы повреждённый профиль не ломал запуск.</summary>

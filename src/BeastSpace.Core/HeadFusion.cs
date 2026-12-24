@@ -73,6 +73,12 @@ public sealed class HeadFusion
     public static Quaternion Predict(Quaternion q, Vector3 angularVelocity, float seconds) =>
         Quaternion.Normalize(q * FromRotationVector(angularVelocity * seconds));
 
+    /// <summary>
+    /// На сколько секунд вперёд предсказывать при такой скорости головы (рад/с). Пока голова почти неподвижна,
+    /// прогноз только усиливал бы дрожь датчика, поэтому он плавно включается от 2 до 11 градусов в секунду.
+    /// </summary>
+    public static float Lead(float speed, float seconds) => seconds * Math.Clamp((speed - 0.035f) / 0.16f, 0f, 1f);
+
     public static Quaternion FromRotationVector(Vector3 v)
     {
         float angle = v.Length();

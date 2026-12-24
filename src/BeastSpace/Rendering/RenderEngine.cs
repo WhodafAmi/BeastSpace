@@ -143,6 +143,7 @@ public sealed class RenderEngine : IDisposable
             [FeatureLevel.Level_11_1, FeatureLevel.Level_11_0], out ID3D11Device? created, out ID3D11DeviceContext? createdContext).CheckError();
         using var device = created!;
         using var context = createdContext!;
+        GpuPriority.Raise(device);
         using (var mt = device.QueryInterface<ID3D11Multithread>()) mt.SetMultithreadProtected(true);
         Log.Info($"Рендер на {adapter.Description1.Description}, {(window is null ? "вывод через мост" : $"окно {window.Width}×{window.Height}")}.");
 
@@ -194,6 +195,9 @@ public sealed class RenderEngine : IDisposable
         long previous = Stopwatch.GetTimestamp(), statsAt = previous;
         int frames = 0;
         double cpu = 0;
+        string? focus = null;
+        long sentAt = 0;
+        int still = 0;
 
         try
         {
@@ -211,6 +215,8 @@ public sealed class RenderEngine : IDisposable
                 if (video is not null)
                 {
                     pacer!.Wait();
+                    // Каждый второй кадр: доворот на компьютере с очками всё равно идёт с их полной частотой.
+                    if (_scene.Workspace.HalfRate) pacer.Wait();
                     if (!video.WaitReady(1000 / _target!.Hz)) continue;
                 }
                 else if (waitable != 0 && !slot) { WaitForSingleObject(waitable, 100); slot = true; }
@@ -241,6 +247,7 @@ public sealed class RenderEngine : IDisposable
                     built = scene;
                 }
 
+                bool hasCursor = GetCursorPos(out var cursor);
                 foreach (var m in meshes)
                 {
                     if (_hold) break;
@@ -249,6 +256,10 @@ public sealed class RenderEngine : IDisposable
                     {
                         // Экраны за спиной обновляются четыре раза в секунду: копировать их каждый кадр незачем.
                         if (!m.IsVisible(seen, seenRadius) && polled.TryGetValue(s.Key, out long last) && start - last < Stopwatch.Frequency / 4) continue;
+                        // Экраны, на которые не смотрят, обновляются реже. Тот, где мышь, — всегда полностью.
+                        int slow = scene.Workspace.UnfocusedFps;
+                        if (slow > 0 && focus is not null && s.Config.Id != focus && !(hasCursor && s.Area is { } a && cursor.X >= a.X && cursor.X < a.X + a.Width && cursor.Y >= a.Y && cursor.Y < a.Y + a.Height)
+                            && polled.TryGetValue(s.Key, out long shown) && start - shown < Stopwatch.Frequency / slow) continue;
                         polled[s.Key] = start;
                         long updating = Stopwatch.GetTimestamp();
                         capture.Update(context);
@@ -294,7 +305,7 @@ public sealed class RenderEngine : IDisposable
                 if (pose.Valid)
                 {
                     float ahead = (float)Stopwatch.GetElapsedTime(pose.Ticks, now).TotalSeconds + (float)(ws.PredictionMs + (video?.LatencyMs ?? 0)) / 1000;
-                    raw = HeadFusion.Predict(raw, pose.AngularVelocity, Math.Clamp(ahead, 0, 0.08f));
+                    raw = HeadFusion.Predict(raw, pose.AngularVelocity, HeadFusion.Lead(pose.AngularVelocity.Length(), Math.Clamp(ahead, 0, 0.08f)));
                 }
                 var head = view.Update(raw, pose.AngularVelocity.Length(), dt);
                 if (IsPreview && window is not null) head = Quaternion.Normalize(Quaternion.CreateFromYawPitchRoll(window.DragYaw, 0, 0) * head * Quaternion.CreateFromYawPitchRoll(0, window.DragPitch, 0));
@@ -306,6 +317,8 @@ public sealed class RenderEngine : IDisposable
                 var (headYaw, headPitch) = ViewController.YawPitch(head);
                 var look = new GazePoint(gaze?.Config.Id, gazeUv, gaze?.Area, -headYaw * 180 / Math.PI, headPitch * 180 / Math.PI);
                 Gaze = look;
+                // Взгляд в просвет между экранами не должен замедлять тот, что читали секунду назад.
+                focus = gaze?.Config.Id ?? focus;
                 GazeMoved?.Invoke(look);
 
                 (FrameImage Image, long Until)? wanted;
@@ -321,15 +334,22 @@ public sealed class RenderEngine : IDisposable
                 long captured = 0;
                 foreach (var c in captures.Values) captured += c.Frames;
                 // Голова неподвижна и на экранах ничего не изменилось: прежний кадр ещё верен, видеокарта отдыхает.
-                if (video is null && target is not null && _snapshot is null && ReferenceEquals(drawn.Scene, scene) && drawn.Frames == captured && drawn.Highlight == highlight && ReferenceEquals(drawn.Hint, hint?.Image)
-                    && AngleBetween(drawn.Head, head) < 0.00008f)
+                // Через мост доворот идёт там же, где очки, поэтому малые повороты нового кадра не требуют. Но сначала несколько
+                // кадров подряд доводят чёткость картинки у кодировщика, а дальше кадр уходит хотя бы десять раз в секунду.
+                bool unchanged = target is not null && _snapshot is null && ReferenceEquals(drawn.Scene, scene) && drawn.Frames == captured && drawn.Highlight == highlight && ReferenceEquals(drawn.Hint, hint?.Image)
+                    && AngleBetween(drawn.Head, head) < (video is null ? 0.00008f : 0.003f);
+                still = unchanged ? still + 1 : 0;
+                if (unchanged && (video is null || still > 12 && Stopwatch.GetElapsedTime(sentAt).TotalMilliseconds < 100))
                 {
                     skipped++;
                     Report();
-                    idle.Wait();
+                    // Через мост такт уже отмерил свой таймер.
+                    if (video is null) idle.Wait();
                     continue;
                 }
+                // Пока картинка «та же», угол отсчитывается от последнего нарисованного кадра, а не от предыдущего такта.
                 drawn = (head, captured, scene, highlight, hint?.Image);
+                sentAt = now;
 
                 context.ClearRenderTargetView(target, new Color4(0, 0, 0, 1));
                 int eyes = scene.Stereo ? 2 : 1;
@@ -416,6 +436,9 @@ public sealed class RenderEngine : IDisposable
             if (waitable != 0) CloseHandle(waitable);
         }
     }
+
+    private struct POINT { public int X, Y; }
+    [DllImport("user32")] private static extern bool GetCursorPos(out POINT point);
 
     private static float AngleBetween(Quaternion a, Quaternion b)
     {

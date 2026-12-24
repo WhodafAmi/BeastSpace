@@ -151,6 +151,7 @@ public sealed class Session : IDisposable, IBridgeOwner
                 }
             }
             if (!Active) return;
+            LogFrameRate();
             var displays = await Task.Run(Displays);
             // Windows переименовала, добавила или передвинула дисплеи: сцена не должна ссылаться на старые имена.
             if (!displays.SequenceEqual(_displays)) { _displays = displays; UpdateScene(); }
@@ -187,6 +188,17 @@ public sealed class Session : IDisposable, IBridgeOwner
         }
         catch (Exception e) when (e is not OutOfMemoryException) { Log.Error("Проверка состояния", e); }
         finally { _gate.Release(); }
+    }
+
+    private DateTime _rateAt;
+
+    /// <summary>Раз в полминуты: по этим строкам видно, где теряются кадры, если картинка дёргается.</summary>
+    private void LogFrameRate()
+    {
+        if (Engine?.Stats is not { } s || DateTime.UtcNow < _rateAt) return;
+        _rateAt = DateTime.UtcNow.AddSeconds(30);
+        string bridge = Bridge is { State: { } state } ? $", в очках {state.Fps:F0} кадр/с, мост {s.LinkMs:F0} мс" : "";
+        Log.Info($"Кадры: нарисовано {s.DrawnFps:F0}/с, {s.CpuMs:F1} мс{bridge}. Захват за всё время: {s.Captures}.");
     }
 
     private static bool Same(DisplayInfo a, DisplayInfo b) =>

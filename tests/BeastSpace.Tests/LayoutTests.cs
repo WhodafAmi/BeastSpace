@@ -359,3 +359,56 @@ public class GazeInputTests
         }
     }
 }
+
+public class LoadAndScaleTests
+{
+    [Theory]
+    [InlineData(SpaceSurface.Cylinder)]
+    [InlineData(SpaceSurface.Sphere)]
+    public void All_screens_move_away_and_back_without_overlaps(SpaceSurface surface)
+    {
+        var screens = Layouts.Build("three", 60, surface);
+        double width = SpaceLayout.BoxOf(screens[0], surface).HalfU, distance = SpaceLayout.MeanDistance(screens);
+        var order = screens.OrderBy(s => s.Yaw).Select(s => s.Id).ToList();
+        foreach (double factor in new[] { 1.6, 1 / 1.6, 0.7, 1 / 0.7 })
+        {
+            SpaceLayout.Scale(screens, factor, surface);
+            foreach (var a in screens) foreach (var b in screens) if (a != b) Assert.False(SpaceLayout.Overlap(a, b, surface), $"{factor}: {a.Name} и {b.Name}");
+            Assert.Equal(order, screens.OrderBy(s => s.Yaw).Select(s => s.Id));
+        }
+        Assert.Equal(distance, SpaceLayout.MeanDistance(screens), 2);
+        Assert.Equal(width, SpaceLayout.BoxOf(screens[0], surface).HalfU, 1);
+        SpaceLayout.Scale(screens, 2, surface);
+        Assert.True(SpaceLayout.BoxOf(screens[0], surface).HalfU < width);
+    }
+
+    [Fact]
+    public void Dragging_the_distance_slider_keeps_screens_in_place()
+    {
+        var screens = Layouts.Build("three", 60);
+        var start = screens.Select(s => s.Yaw).ToList();
+        for (int i = 1; i <= 60; i++) SpaceLayout.Scale(screens, (2 + i * 0.05) / SpaceLayout.MeanDistance(screens), SpaceSurface.Cylinder);
+        for (int i = 59; i >= 0; i--) SpaceLayout.Scale(screens, (2 + i * 0.05) / SpaceLayout.MeanDistance(screens), SpaceSurface.Cylinder);
+        for (int i = 0; i < screens.Count; i++) Assert.InRange(screens[i].Yaw, start[i] - 2, start[i] + 2);
+    }
+
+    [Fact]
+    public void Load_preset_is_recognised_until_changed_by_hand()
+    {
+        var w = new Workspace();
+        Assert.Equal(LoadPreset.Quality, w.Preset);
+        w.Apply(LoadPreset.Game);
+        Assert.Equal((1d, 10, true), (w.Density, w.UnfocusedFps, w.HalfRate));
+        Assert.Equal(LoadPreset.Game, w.Clone().Preset);
+        w.UnfocusedFps = 15;
+        Assert.Null(w.Preset);
+    }
+
+    [Fact]
+    public void Still_head_is_not_predicted_and_turning_head_is()
+    {
+        Assert.Equal(0f, HeadFusion.Lead(0.02f, 0.05f));
+        Assert.Equal(0.05f, HeadFusion.Lead(1f, 0.05f));
+        Assert.InRange(HeadFusion.Lead(0.1f, 0.05f), 0.001f, 0.049f);
+    }
+}

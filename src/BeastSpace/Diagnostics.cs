@@ -437,6 +437,29 @@ public static class Diagnostics
         catch (Exception e) when (e is InvalidOperationException or IOException) { Note($"Не вышло: {e.Message}"); return 1; }
     }
 
+    /// <summary>
+    /// --check-render ФАЙЛ: рендер настоящих экранов в окно за краем стола, по очереди с каждым режимом нагрузки.
+    /// Виртуальные мониторы и настройки не трогает и фокус не забирает, поэтому годится, пока за компьютером работают.
+    /// </summary>
+    public static async Task<int> CheckRenderAsync(string file)
+    {
+        var host = Session.Displays().Where(d => d.IsHost).ToList();
+        var ws = new Workspace { Screens = [.. host.Select((d, i) => new ScreenConfig { Source = ScreenSource.Physical, Name = $"Экран {i + 1}", SourceName = d.DeviceName, Width = d.Width, Height = d.Height, Yaw = (i - (host.Count - 1) / 2.0) * 45 })] };
+        var screens = ws.Screens.Zip(host, (c, d) => new ResolvedScreen(c, d.DeviceName, 0, d)).ToList();
+        var t = new StringBuilder();
+        foreach (var preset in Enum.GetValues<LoadPreset>())
+        {
+            ws.Apply(preset);
+            var offscreen = new DisplayInfo("CHECK", "", "", -30000, 100, 1280, 800, 120, false, false, 1);
+            using var engine = new RenderEngine(offscreen, new Scene(ws.Clone(), screens, false), () => default);
+            await Task.Delay(5000);
+            var s = engine.Stats;
+            t.AppendLine($"{preset}: кадров {s?.Fps:F0}/с, нарисовано {s?.DrawnFps:F0}/с, {s?.CpuMs:F1} мс; захват: {s?.Captures}");
+        }
+        await File.WriteAllTextAsync(file, t.ToString());
+        return 0;
+    }
+
     /// <summary>--update [аргументы]: обновляется без интерфейса и, если задано, запускает новую версию с этими аргументами.</summary>
     public static async Task<int> UpdateAsync(string[] next)
     {

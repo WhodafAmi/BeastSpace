@@ -311,6 +311,9 @@ public sealed class MainWindow : Window
                 case HotkeyAction.GazeRight: if (_session.Gaze.Mode == GazeMode.Move) _session.Gaze.NextAction(); else _session.Gaze.Click(true); break;
                 case HotkeyAction.GazeHold: _session.Gaze.ToggleHold(); break;
                 case HotkeyAction.GazeTouch: _session.Gaze.ToggleTouch(); break;
+                case HotkeyAction.ScreensCloser: StepScreens(1 / 1.1); break;
+                case HotkeyAction.ScreensFarther: StepScreens(1.1); break;
+                case HotkeyAction.NextPreset: SetPreset((LoadPreset)(((int?)Ws.Preset + 1 ?? 0) % PresetNames.Length)); if (_nav.SelectedIndex == 0) ShowPage(); break;
                 case HotkeyAction.ZoomIn: Ws.Zoom = Math.Min(400, Ws.Zoom * 1.1); SceneChanged(); break;
                 case HotkeyAction.ZoomOut: Ws.Zoom = Math.Max(25, Ws.Zoom / 1.1); SceneChanged(); break;
                 case HotkeyAction.BrightnessUp: await Step(VitureProtocol.GetBrightness, VitureProtocol.SetBrightness, VitureProtocol.ReportBrightness, 1, VitureProtocol.MaxBrightness); break;
@@ -370,6 +373,9 @@ public sealed class MainWindow : Window
             Ui.Row("Название", Ui.Input(Ws.Name, RenameWorkspace)),
             Ui.Row("Готовая раскладка", layouts),
             Ui.Row("Поверхность", Ui.Combo([(SpaceSurface.Cylinder, "Ровная стена — ряды стоят друг над другом"), (SpaceSurface.Sphere, "Сфера — каждый экран повёрнут к глазам")], Ws.Surface, v => { Ws.Surface = v; SpaceLayout.Tidy(Ws.Screens, v); SceneMoved(); Dispatcher.BeginInvoke(ShowPage); })),
+            Ui.Row("Нагрузка", Ui.Combo(PresetNames.Select((n, i) => (i, n)).Prepend((-1, "Своя (настроено вручную)")), Ws.Preset is { } now ? (int)now : -1, v => { if (v >= 0) SetPreset((LoadPreset)v); })),
+            Ui.Row("Экраны без взгляда", Ui.Combo([(0, "Обновлять каждый кадр"), (30, "30 раз в секунду"), (15, "15 раз в секунду"), (10, "10 раз в секунду"), (5, "5 раз в секунду")], Ws.UnfocusedFps, v => { Ws.UnfocusedFps = v; SceneChanged(); Dispatcher.BeginInvoke(ShowPage); })),
+            new NumberRow("Все экраны: расстояние", SpaceLayout.MinDistance, 8, 0.05, SpaceLayout.MeanDistance(Ws.Screens), "м", v => ScaleScreens(v / SpaceLayout.MeanDistance(Ws.Screens))),
             Ui.Row("Чёткость текста", Ui.Combo([(0d, $"Авто — по видеокарте{(_session is { Active: true } && Ws.Density == 0 ? $" (сейчас ×{_session.Density:0.#})" : "")}"), (1d, "Обычная ×1 — для слабой видеокарты"), (1.5, "Высокая ×1,5"), (2d, "Максимальная ×2 — без лесенки на буквах")], Ws.Density, SetDensity)),
             Ui.Check("Показывать и настоящие экраны этого компьютера", config.ShowHostScreens, ShowHost)));
         page.Children.Add(_map);
@@ -468,6 +474,33 @@ public sealed class MainWindow : Window
     }
 
     private List<ScreenConfig> NewScreens(string layout, int hz) => Layouts.Build(layout, hz, Ws.Surface, _session.HostScreens(), Ws.FovDiagonal);
+
+    private static readonly string[] PresetNames = ["Качество — всё на максимум", "Баланс — ×1,5, боковые 30 раз в секунду", "Игра — ×1, боковые 10 раз, каждый второй кадр"];
+
+    private void SetPreset(LoadPreset preset)
+    {
+        double density = Ws.Density;
+        Ws.Apply(preset);
+        _session.Engine?.ShowHint(HintImage.Draw($"Нагрузка: {PresetNames[(int)preset]}"), 3);
+        SceneChanged();
+        // Мониторы перестраиваются, только если меняется их плотность.
+        if (density != Ws.Density) SetDensity(Ws.Density);
+        Dispatcher.BeginInvoke(ShowPage);
+    }
+
+    /// <summary>Отодвигает или приближает все экраны разом.</summary>
+    private void ScaleScreens(double factor)
+    {
+        SpaceLayout.Scale(Ws.Screens, factor, Ws.Surface);
+        SceneMoved();
+    }
+
+    private void StepScreens(double factor)
+    {
+        ScaleScreens(factor);
+        _session.Engine?.ShowHint(HintImage.Draw($"Расстояние до экранов: {SpaceLayout.MeanDistance(Ws.Screens):0.00} м"), 1.5);
+        if (_nav.SelectedIndex == 0) ShowPage();
+    }
 
     /// <summary>Мониторы рисуют текст плотнее пикселей очков. Действует сразу: иначе кажется, что ничего не произошло.</summary>
     private void SetDensity(double density)
@@ -714,6 +747,7 @@ public sealed class MainWindow : Window
         [HotkeyAction.BrightnessUp] = "Яркость очков +", [HotkeyAction.BrightnessDown] = "Яркость очков −", [HotkeyAction.FilmDarker] = "Линзы темнее", [HotkeyAction.FilmLighter] = "Линзы светлее",
         [HotkeyAction.NextWorkspace] = "Следующее пространство",
         [HotkeyAction.GazeCursor] = "Режим курсора взглядом", [HotkeyAction.GazeMove] = "Режим расстановки взглядом", [HotkeyAction.GazeLeft] = "Левый щелчок / взять экран", [HotkeyAction.GazeRight] = "Правый щелчок / что меняет голова",
+        [HotkeyAction.ScreensCloser] = "Все экраны ближе", [HotkeyAction.ScreensFarther] = "Все экраны дальше", [HotkeyAction.NextPreset] = "Следующий режим нагрузки",
         [HotkeyAction.GazeHold] = "Зажать или отпустить левую кнопку", [HotkeyAction.GazeTouch] = "Палец на экране (прокрутка взглядом)",
     };
 

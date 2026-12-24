@@ -312,7 +312,7 @@ public class ConfigTests
         Assert.Equal((640, 7680, 24), (s.Width, s.Height, s.Hz));
         Assert.Equal(120, c.Active.FovDiagonal);
         Assert.Equal(3, c.Glasses.GyroBias.Length);
-        Assert.Equal(18, c.Hotkeys.Count);
+        Assert.Equal(21, c.Hotkeys.Count);
     }
 
     [Fact]

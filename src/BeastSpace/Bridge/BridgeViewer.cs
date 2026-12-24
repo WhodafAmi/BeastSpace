@@ -80,6 +80,7 @@ public sealed class BridgeViewer : IDisposable
             [FeatureLevel.Level_11_1, FeatureLevel.Level_11_0], out ID3D11Device? created, out ID3D11DeviceContext? createdContext).CheckError();
         using var device = created!;
         using var context = createdContext!;
+        GpuPriority.Raise(device);
         using (var mt = device.QueryInterface<ID3D11Multithread>()) mt.SetMultithreadProtected(true);
         Log.Info($"Мост: показ на {adapter.Description1.Description}, {_display.Width}×{_display.Height}, поток {_format.Width}×{_format.Height}@{_format.Hz}.");
 
@@ -256,7 +257,7 @@ public sealed class PoseTracker(Func<GlassesLink?> glasses)
     {
         Smoothing = meta.Smoothing;
         var p = Update();
-        pose = p.Valid ? HeadFusion.Predict(p.Orientation, p.AngularVelocity, Math.Clamp((float)Stopwatch.GetElapsedTime(p.Ticks).TotalSeconds + meta.PredictionSeconds, 0, 0.08f)) : default;
+        pose = p.Valid ? HeadFusion.Predict(p.Orientation, p.AngularVelocity, HeadFusion.Lead(p.AngularVelocity.Length(), Math.Clamp((float)Stopwatch.GetElapsedTime(p.Ticks).TotalSeconds + meta.PredictionSeconds, 0, 0.08f))) : default;
         return p.Valid;
     }
 }

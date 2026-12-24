@@ -127,6 +127,37 @@ public static class SpaceLayout
         s.Pitch = Math.Round(Math.Clamp(ToPitch(v, surface), -85, 85), 2) + 0.0;
     }
 
+    public const double MinDistance = 0.3, MaxDistance = 20;
+
+    /// <summary>Среднее расстояние до экранов, стоящих в пространстве.</summary>
+    public static double MeanDistance(IEnumerable<ScreenConfig> all) => all.Where(Solid).Select(s => s.Distance).DefaultIfEmpty(2).Average();
+
+    /// <summary>
+    /// Отодвигает (factor больше 1) или приближает все экраны разом. Их размер в метрах прежний, поэтому дальние выглядят меньше,
+    /// а места сдвигаются вместе с размерами: расстановка остаётся той же и без пересечений.
+    /// </summary>
+    public static void Scale(IEnumerable<ScreenConfig> all, double factor, SpaceSurface surface)
+    {
+        var screens = all.Where(Solid).ToList();
+        if (screens.Count == 0 || !double.IsFinite(factor) || factor <= 0) return;
+        factor = Math.Clamp(factor, Math.Min(1, screens.Max(s => MinDistance / s.Distance)), Math.Max(1, screens.Min(s => MaxDistance / s.Distance)));
+        var before = screens.Select(s => BoxOf(s, surface)).ToList();
+        foreach (var s in screens) s.Distance = Math.Round(s.Distance * factor, 3);
+        // Насколько изменились видимые размеры: во столько же раз сближаются или расходятся середины.
+        double across = screens.Select((s, i) => BoxOf(s, surface).HalfU / before[i].HalfU).Average();
+        double upright = screens.Select((s, i) => { var b = BoxOf(s, surface); return (b.Up + b.Down) / (before[i].Up + before[i].Down); }).Average();
+        double maxV = ToV(MaxPitch(surface), surface);
+        for (int i = 0; i < screens.Count; i++)
+            Put(screens[i], Math.Clamp(before[i].U * across, -180, 180), Math.Clamp(before[i].V * upright, -maxV, maxV), surface);
+        // От центра наружу: задетый краем экран уступает тому, что ближе к взгляду.
+        var placed = new List<ScreenConfig>();
+        foreach (var s in screens.OrderBy(s => Math.Abs(s.Yaw) + Math.Abs(s.Pitch)))
+        {
+            if (placed.Any(o => Overlap(s, o, surface))) Resolve(s, placed.Append(s), surface);
+            placed.Add(s);
+        }
+    }
+
     /// <summary>Ставит ряды друг над другом вплотную. Высота 0 приходится на ряд anchor, а без него — на середину.</summary>
     public static void Stack(IReadOnlyList<IReadOnlyList<ScreenConfig>> rows, int? anchor, SpaceSurface surface, double centerU = 0, double anchorV = 0)
     {
