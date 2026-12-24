@@ -22,6 +22,8 @@ public sealed class HeadFusion
     public Vector3 GyroBias { get; set; }
     public bool BiasReady { get; private set; }
     public float TiltGain { get; set; } = 0.6f;
+    /// <summary>Скорость головы (рад/с), при которой поправка наклона по акселерометру ослаблена вдвое.</summary>
+    private const float TiltFade = 0.1f;
     public long Samples { get; private set; }
 
     /// <summary>Сбрасывает ориентацию, оставляя накопленную калибровку гироскопа.</summary>
@@ -64,7 +66,10 @@ public sealed class HeadFusion
         if (trust > 0f)
         {
             var upInHead = Vector3.Transform(Vector3.UnitY, Quaternion.Conjugate(Orientation));
-            w += Vector3.Cross(s.Accel / g, upInHead) * (TiltGain * trust);
+            // На ходу акселерометр чувствует и само движение головы: поправка тянула бы горизонт вслед за ней,
+            // и экраны «плыли» бы. Поэтому исправляем наклон в основном тогда, когда голова почти стоит.
+            float moving = w.Length() / TiltFade;
+            w += Vector3.Cross(s.Accel / g, upInHead) * (TiltGain * trust / (1 + moving * moving));
         }
         Orientation = Quaternion.Normalize(Orientation * FromRotationVector(w * dt));
     }
@@ -74,10 +79,11 @@ public sealed class HeadFusion
         Quaternion.Normalize(q * FromRotationVector(angularVelocity * seconds));
 
     /// <summary>
-    /// На сколько секунд вперёд предсказывать при такой скорости головы (рад/с). Пока голова почти неподвижна,
-    /// прогноз только усиливал бы дрожь датчика, поэтому он плавно включается от 2 до 11 градусов в секунду.
+    /// На сколько секунд вперёд предсказывать при такой скорости головы (рад/с). Пока голова неподвижна,
+    /// прогноз только усиливал бы дрожь датчика, поэтому он включается от 0,3 до 2 градусов в секунду.
+    /// Позже включать нельзя: на медленном повороте экраны тянулись бы за головой.
     /// </summary>
-    public static float Lead(float speed, float seconds) => seconds * Math.Clamp((speed - 0.035f) / 0.16f, 0f, 1f);
+    public static float Lead(float speed, float seconds) => seconds * Math.Clamp((speed - 0.005f) / 0.03f, 0f, 1f);
 
     public static Quaternion FromRotationVector(Vector3 v)
     {
@@ -118,11 +124,17 @@ public sealed class HeadFusion
 
 public enum FollowMode { Anchored, SmoothFollow, HeadLocked }
 
-/// <summary>Сглаживание дрожания: чем быстрее движение, тем выше частота среза, поэтому в покое картинка стоит, а в повороте не отстаёт.</summary>
+/// <summary>
+/// Сглаживание дрожания: чем быстрее движение, тем выше частота среза. Отставание от головы вдобавок ограничено
+/// долями градуса — иначе экраны двигались бы вместе с ней и догоняли своё место после поворота.
+/// </summary>
 public sealed class PoseSmoother
 {
     private Quaternion _value = Quaternion.Identity;
     private bool _has;
+
+    /// <summary>Наибольшее отставание при сглаживании 100 %: около двух точек панели.</summary>
+    public const float MaxLagDeg = 0.05f;
 
     public void Reset() => _has = false;
 
@@ -131,6 +143,9 @@ public sealed class PoseSmoother
         if (!_has || smoothing <= 0) { _value = pose; _has = true; return pose; }
         float cutoff = 1f + (1f - smoothing) * 14f + speedRad * 60f;
         _value = Quaternion.Normalize(Quaternion.Slerp(_value, pose, 1f - MathF.Exp(-2f * MathF.PI * cutoff * dt)));
+        float lag = 2 * MathF.Acos(Math.Min(1f, MathF.Abs(Quaternion.Dot(_value, pose))));
+        float limit = smoothing * MaxLagDeg * MathF.PI / 180;
+        if (lag > limit) _value = Quaternion.Normalize(Quaternion.Slerp(_value, pose, 1 - limit / lag));
         return _value;
     }
 }

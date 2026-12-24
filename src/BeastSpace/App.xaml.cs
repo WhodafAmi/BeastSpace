@@ -33,6 +33,19 @@ public partial class App : Application
             Shutdown(await Diagnostics.CheckLookAsync(lookFolder));
             return;
         }
+        if (args is ["--play-tone", var toneDevice, var toneMs])
+        {
+            ShutdownMode = ShutdownMode.OnExplicitShutdown;
+            await Diagnostics.PlayToneAsync(toneDevice, int.Parse(toneMs));
+            Shutdown();
+            return;
+        }
+        if (args is ["--check-audio", var audioReport])
+        {
+            ShutdownMode = ShutdownMode.OnExplicitShutdown;
+            Shutdown(await Diagnostics.CheckAudioAsync(audioReport));
+            return;
+        }
         if (args is ["--check-render", var renderReport])
         {
             ShutdownMode = ShutdownMode.OnExplicitShutdown;

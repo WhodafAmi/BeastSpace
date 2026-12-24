@@ -99,7 +99,7 @@ public enum BridgeAnswer { Ok, Unknown, Busy, Asking, Declined, Confirm }
 /// <param name="Take">Очки нужны, даже если на том компьютере ими сейчас пользуются.</param>
 public sealed record BridgeWelcome(BridgeAnswer Answer, string Id, string Name, string Secret = "", bool Take = false);
 
-public enum BridgeMessage : byte { Hello = 1, State, Pose, HidRequest, HidReply, HidReport, VideoStart, VideoFrame, VideoAck, VideoStop, Hidden, Ping }
+public enum BridgeMessage : byte { Hello = 1, State, Pose, HidRequest, HidReply, HidReport, VideoStart, VideoFrame, VideoAck, VideoStop, Hidden, Ping, AudioFrame, AudioStop }
 
 /// <summary>Состояние хозяина очков. ProductId 0 — очки не подключены, Width 0 — их дисплея нет.</summary>
 public sealed record BridgeState(int ProductId, double ImuRate, bool ImuRunning, float Temperature, bool BiasReady, float[] Bias, int Width, int Height, int Hz, int Generation, double Fps, string Error);

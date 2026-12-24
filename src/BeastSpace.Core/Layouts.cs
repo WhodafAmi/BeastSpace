@@ -16,6 +16,13 @@ public static class Layouts
         ("ultra", "Ультраширокий 5120×1440"),
         ("code", "Код: центр + 2 вертикальных"),
         ("cockpit", "Кокпит: 4K + 4 боковых"),
+        ("focus", "Работа: большой по центру + 2 боковых"),
+        ("columns", "Документы и ленты: 3 вертикальных"),
+        ("chat", "Игра + чат справа"),
+        ("stream", "Стрим: чат, игра, пульт"),
+        ("cinema", "Кино и игры: изогнутый 21:9"),
+        ("light", "Лёгкий: 2 небольших для слабой видеокарты"),
+        ("monitoring", "Мониторинг: 4 × 2"),
     ];
 
     /// <param name="host">Настоящие экраны компьютера: встают рядом под остальными.</param>
@@ -67,9 +74,22 @@ public static class Layouts
                 rows = [];
                 break;
             }
+            case "focus": { var a = New(2560, 1440, 125); rows = [[New(), a, New()]]; break; }
+            case "columns": { var a = New(1080, 1920); rows = [[New(1080, 1920), a, New(1080, 1920)]]; break; }
+            case "chat": { var a = New(); rows = [[a, New(1080, 1920)]]; break; }
+            case "stream": { var a = New(); rows = [[New(1080, 1920), a, New()]]; break; }
+            case "cinema": rows = [[New(2560, 1080, 100, 80)]]; break;
+            case "light": rows = [[New(1600, 900), New(1600, 900)]]; break;
+            case "monitoring": { List<ScreenConfig> below = [New(), New(), New(), New()]; rows = [[New(), New(), New(), New()], below]; anchor = null; break; }
             default: throw new ArgumentException($"Неизвестная раскладка: {id}", nameof(id));
         }
         SpaceLayout.Stack(rows, anchor, surface);
+        // Где главный экран не в середине ряда, ряд сдвигается так, чтобы игра или работа были прямо перед глазами.
+        if (id is "chat" or "stream")
+        {
+            double shift = list[0].Yaw;
+            foreach (var s in list) s.Yaw = Math.Round(s.Yaw - shift, 2);
+        }
         AddHost(list, host ?? [], surface, fovDiagonal);
         return list;
 
@@ -86,7 +106,11 @@ public static class Layouts
         var above = screens.Where(s => s is { Enabled: true, HeadLocked: false }).Select(s => SpaceLayout.BoxOf(s, surface)).Where(b => Math.Abs(b.U) < half + b.HalfU).ToList();
         double bottom = above.Count == 0 ? double.NaN : above.Min(b => b.Bottom) - SpaceLayout.Gap;
         // На сфере нижний ряд сходится клином, поэтому точное место подбирает Resolve.
-        SpaceLayout.Stack([host], 0, surface, 0, double.IsNaN(bottom) ? 0 : bottom - host.Max(s => SpaceLayout.BoxOf(s, surface).Up));
+        double v = double.IsNaN(bottom) ? 0 : bottom - host.Max(s => SpaceLayout.BoxOf(s, surface).Up);
+        SpaceLayout.Stack([host], 0, surface, 0, v);
+        // Опущенный экран на стене занимает по высоте другой угол: без поправки он вставал бы впритык к верхним,
+        // и Windows могла бы принять их за один ряд.
+        if (!double.IsNaN(bottom)) SpaceLayout.Stack([host], 0, surface, 0, v + bottom - host.Max(s => SpaceLayout.BoxOf(s, surface).Top));
         screens.AddRange(host);
         foreach (var s in host) SpaceLayout.Resolve(s, screens, surface);
     }

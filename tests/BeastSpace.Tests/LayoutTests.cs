@@ -164,7 +164,7 @@ public class LayoutTests
         {
             var list = Layouts.Build(id, 60, host: [Pc(), Pc()]);
             var order = list.Where(s => s.Source == ScreenSource.Physical).Concat(list.Where(s => s.Source == ScreenSource.Virtual)).ToList();
-            Assert.Equal((1920, 0), DesktopLayout.Arrange(order, SpaceSurface.Cylinder)[1]);
+            Assert.True((1920, 0) == DesktopLayout.Arrange(order, SpaceSurface.Cylinder)[1], id);
         }
     }
 
@@ -422,11 +422,34 @@ public class LoadAndScaleTests
         Assert.Equal((int)(1920 * expected), w.Dense(w.Densities(cap)).Screens[0].Width);
     }
 
+    [Theory]
+    [InlineData("focus")]
+    [InlineData("columns")]
+    [InlineData("chat")]
+    [InlineData("stream")]
+    [InlineData("cinema")]
+    public void Main_screen_of_a_preset_is_straight_ahead(string id)
+    {
+        foreach (var surface in new[] { SpaceSurface.Cylinder, SpaceSurface.Sphere })
+        {
+            var main = Layouts.Build(id, 60, surface)[0];
+            Assert.Equal((0d, 0d), (main.Yaw, main.Pitch));
+        }
+    }
+
+    [Fact]
+    public void Every_preset_fits_into_the_driver()
+    {
+        foreach (var (id, _) in Layouts.All) Assert.InRange(Layouts.Build(id, 60).Count, 1, VddSettings.MaxMonitors);
+    }
+
     [Fact]
     public void Still_head_is_not_predicted_and_turning_head_is()
     {
-        Assert.Equal(0f, HeadFusion.Lead(0.02f, 0.05f));
+        Assert.Equal(0f, HeadFusion.Lead(0.004f, 0.05f));
         Assert.Equal(0.05f, HeadFusion.Lead(1f, 0.05f));
-        Assert.InRange(HeadFusion.Lead(0.1f, 0.05f), 0.001f, 0.049f);
+        Assert.InRange(HeadFusion.Lead(0.02f, 0.05f), 0.001f, 0.049f);
+        // На медленном повороте прогноз уже полный, иначе экраны тянутся за головой.
+        Assert.Equal(0.05f, HeadFusion.Lead(0.04f, 0.05f));
     }
 }

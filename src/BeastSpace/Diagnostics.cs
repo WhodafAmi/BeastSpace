@@ -13,6 +13,67 @@ namespace BeastSpace;
 /// <summary>Отчёт о системе и проверка всей цепочки без интерфейса (ключ --check).</summary>
 public static class Diagnostics
 {
+    /// <summary>Очень тихий тон (−50 дБ) на указанное устройство: для проверки захвата.</summary>
+    public static Task PlayToneAsync(string device, int ms) => Task.Run(() =>
+    {
+        using var player = new Wasapi.Player(device);
+        var tone = new short[AudioMix.Chunk];
+        for (int i = 0; i < tone.Length; i += 2) tone[i] = tone[i + 1] = (short)(100 * Math.Sin(2 * Math.PI * 500 * (i / 2) / AudioMix.Rate));
+        for (var clock = Stopwatch.StartNew(); clock.ElapsedMilliseconds < ms; Thread.Sleep(10)) player.Play(tone, tone.Length);
+    });
+
+    /// <summary>
+    /// Проверка захвата звука неслышным тоном на устройстве, в которое сейчас никто не играет: доходит ли он из этого
+    /// и из другого процесса и остаётся ли при выключенной программе или устройстве.
+    /// </summary>
+    public static Task<int> CheckAudioAsync(string report) => Task.Run(async () =>
+    {
+        var t = new StringBuilder();
+        int code = 1;
+        try
+        {
+            string usual = Wasapi.DefaultOutput();
+            var outputs = Wasapi.Outputs();
+            foreach (var o in outputs) t.AppendLine($"Вывод: {o.Name}{(o.Id == usual ? " (по умолчанию)" : "")}");
+            var spare = outputs.LastOrDefault(o => o.Id != usual && !Wasapi.IsMuted(o.Id)) ?? throw new InvalidOperationException("Нет свободного устройства вывода.");
+            t.AppendLine($"Проверяю на: {spare.Name}");
+            foreach (var (pid, ex) in new[] { ((uint)Environment.ProcessId, false), ((uint)Environment.ProcessId, false), ((uint)Environment.ProcessId, true), (4u, false), ((uint)Process.GetProcessesByName("explorer")[0].Id, false), ((uint)Process.GetProcessesByName("explorer")[0].Id, false) })
+                try { using var c = new Wasapi.Capture(pid, ex); t.AppendLine($"probe {pid} {ex}: ok"); }
+                catch (Exception e) { t.AppendLine($"probe {pid} {ex}: {e.HResult:X8}"); }
+            double Level(uint process, bool everythingElse)
+            {
+                using var capture = new Wasapi.Capture(process, everythingElse);
+                double sum = 0;
+                long count = 0;
+                for (var clock = Stopwatch.StartNew(); clock.ElapsedMilliseconds < 700; capture.Ready.WaitOne(10))
+                    capture.Read(s => { if (clock.ElapsedMilliseconds < 200) return; foreach (short v in s) sum += (double)v * v; count += s.Length; });
+                return count == 0 ? 0 : Math.Sqrt(sum / count);
+            }
+            uint me = (uint)Environment.ProcessId;
+            var tone = PlayToneAsync(spare.Id, 4000);
+            await Task.Delay(300);
+            double own = Level(me, false);
+            Wasapi.MuteProcess(me, true);
+            double programMuted = Level(me, false);
+            Wasapi.MuteProcess(me, false);
+            double deviceMuted;
+            Wasapi.Mute(spare.Id, true);
+            try { deviceMuted = Level(me, false); }
+            finally { Wasapi.Mute(spare.Id, false); }
+            await tone;
+            using var child = Process.Start(Environment.ProcessPath!, ["--play-tone", spare.Id, "3000"]);
+            await Task.Delay(1200);
+            double other = Level((uint)child.Id, false);
+            bool listed = Wasapi.SoundingProcesses().Contains((uint)child.Id);
+            await child.WaitForExitAsync();
+            t.AppendLine($"Свой тон: {own:F1}; программа выключена в микшере: {programMuted:F1}; устройство без звука: {deviceMuted:F1}; другой процесс: {other:F1}, виден в списке: {listed}");
+            code = own > 30 && other > 30 && listed ? 0 : 1;
+        }
+        catch (Exception e) { t.AppendLine(e.ToString()); }
+        File.WriteAllText(report, t.ToString());
+        return code;
+    });
+
     public static string Report(Session session)
     {
         var t = new StringBuilder();

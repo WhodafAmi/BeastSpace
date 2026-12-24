@@ -370,7 +370,7 @@ public sealed class RenderEngine : IDisposable
                 {
                     context.RSSetViewport(new Viewport(eye * eyeWidth, 0, eyeWidth, bufferHeight));
                     float offset = eyes == 2 ? (eye == 0 ? -0.5f : 0.5f) * (float)ws.IpdMm / 1000 : 0;
-                    var world = ScreenGeometry.View(head, offset) * projection;
+                    var world = ScreenGeometry.View(head, offset, ws.NeckModel) * projection;
                     var locked = ScreenGeometry.View(Quaternion.Identity, offset) * projection;
                     foreach (var m in meshes)
                     {

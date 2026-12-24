@@ -411,6 +411,7 @@ public sealed class BridgeHost : IDisposable
 
     private void ReceiveLoop(BridgeConnection c)
     {
+        Wasapi.Player? audio = null;
         try
         {
             while (ReferenceEquals(_client, c))
@@ -425,12 +426,22 @@ public sealed class BridgeHost : IDisposable
                             _ = AnswerAsync(c, sequence, id, packet.Data[4..].ToArray());
                             break;
                         case BridgeMessage.VideoStart: OpenViewer(c, packet.Read<BridgeVideo>()); break;
-                        case BridgeMessage.VideoStop: CloseViewer(); break;
+                        case BridgeMessage.VideoStop: CloseViewer(); audio?.Dispose(); audio = null; break;
+                        case BridgeMessage.AudioStop: audio?.Dispose(); audio = null; break;
+                        case BridgeMessage.AudioFrame when _viewer is not null && packet.Length == AudioMix.Chunk * 2:
+                            try
+                            {
+                                if (audio is null && Wasapi.Glasses() is { } output) audio = new Wasapi.Player(output.Id);
+                                audio?.Play(MemoryMarshal.Cast<byte, short>(packet.Data).ToArray(), AudioMix.Chunk);
+                            }
+                            catch (Exception e) { Log.Warn($"Bridge audio: {e.Message}"); audio?.Dispose(); audio = null; }
+                            break;
                         case BridgeMessage.Hidden when packet.Length == 1 && _viewer is { } h: h.Hidden = packet.Data[0] != 0; break;
                     }
             }
         }
         catch (Exception e) when (BridgeConnection.IsLinkError(e) || e is ArgumentException) { if (!_cancel.IsCancellationRequested && ReferenceEquals(_client, c)) Log.Warn($"Мост: связь прервана: {e.Message}"); }
+        audio?.Dispose();
         c.Dispose();
         lock (_gate) { if (!ReferenceEquals(_client, c)) return; _client = null; }
         CloseViewer();

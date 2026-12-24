@@ -781,13 +781,25 @@ public sealed class Session : IDisposable, IBridgeOwner
         _missing = 0;
         Gaze.Start();
         SetThreadExecutionState(0x80000003);
+        RefreshAudio();
         SetStatus(Running(target));
     }
 
     private string Running(DisplayInfo? target) => target is null ? "Предпросмотр запущен" : $"Вывод в очки{(Bridge is null ? "" : " через мост")}: {target.Width}×{target.Height} · {target.Hz} Гц";
 
+    private AudioRouter? _audio;
+    public void RefreshAudio()
+    {
+        _audio?.Dispose();
+        _audio = null;
+        if (Engine?.Target is null || Config.Audio.Mode == AudioMode.Off) return;
+        _audio = new AudioRouter(Config.Audio, Bridge);
+    }
+
     private void CloseEngine()
     {
+        _audio?.Dispose();
+        _audio = null;
         Gaze.Stop();
         var engine = Engine;
         Engine = null;

@@ -52,7 +52,7 @@ public sealed class MainWindow : Window
         MinHeight = 600;
         Background = Ui.Back;
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
-        _pages = [("Экраны", ScreensPage), ("Изображение", ImagePage), ("Слежение", TrackingPage), ("Очки", GlassesPage), ("Клавиши", HotkeysPage), ("Взгляд", GazePage), ("Мост", BridgePage), ("Система", SystemPage)];
+        _pages = [("Экраны", ScreensPage), ("Изображение", ImagePage), ("Слежение", TrackingPage), ("Очки", GlassesPage), ("Клавиши", HotkeysPage), ("Взгляд", GazePage), ("Мост", BridgePage), ("Система", SystemPage), ("Звук", AudioPage)];
 
         _start = Ui.Button("▶ В очки", () => Run(() => _session.StartAsync(false)), true);
         _preview = Ui.Button("Предпросмотр", () => Run(() => _session.StartAsync(true)));
@@ -670,6 +670,45 @@ public sealed class MainWindow : Window
         return page;
     }
 
+    private UIElement AudioPage()
+    {
+        var a = _session.Config.Audio;
+        void Apply() { _saveNeeded = true; _session.RefreshAudio(); }
+        var rows = new List<UIElement>
+        {
+            Ui.Row("Передавать", Ui.Combo([(AudioMode.Off, "Выключено"), (AudioMode.All, "Весь звук"), (AudioMode.Apps, "Выбранные приложения")], a.Mode, v => { a.Mode = v; Apply(); ShowPage(); })),
+            Ui.Label("Исходный звук Windows сохраняется.", 12, color: Ui.Muted)
+        };
+        try
+        {
+            rows.Add(Ui.Row("Наушники", Ui.Combo(Wasapi.Outputs().Select(d => (d.Id, d.Name)).Prepend(("", "VITURE (в том числе через мост)")), a.Output, v => { a.Output = v; Apply(); })));
+            if (a.Mode == AudioMode.Apps)
+            {
+                var names = AudioRouter.Processes().Select(p => p.Name).Concat(a.Apps).Distinct(StringComparer.OrdinalIgnoreCase).Order().ToArray();
+                var filter = new TextBox { MinHeight = 32 };
+                var list = new StackPanel();
+                void Filter()
+                {
+                    list.Children.Clear();
+                    foreach (var name in names.Where(n => n.Contains(filter.Text, StringComparison.OrdinalIgnoreCase)))
+                        list.Children.Add(Ui.Check(name, a.Apps.Contains(name, StringComparer.OrdinalIgnoreCase), yes =>
+                        {
+                            a.Apps.RemoveAll(n => n.Equals(name, StringComparison.OrdinalIgnoreCase));
+                            if (yes) a.Apps.Add(name);
+                            Apply();
+                        }));
+                }
+                filter.TextChanged += (_, _) => Filter();
+                rows.Add(Ui.Row("Поиск приложения", filter));
+                rows.Add(Ui.Button("Обновить список", ShowPage));
+                rows.Add(new ScrollViewer { Content = list, MaxHeight = 350, VerticalScrollBarVisibility = ScrollBarVisibility.Auto });
+                Filter();
+            }
+        }
+        catch (Exception e) { rows.Add(Ui.Label(e.Message, color: Ui.Warn)); }
+        return Ui.Section("Маршрутизация звука", [.. rows]);
+    }
+
     private UIElement TrackingPage()
     {
         var w = Ws;
@@ -680,7 +719,8 @@ public sealed class MainWindow : Window
             Row("Начинать следовать после", 2, 60, 1, w.FollowThreshold, "°", v => w.FollowThreshold = v),
             Row("Скорость следования", 0.5, 12, 0.1, w.FollowSpeed, "", v => w.FollowSpeed = v),
             Ui.Check("Центрировать и по высоте", w.RecenterPitch, v => { w.RecenterPitch = v; SceneChanged(); }),
-            Ui.Check("Не наклонять картинку вместе с головой", w.LockRoll, v => { w.LockRoll = v; SceneChanged(); })));
+            Ui.Check("Не наклонять картинку вместе с головой", w.LockRoll, v => { w.LockRoll = v; SceneChanged(); }),
+            Ui.Check("Модель шеи: экраны стоят на месте и при повороте головы", w.NeckModel, v => { w.NeckModel = v; SceneChanged(); })));
         page.Children.Add(Ui.Section("Датчики",
             Row("Сглаживание дрожания", 0, 100, 1, w.Smoothing, "%", v => w.Smoothing = v),
             Row("Упреждение движения", 0, 60, 1, w.PredictionMs, "мс", v => w.PredictionMs = v),
@@ -696,7 +736,7 @@ public sealed class MainWindow : Window
                 MessageBox.Show(this, "Положите очки на стол, нажмите OK и не трогайте их две секунды.", Title);
                 g.Recalibrate();
             })),
-            Ui.Label("Экраны отстают от головы — увеличьте упреждение. Забегают вперёд — уменьшите. Дрожат в покое — добавьте сглаживание.", 12, color: Ui.Muted)));
+            Ui.Label("Экраны едут вслед за головой — увеличьте упреждение. Забегают вперёд — уменьшите. Дрожат в покое — добавьте сглаживание.", 12, color: Ui.Muted)));
         return page;
     }
 

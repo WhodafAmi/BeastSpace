@@ -132,6 +132,51 @@ public class FusionTests
     }
 
     [Fact]
+    public void Head_shake_does_not_drag_the_horizon()
+    {
+        var f = new HeadFusion();
+        long ns = 0;
+        Run(f, Quaternion.Identity, _ => Vector3.Zero, 0.5f, Vector3.Zero, ref ns);
+        // Поворот со скоростью 1 рад/с, а акселерометр из-за рывка показывает «низ» с ошибкой 8°.
+        var q = Quaternion.Identity;
+        for (int i = 0; i < 1000; i++)
+        {
+            q = Quaternion.Normalize(q * HeadFusion.FromRotationVector(new Vector3(0, 1, 0) * Dt));
+            ns += (long)(Dt * 1e9);
+            var wrong = Quaternion.Normalize(q * Quaternion.CreateFromAxisAngle(Vector3.UnitX, 0.14f));
+            f.Update(new ImuSample(ns, new Vector3(0, 1, 0), Vector3.Transform(Vector3.UnitY, Quaternion.Conjugate(wrong)), 30), Dt);
+        }
+        Assert.True(MathF.Abs(Deg(ViewController.YawPitch(f.Orientation).Pitch)) < 0.3f);
+    }
+
+    [Theory]
+    [InlineData(0.02f)]
+    [InlineData(0.1f)]
+    [InlineData(1.5f)]
+    public void Full_smoothing_never_lets_screens_trail_the_head(float speed)
+    {
+        var smoother = new PoseSmoother();
+        for (int i = 0; i < 2000; i++)
+        {
+            var head = Quaternion.CreateFromYawPitchRoll(speed * Dt * i, 0, 0);
+            var shown = smoother.Update(head, 1, speed, Dt);
+            float lag = MathF.Abs(ViewController.YawPitch(head).Yaw - ViewController.YawPitch(shown).Yaw);
+            Assert.True(Deg(lag) <= PoseSmoother.MaxLagDeg + 0.03f, $"{Deg(lag)}");
+        }
+    }
+
+    [Fact]
+    public void Neck_model_moves_the_eyes_only_when_the_head_turns()
+    {
+        Assert.Equal(ScreenGeometry.View(Quaternion.Identity, 0.03f), ScreenGeometry.View(Quaternion.Identity, 0.03f, true));
+        var head = Quaternion.CreateFromYawPitchRoll(MathF.PI / 2, 0, 0);
+        // Повернувшись влево, глаза оказываются в девяти сантиметрах слева от оси шеи.
+        var eye = new Vector3(-0.09f, 0, 0.09f);
+        var seen = Vector3.Transform(eye, ScreenGeometry.View(head, 0, true));
+        Assert.True(seen.Length() < 1e-5f, $"{seen}");
+    }
+
+    [Fact]
     public void Gyro_bias_is_learned_and_yaw_does_not_drift()
     {
         var f = new HeadFusion();

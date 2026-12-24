@@ -44,9 +44,19 @@ public static class ScreenGeometry
         return tilt * Matrix4x4.CreateTranslation(0, up, -(float)s.Distance) * Matrix4x4.CreateRotationY(-Rad(s.Yaw));
     }
 
-    /// <summary>Вид для глаза, смещённого по горизонтали на eyeOffset метров.</summary>
-    public static Matrix4x4 View(Quaternion head, float eyeOffset) =>
-        Matrix4x4.CreateFromQuaternion(Quaternion.Conjugate(head)) * Matrix4x4.CreateTranslation(-eyeOffset, 0, 0);
+    /// <summary>От оси поворота шеи до глаз: выше на 7,5 см и впереди на 9 см.</summary>
+    public static readonly Vector3 NeckToEyes = new(0, 0.075f, -0.09f);
+
+    /// <summary>
+    /// Вид для глаза, смещённого по горизонтали на eyeOffset метров. С моделью шеи глаза при повороте головы ещё и
+    /// смещаются, как настоящие, — без этого ближние экраны чуть ехали бы вслед за головой.
+    /// </summary>
+    public static Matrix4x4 View(Quaternion head, float eyeOffset, bool neck = false)
+    {
+        var turn = Matrix4x4.CreateFromQuaternion(Quaternion.Conjugate(head));
+        if (neck) turn = Matrix4x4.CreateTranslation(NeckToEyes) * turn * Matrix4x4.CreateTranslation(-NeckToEyes);
+        return turn * Matrix4x4.CreateTranslation(-eyeOffset, 0, 0);
+    }
 
     /// <summary>Горизонтальный тангенс половины поля зрения из паспортной диагонали панели 16:10.</summary>
     public static float TanHalfHorizontal(double fovDiagonal) =>

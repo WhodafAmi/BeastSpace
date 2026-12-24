@@ -118,6 +118,8 @@ public sealed class Workspace
     public double FollowSpeed { get; set; } = 3;
     public bool LockRoll { get; set; }
     public bool RecenterPitch { get; set; } = true;
+    /// <summary>Учитывать смещение глаз при повороте головы вокруг шеи.</summary>
+    public bool NeckModel { get; set; } = true;
 
     public StereoMode Stereo { get; set; } = StereoMode.Auto;
     public double IpdMm { get; set; } = 65;
@@ -232,6 +234,7 @@ public sealed class AppConfig
     public List<HotkeyConfig> Hotkeys { get; set; } = [];
     public BridgeConfig Bridge { get; set; } = new();
     public GazeConfig Gaze { get; set; } = new();
+    public AudioConfig Audio { get; set; } = new();
     /// <summary>Показывать в пространстве и настоящие экраны этого компьютера.</summary>
     public bool ShowHostScreens { get; set; } = true;
     public string OutputDisplay { get; set; } = "";
@@ -294,6 +297,8 @@ public sealed class AppConfig
         if (Glasses.GyroBias is not { Length: 3 } || Glasses.GyroBias.Any(v => !float.IsFinite(v) || Math.Abs(v) > 0.2f)) Glasses.GyroBias = [0, 0, 0];
         Glasses.ImuRateCode = Math.Clamp(Glasses.ImuRateCode, 0, VitureProtocol.ImuRates.Length - 1);
         if (VitureProtocol.VideoModes.All(m => m.Code != Glasses.VideoMode)) Glasses.VideoMode = 0x36;
+        Audio ??= new();
+        Audio.Normalize();
         Gaze ??= new();
         Gaze.Smoothing = Clamp(Gaze.Smoothing, 0, 100, 50);
         Bridge ??= new();
