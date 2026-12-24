@@ -1,14 +1,17 @@
 ﻿# Сборка, подпись и архив для переноса: powershell -ExecutionPolicy Bypass -File packaging\release.ps1
+# -TestVersion и -Dist нужны только для проверки обновления.
+param([string]$TestVersion, [string]$Dist)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
-$dist = Join-Path $root 'dist'
+$dist = if ($Dist) { $Dist } else { Join-Path $root 'dist' }
 $version = ([xml](Get-Content (Join-Path $root 'src\BeastSpace\BeastSpace.csproj'))).SelectSingleNode('//Version').InnerText
+if ($TestVersion) { $version = $TestVersion }
 # У каждой версии своя папка: прошлая может быть запущена.
 $build = Join-Path $dist $version
 $dotnet = Join-Path $env:USERPROFILE '.dotnet-sdk\dotnet.exe'
 if (-not (Test-Path $dotnet)) { $dotnet = 'dotnet' }
 
-& $dotnet publish (Join-Path $root 'src\BeastSpace') -c Release -o $build --nologo
+& $dotnet publish (Join-Path $root 'src\BeastSpace') -c Release -o $build --nologo "-p:Version=$version"
 if ($LASTEXITCODE) { throw 'Сборка не удалась.' }
 
 # Ключ неэкспортируемый и живёт только в хранилище этого пользователя: в репозиторий и архив попадает лишь .cer.
@@ -19,9 +22,19 @@ if (-not $cert) {
         -KeyLength 3072 -HashAlgorithm SHA256 -NotAfter (Get-Date).AddYears(5) -TextExtension '2.5.29.19={critical}{text}ca=false'
 }
 
+# По этому сертификату установленные копии проверяют обновления: с другим ключом они новую версию не примут.
+$known = New-Object Security.Cryptography.X509Certificates.X509Certificate2 (Join-Path $PSScriptRoot 'update.cer')
+if ($known.Thumbprint -ne $cert.Thumbprint) { throw 'Ключ подписи не совпадает с packaging\update.cer.' }
+
 $exe = Join-Path $build 'BeastSpace.exe'
 $signature = Set-AuthenticodeSignature -FilePath $exe -Certificate $cert -HashAlgorithm SHA256 -TimestampServer 'http://timestamp.digicert.com'
 if ($signature.SignerCertificate.Thumbprint -ne $cert.Thumbprint -or -not $signature.TimeStamperCertificate) { throw "Подпись не поставлена: $($signature.StatusMessage)" }
+
+$hash = (Get-FileHash $exe -Algorithm SHA256).Hash
+$key = [Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPrivateKey($cert)
+$proof = $key.SignData([Text.Encoding]::ASCII.GetBytes("BeastSpace|$version|$hash"), [Security.Cryptography.HashAlgorithmName]::SHA256, [Security.Cryptography.RSASignaturePadding]::Pkcs1)
+$manifest = @{ version = $version; sha256 = $hash; signature = [Convert]::ToBase64String($proof) } | ConvertTo-Json -Compress
+[IO.File]::WriteAllText((Join-Path $build 'update.json'), $manifest)
 
 $package = Join-Path $dist 'package'
 if (Test-Path $package) { Remove-Item $package -Recurse -Force }

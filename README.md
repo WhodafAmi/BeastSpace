@@ -2,6 +2,11 @@
 
 Виртуальные мониторы в пространстве для очков VITURE Beast. Windows 10 (2004+) и 11, x64. Один файл `BeastSpace.exe`, установка не нужна.
 
+**[Скачать последнюю версию](https://github.com/WhodafAmi/BeastSpace/releases/latest)**: для первой установки берите zip и один раз запустите из него `setup.cmd`.
+
+- **Обновления.** Программа сама находит новую версию и показывает кнопку «Обновить до …»: скачивает, проверяет подпись автора, перезапускается. Отключается на странице «Система».
+- **Отправить логи.** Кнопка открывает на GitHub готовую заявку со сжатым журналом, остаётся нажать Create. Имя пользователя, код моста, почта и внешние адреса из отчёта убираются.
+
 ## Запуск
 
 1. Подключите Beast по USB-C (порт должен отдавать видео), закройте SpaceWalker.
@@ -53,6 +58,8 @@
 dotnet test --project tests/BeastSpace.Tests
 dotnet publish src/BeastSpace -c Release -o dist
 ```
+
+Выпуск: поднять `<Version>`, `packaging\release.ps1`, коммит, `packaging\publish.cmd`. Присланные журналы: `packaging\read-logs.ps1`.
 
 Подписанный exe и архив для другого ПК: `powershell -ExecutionPolicy Bypass -File packaging\release.ps1` → `dist\BeastSpace-<версия>-win-x64.zip`.
 Подпись самоподписанная: на другом ПК один раз запустите `setup.cmd` из архива. Для Smart App Control нужен сертификат публичного центра.

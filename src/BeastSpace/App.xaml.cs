@@ -13,20 +13,27 @@ public partial class App : Application
     protected override async void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
+        string[] args = Updater.FinishRestart(e.Args);
         Log.Info($"BeastSpace {typeof(App).Assembly.GetName().Version?.ToString(3)}, {Environment.OSVersion.VersionString}, администратор: {(VirtualDisplayDriver.IsAdministrator ? "да" : "нет")}, видеокарты: {string.Join(", ", Rendering.RenderEngine.AdapterNames())}.");
-        if (e.Args is ["--check", _, ..])
+        if (args is ["--check", _, ..])
         {
             ShutdownMode = ShutdownMode.OnExplicitShutdown;
-            Shutdown(await Diagnostics.CheckAsync(e.Args));
+            Shutdown(await Diagnostics.CheckAsync(args));
             return;
         }
-        if (e.Args is ["--check-host", _, ..])
+        if (args is ["--check-host", _, ..])
         {
             ShutdownMode = ShutdownMode.OnExplicitShutdown;
-            Shutdown(await Diagnostics.CheckHostAsync(e.Args));
+            Shutdown(await Diagnostics.CheckHostAsync(args));
             return;
         }
-        if (e.Args is ["--shots", var folder])
+        if (args is ["--update", .. var next])
+        {
+            ShutdownMode = ShutdownMode.OnExplicitShutdown;
+            Shutdown(await Diagnostics.UpdateAsync(next));
+            return;
+        }
+        if (args is ["--shots", var folder])
         {
             ShutdownMode = ShutdownMode.OnExplicitShutdown;
             var window = new MainWindow(new Session(AppConfig.CreateDefault())) { ShowActivated = false, WindowStartupLocation = WindowStartupLocation.Manual, Left = -20000, Height = 1500 };

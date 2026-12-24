@@ -12,17 +12,19 @@
     <NoWarn>$(NoWarn);WPF0001</NoWarn>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <AssemblyName>BeastSpace</AssemblyName>
-    <Version>0.2.1</Version>
+    <Version>0.3.0</Version>
     <SatelliteResourceLanguages>ru</SatelliteResourceLanguages>
     <SelfContained>true</SelfContained>
     <PublishSingleFile>true</PublishSingleFile>
     <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
     <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
     <DebugType>embedded</DebugType>
+    <PathMap>$([System.IO.Path]::GetFullPath('$(MSBuildProjectDirectory)/../..'))=/_</PathMap>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\BeastSpace.Core\BeastSpace.Core.csproj" />
     <EmbeddedResource Include="Driver\*" LogicalName="driver/%(Filename)%(Extension)" />
+    <EmbeddedResource Include="..\..\packaging\update.cer" LogicalName="update.cer" />
     <EmbeddedResource Include="Shaders\*.hlsl" LogicalName="shaders/%(Filename)%(Extension)" />
   </ItemGroup>
   <ItemGroup>

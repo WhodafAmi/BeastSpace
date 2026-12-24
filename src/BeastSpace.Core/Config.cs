@@ -127,6 +127,10 @@ public sealed class AppConfig
     public bool CursorFollowsGaze { get; set; }
     public bool ArrangeDesktop { get; set; } = true;
     public bool CompatibleCapture { get; set; }
+    /// <summary>Искать новую версию при запуске.</summary>
+    public bool CheckUpdates { get; set; } = true;
+    /// <summary>Пользователь уже согласился, что отправленный журнал виден всем.</summary>
+    public bool LogsArePublicAccepted { get; set; }
     /// <summary>Видеокарта для виртуальных мониторов; пусто — та, к которой подключены очки.</summary>
     public string VirtualGpu { get; set; } = "";
 

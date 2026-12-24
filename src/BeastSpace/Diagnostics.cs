@@ -102,6 +102,7 @@ public static class Diagnostics
             if (session.Engine is null) throw new InvalidOperationException(session.Status);
             SavePng(await session.Engine.SnapshotAsync().WaitAsync(TimeSpan.FromSeconds(5)), Path.Combine(folder, "frame.png"));
             await File.WriteAllTextAsync(Path.Combine(folder, "report.txt"), Report(session));
+            await File.WriteAllTextAsync(Path.Combine(folder, "log-link.txt"), LogSender.BuildLink(Report(session), LogSender.ReadLog()));
             if (args.Contains("--fake-glasses"))
             {
                 // Роль очков играет последний виртуальный монитор: проверяем полноэкранное стерео без железа.
@@ -159,6 +160,19 @@ public static class Diagnostics
         }
         await File.WriteAllTextAsync(Path.Combine(folder, "report.txt"), report.ToString());
         return 0;
+    }
+
+    /// <summary>--update [аргументы]: обновляется без интерфейса и, если задано, запускает новую версию с этими аргументами.</summary>
+    public static async Task<int> UpdateAsync(string[] next)
+    {
+        try
+        {
+            if (await Updater.CheckAsync() is not { } update) { Log.Info("Обновлений нет."); return 0; }
+            await Updater.InstallAsync(update, _ => { });
+            if (next.Length > 0) Updater.Restart(next);
+            return 0;
+        }
+        catch (InvalidOperationException e) { Log.Error("Обновление", e); return 1; }
     }
 
     /// <summary>Очки без железа: плавно качают головой и отвечают на команды.</summary>

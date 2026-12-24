@@ -19,7 +19,7 @@ public sealed class MainWindow : Window
     private readonly Session _session;
     private readonly ContentControl _page = new();
     private readonly TextBlock _status = Ui.Label("", 13), _stats = Ui.Label("", 12, color: Ui.Muted);
-    private readonly Button _start, _preview, _stop, _apply;
+    private readonly Button _start, _preview, _stop, _apply, _update;
     private readonly ListBox _nav = new() { BorderThickness = new Thickness(0), Background = System.Windows.Media.Brushes.Transparent };
     private readonly SpaceMap _map = new() { Height = 300, Margin = new Thickness(0, 0, 0, 12) };
     private readonly DispatcherTimer _second = new() { Interval = TimeSpan.FromSeconds(1) }, _fast = new() { Interval = TimeSpan.FromMilliseconds(50) };
@@ -30,6 +30,8 @@ public sealed class MainWindow : Window
     private TextBlock? _report, _bridgeStatus;
     private bool _busy, _closing, _glassesSeen, _saveNeeded;
     private int _fastTicks;
+    private UpdateManifest? _newVersion;
+    private DateTime _nextUpdateCheck;
 
     private Workspace Ws => _session.Workspace;
 
@@ -50,7 +52,9 @@ public sealed class MainWindow : Window
         _stop = Ui.Button("■ Стоп", () => Run(_session.StopAsync));
         _apply = Ui.Button("Применить режимы мониторов", () => Run(async () => { _apply!.Visibility = Visibility.Collapsed; await _session.ApplyMonitorsAsync(); }), true);
         _apply.Visibility = Visibility.Collapsed;
-        var buttons = Ui.Wrap(_start, _preview, _stop, Ui.Button("Центр", () => _session.Engine?.Recenter()), _apply);
+        _update = Ui.Button("", () => Run(InstallUpdateAsync), true);
+        _update.Visibility = Visibility.Collapsed;
+        var buttons = Ui.Wrap(_start, _preview, _stop, Ui.Button("Центр", () => _session.Engine?.Recenter()), Ui.Button("Отправить логи", SendLogs), _apply, _update);
         var info = new StackPanel { Margin = new Thickness(0, 6, 0, 0) };
         info.Children.Add(_status);
         info.Children.Add(_stats);
@@ -77,7 +81,7 @@ public sealed class MainWindow : Window
         _map.Moved += _ => SceneChanged();
         _session.Changed += () => Dispatcher.BeginInvoke(Refresh);
         _session.GlassesReported += (id, value) => Dispatcher.BeginInvoke(() => { if (_glassesRows.TryGetValue(id, out var row)) row.Show(value); });
-        _second.Tick += async (_, _) => { if (_busy) return; await _session.TickAsync(); Refresh(); if (_saveNeeded) Save(); };
+        _second.Tick += async (_, _) => { if (_busy) return; await _session.TickAsync(); Refresh(); if (_saveNeeded) Save(); if (_session.Config.CheckUpdates && DateTime.UtcNow > _nextUpdateCheck) await CheckUpdatesAsync(); };
         _fast.Tick += (_, _) => FastTick();
         _nav.SelectedIndex = 0;
         Refresh();
@@ -144,6 +148,48 @@ public sealed class MainWindow : Window
             using var file = File.Create(Path.Combine(folder, $"{i + 1}.png"));
             encoder.Save(file);
         }
+    }
+
+    /// <summary>Тихая проверка раз в шесть часов: без сети программа работает как обычно.</summary>
+    private async Task CheckUpdatesAsync()
+    {
+        _nextUpdateCheck = DateTime.UtcNow.AddHours(6);
+        try { ShowUpdate(await Updater.CheckAsync()); }
+        catch (InvalidOperationException e) { Log.Warn(e.Message); }
+    }
+
+    private void ShowUpdate(UpdateManifest? update)
+    {
+        _newVersion = update;
+        _update.Content = $"Обновить до {update?.Version}";
+        _update.Visibility = update is null ? Visibility.Collapsed : Visibility.Visible;
+    }
+
+    private async Task InstallUpdateAsync()
+    {
+        if (_newVersion is not { } update) return;
+        _update.IsEnabled = false;
+        try
+        {
+            await Updater.InstallAsync(update, percent => Dispatcher.BeginInvoke(() => _update.Content = $"Скачиваю {percent}%"));
+            Updater.Restart();
+        }
+        catch { ShowUpdate(update); throw; }
+        finally { _update.IsEnabled = true; }
+        Close();
+    }
+
+    private void SendLogs()
+    {
+        var c = _session.Config;
+        if (!c.LogsArePublicAccepted)
+        {
+            if (MessageBox.Show(this, "Откроется страница GitHub с готовым отчётом: войдите в свой аккаунт и нажмите Create.\n\nОтчёт виден всем. Имя пользователя, код моста, почта и внешние адреса из него убираются, остаются сведения о видеокарте, дисплеях и ошибках.\n\nПродолжить?",
+                Title, MessageBoxButton.OKCancel, MessageBoxImage.Information) != MessageBoxResult.OK) return;
+            c.LogsArePublicAccepted = true;
+            _saveNeeded = true;
+        }
+        Run(() => Task.Run(() => LogSender.Send(_session)));
     }
 
     private async void Run(Func<Task> action)
@@ -655,6 +701,15 @@ public sealed class MainWindow : Window
             Option("Расставлять мониторы в Windows так же, как в пространстве", c.ArrangeDesktop, v => c.ArrangeDesktop = v),
             Option("Оставлять виртуальные мониторы после остановки", c.KeepVirtualMonitors, v => c.KeepVirtualMonitors = v),
             Option("Совместимый захват (если экран чёрный или мерцает)", c.CompatibleCapture, v => c.CompatibleCapture = v)));
+        page.Children.Add(Ui.Section("Обновления",
+            Ui.Label($"Установлена версия {Updater.Current.ToString(3)}. Новые берутся с github.com и ставятся, только если подписаны автором.", 12, color: Ui.Muted),
+            Option("Искать новую версию самостоятельно", c.CheckUpdates, v => c.CheckUpdates = v),
+            Ui.Wrap(Ui.Button("Проверить сейчас", () => Run(async () =>
+            {
+                ShowUpdate(await Updater.CheckAsync());
+                if (_newVersion is null) MessageBox.Show(this, "Установлена последняя версия.", Title);
+                else await InstallUpdateAsync();
+            })))));
         page.Children.Add(Ui.Section("Драйвер виртуальных мониторов",
             Ui.Label("Ставится сам при первом запуске с виртуальными мониторами. Windows один раз спросит разрешение на драйвер, подписанный SignPath Foundation.", 12, color: Ui.Muted),
             Ui.Wrap(Ui.Button("Установить сейчас", () => Run(() => Task.Run(VirtualDisplayDriver.Install))),

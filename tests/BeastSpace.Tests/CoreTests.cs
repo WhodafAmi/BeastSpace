@@ -425,3 +425,64 @@ public class BridgeTests
         Assert.False(VitureProtocol.IsKnownRequest(0xFFFF));
     }
 }
+
+public class UpdateTests
+{
+    private static (byte[] Certificate, Func<string, string, string> Manifest) Signer()
+    {
+        var key = System.Security.Cryptography.RSA.Create(2048);
+        var request = new System.Security.Cryptography.X509Certificates.CertificateRequest("CN=Test", key, System.Security.Cryptography.HashAlgorithmName.SHA256, System.Security.Cryptography.RSASignaturePadding.Pkcs1);
+        byte[] cert = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(1)).RawData;
+        return (cert, (version, hash) =>
+        {
+            byte[] s = key.SignData(System.Text.Encoding.ASCII.GetBytes($"BeastSpace|{version}|{hash}"), System.Security.Cryptography.HashAlgorithmName.SHA256, System.Security.Cryptography.RSASignaturePadding.Pkcs1);
+            return $$"""{"version":"{{version}}","sha256":"{{hash}}","signature":"{{Convert.ToBase64String(s)}}"}""";
+        });
+    }
+
+    [Fact]
+    public void Only_a_signed_manifest_is_accepted()
+    {
+        var (cert, sign) = Signer();
+        string hash = new('A', 64), json = sign("1.2.3", hash);
+        Assert.Equal("1.2.3", UpdateManifest.Parse(json, cert)?.Version);
+        Assert.Null(UpdateManifest.Parse(json, Signer().Certificate));
+        Assert.Null(UpdateManifest.Parse(json.Replace("1.2.3", "1.2.4"), cert));
+        Assert.Null(UpdateManifest.Parse(json.Replace(hash, new string('B', 64)), cert));
+        Assert.Null(UpdateManifest.Parse("{}", cert));
+        Assert.Null(UpdateManifest.Parse("<html>", cert));
+        Assert.Null(UpdateManifest.Parse(sign("../../x", hash), cert));
+    }
+
+    [Theory]
+    [InlineData("0.3.1", true)]
+    [InlineData("0.3.0", false)]
+    [InlineData("0.2.9", false)]
+    [InlineData("0.10.0", true)]
+    public void Older_or_same_version_is_not_an_update(string version, bool newer) =>
+        Assert.Equal(newer, new UpdateManifest(version, "", "").IsNewerThan(new Version(0, 3, 0, 0)));
+}
+
+public class LogReportTests
+{
+    [Fact]
+    public void Private_data_is_removed_and_useful_data_stays()
+    {
+        string text = LogReport.Clean(@"C:\Users\Иван Петров\Desktop\x.cs код 192.168.1.20/ABCD-EFGH-JKMN-PQRS и ABCDEFGH01234567 a.b@mail.com 8.8.8.8 192.168.1.20 на DESKTOP-7 вошёл ivan, Windows 10.0.19045.0, 35CA:1201", "ivan", "DESKTOP-7");
+        foreach (string s in new[] { "Петров", "ABCD", "0123", "mail", "8.8.8.8", "DESKTOP-7", "ivan" }) Assert.DoesNotContain(s, text);
+        foreach (string s in new[] { "192.168.1.20", "10.0.19045.0", "35CA:1201", @"\Desktop\x.cs" }) Assert.Contains(s, text);
+    }
+
+    [Fact]
+    public void Long_log_keeps_its_end_and_fits()
+    {
+        var random = new Random(1);
+        string log = string.Join('\n', Enumerable.Range(0, 5000).Select(i => $"строка {i} {random.NextInt64():X}"));
+        string packed = LogReport.Pack("шапка", log, 5000);
+        Assert.InRange(packed.Length, 4000, 5000);
+        string text = LogReport.Unpack(packed);
+        Assert.StartsWith("шапка\n", text);
+        Assert.EndsWith(log[^40..], text);
+        Assert.Equal("шапка\nкоротко", LogReport.Unpack(LogReport.Pack("шапка", "коротко", 5000)));
+    }
+}
