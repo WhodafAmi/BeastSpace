@@ -24,7 +24,7 @@ public static class Firewall
             if (_allowed) return;
             _allowed = true;
             if (!VirtualDisplayDriver.IsAdministrator) { Log.Warn("Брандмауэр: нет прав администратора, правила для моста не добавлены."); return; }
-            Netsh($"delete rule name=\"{RuleName}\"");
+            Delete();
             foreach (string protocol in new[] { "TCP", "UDP" })
                 if (Netsh($"add rule name=\"{RuleName}\" dir=in action=allow protocol={protocol} remoteip=localsubnet program=\"{Environment.ProcessPath}\"") is var code and not 0)
                     Log.Warn($"Правило брандмауэра {protocol} не добавлено: код {code}.");
@@ -32,14 +32,31 @@ public static class Firewall
     }
 
     /// <summary>Убирает разрешения при выходе из программы.</summary>
+    /// <remarks>Только свои: у копии из другой папки они остаются, как и у второй копии этого же файла.</remarks>
     public static void Remove()
     {
         lock (Gate)
         {
             if (!_allowed) return;
             _allowed = false;
-            if (VirtualDisplayDriver.IsAdministrator) Netsh($"delete rule name=\"{RuleName}\"");
+            if (VirtualDisplayDriver.IsAdministrator && !AnotherCopyRuns()) Delete();
         }
+    }
+
+    /// <summary>Правила с нашим именем для этого exe; чужие пути не трогаются.</summary>
+    private static void Delete() => Netsh($"delete rule name=\"{RuleName}\" dir=in program=\"{Environment.ProcessPath}\"");
+
+    private static bool AnotherCopyRuns()
+    {
+        using var self = Process.GetCurrentProcess();
+        bool found = false;
+        foreach (var other in Process.GetProcessesByName(self.ProcessName))
+            using (other)
+            {
+                try { found |= other.Id != self.Id && string.Equals(other.MainModule?.FileName, Environment.ProcessPath, StringComparison.OrdinalIgnoreCase); }
+                catch (Exception e) when (e is System.ComponentModel.Win32Exception or InvalidOperationException) { }
+            }
+        return found;
     }
 
     /// <summary>Есть ли включённые правила, которые запрещают входящие именно этой программе в текущих сетях.</summary>
