@@ -36,12 +36,12 @@ public static unsafe class VirtualDisplayDriver
         }
     }
 
-    private readonly record struct Device(string InstanceId, bool Started, bool Disabled);
+    private readonly record struct Device(string InstanceId, bool Started, bool Disabled, uint Problem);
 
     private static List<Device> Devices()
     {
         var list = new List<Device>();
-        ForEachDevice((set, data, status, problem) => list.Add(new(InstanceId(set, data), (status & DN_STARTED) != 0, problem == CM_PROB_DISABLED)));
+        ForEachDevice((set, data, status, problem) => list.Add(new(InstanceId(set, data), (status & DN_STARTED) != 0, problem == CM_PROB_DISABLED, problem)));
         return list.OrderBy(d => d.InstanceId, StringComparer.OrdinalIgnoreCase).ToList();
     }
 
@@ -88,6 +88,29 @@ public static unsafe class VirtualDisplayDriver
         RequireAdministrator();
         Install();
 
+        // На ноутбуке с двумя видеокартами мониторы могут не работать на выбранной: тогда её выбирает Windows.
+        if (_gpuRejected == gpuName) gpuName = "";
+        if (TryApply(screens, gpuName, arrange, out string problem)) return VirtualDisplays();
+        Log.Warn($"{problem} Устройства: {DescribeDevices()}. Дисплеи: {DisplayManager.Describe()}");
+        if (gpuName.Length > 0)
+        {
+            Log.Info($"Повторяю без привязки к видеокарте {gpuName}.");
+            bool better = TryApply(screens, "", arrange, out string second);
+            if (better) { _gpuRejected = gpuName; return VirtualDisplays(); }
+            Log.Warn($"{second} Устройства: {DescribeDevices()}. Дисплеи: {DisplayManager.Describe()}");
+        }
+        // Монитор с другим разрешением полезнее, чем никакого.
+        var result = VirtualDisplays();
+        return result.Count > 0 ? result : throw new InvalidOperationException($"{problem} Подробности: %LOCALAPPDATA%\\BeastSpace\\log.txt");
+    }
+
+    private static string? _gpuRejected;
+
+    /// <summary>Для проверки: основные способы считаются неудачными, работают только запасные.</summary>
+    public static bool TestFallbacks { get; set; }
+
+    private static bool TryApply(IReadOnlyList<ScreenConfig> screens, string gpuName, bool arrange, out string problem)
+    {
         string xml = VddSettings.Build(screens, gpuName);
         if (!File.Exists(SettingsPath) || File.ReadAllText(SettingsPath) != xml)
         {
@@ -98,9 +121,15 @@ public static unsafe class VirtualDisplayDriver
         for (int missing = screens.Count - Devices().Count; missing > 0; missing--) AddDevice(ExtractPackage());
         SetEnabled(screens.Count);
         var current = WaitForDisplays(screens.Count);
-        Configure(screens, current, arrange);
-        return VirtualDisplays();
+        if (current.Count == 0) { problem = "Windows не подключила ни одного виртуального монитора."; return false; }
+        var wrong = Configure(screens, current, arrange);
+        problem = current.Count < screens.Count ? $"Windows подключила {current.Count} из {screens.Count} виртуальных мониторов."
+            : wrong.Count > 0 ? $"Режим не приняли: {string.Join(", ", wrong.Select(w => $"{w.Device} {w.Width}×{w.Height}@{w.Hz}"))}." : "";
+        if (TestFallbacks && gpuName.Length > 0) problem = "Проверка запасного пути.";
+        return problem.Length == 0;
     }
+
+    private static string DescribeDevices() => string.Join(", ", Devices().Select(d => $"{d.InstanceId[(d.InstanceId.LastIndexOf('\\') + 1)..]} {(d.Started ? "работает" : d.Disabled ? "отключено" : "не работает")} (код {d.Problem})"));
 
     public static List<DisplayInfo> VirtualDisplays() =>
         DisplayManager.GetDisplays().Where(d => d.IsVirtual).OrderBy(d => d.Ordinal).ToList();
@@ -117,16 +146,36 @@ public static unsafe class VirtualDisplayDriver
             bool enabled = wanted.Contains(InstanceId(set, data));
             if (enabled == (problem != CM_PROB_DISABLED)) return;
             RequireAdministrator();
-            var p = new SP_PROPCHANGE_PARAMS
-            {
-                cbSize = (uint)sizeof(SP_CLASSINSTALL_HEADER), installFunction = DIF_PROPERTYCHANGE,
-                stateChange = enabled ? DICS_ENABLE : DICS_DISABLE, scope = DICS_FLAG_GLOBAL,
-            };
-            if (!SetupDiSetClassInstallParamsW(set, data, &p, (uint)sizeof(SP_PROPCHANGE_PARAMS))
-                || !SetupDiCallClassInstaller(DIF_PROPERTYCHANGE, set, data)) throw new Win32Exception();
+            Switch(set, data, enabled);
             changed++;
         });
         if (changed > 0) Log.Info($"Виртуальных мониторов включено: {wanted.Count}.");
+    }
+
+    /// <summary>Включает или отключает устройство. Сразу после смены раскладки Windows иногда отказывает, поэтому есть повторы и запасной путь.</summary>
+    private static void Switch(nint set, SP_DEVINFO_DATA* data, bool enable)
+    {
+        int error = 0, fallback = 0;
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            if (attempt > 0) Thread.Sleep(500);
+            var p = new SP_PROPCHANGE_PARAMS
+            {
+                cbSize = (uint)sizeof(SP_CLASSINSTALL_HEADER), installFunction = DIF_PROPERTYCHANGE,
+                stateChange = enable ? DICS_ENABLE : DICS_DISABLE, scope = DICS_FLAG_GLOBAL,
+            };
+            if (!TestFallbacks && SetupDiSetClassInstallParamsW(set, data, &p, (uint)sizeof(SP_PROPCHANGE_PARAMS)) && SetupDiCallClassInstaller(DIF_PROPERTYCHANGE, set, data)) return;
+            error = Marshal.GetLastWin32Error();
+            fallback = enable ? CM_Enable_DevNode(data->DevInst, 0) : CM_Disable_DevNode(data->DevInst, 0);
+            if (fallback == 0) { Log.Info($"Монитор {(enable ? "включён" : "отключён")} запасным путём (основной: код {error})."); return; }
+        }
+        uint status = 0, problem = 0;
+        CM_Get_DevNode_Status(&status, &problem, data->DevInst, 0);
+        string details = $"коды {error}/{fallback}, состояние 0x{status:X}, проблема {problem}";
+        if (enable) throw new InvalidOperationException($"Windows не включила виртуальный монитор ({details}).");
+        // Лишний монитор на рабочем столе хуже, чем повторное создание устройства в следующий раз.
+        if (!SetupDiCallClassInstaller(DIF_REMOVE, set, data)) throw new InvalidOperationException($"Windows не отключила виртуальный монитор ({details}, удаление: код {Marshal.GetLastWin32Error()}).");
+        Log.Warn($"Виртуальный монитор не отключался ({details}) и удалён: при следующем запуске создастся заново.");
     }
 
     /// <summary>Полностью убирает устройство и пакет драйвера, возвращает чужие настройки, если они были.</summary>
@@ -138,7 +187,7 @@ public static unsafe class VirtualDisplayDriver
         {
             if (InfName(set, data) is { } inf) infs.Add(inf);
             if (!SetupDiCallClassInstaller(DIF_REMOVE, set, data)) throw new Win32Exception();
-        });
+        }, includeAbsent: true);
         foreach (string inf in infs.Distinct())
             if (!SetupUninstallOEMInfW(inf, SUOI_FORCEDELETE, 0)) Log.Warn($"Пакет {inf} не удалён: код {Marshal.GetLastWin32Error()}.");
         if (File.Exists(BackupPath)) File.Move(BackupPath, SettingsPath, true);
@@ -149,23 +198,24 @@ public static unsafe class VirtualDisplayDriver
         Log.Info("Драйвер виртуальных мониторов удалён.");
     }
 
-    private static void Configure(IReadOnlyList<ScreenConfig> screens, List<DisplayInfo> displays, bool arrange)
+    private static List<Placement> Configure(IReadOnlyList<ScreenConfig> screens, List<DisplayInfo> displays, bool arrange)
     {
         var others = DisplayManager.GetDisplays().Where(d => !d.IsVirtual).ToList();
         int x0 = others.Count == 0 ? 0 : others.Max(d => d.X + d.Width);
         int y0 = others.FirstOrDefault(d => d.X + d.Width == x0)?.Y ?? 0;
         var places = Layouts.ArrangeDesktop(screens, x0, y0);
-        for (int i = 0; i < screens.Count; i++)
+        int count = Math.Min(screens.Count, displays.Count);
+        var wrong = DisplayManager.Arrange(Enumerable.Range(0, count).Select(i =>
         {
             var (x, y) = arrange ? places[i] : (displays[i].X, displays[i].Y);
-            DisplayManager.Stage(displays[i].DeviceName, screens[i].Width, screens[i].Height, screens[i].Hz, x, y);
-        }
-        DisplayManager.Commit();
-        for (int i = 0; i < screens.Count; i++)
+            return new Placement(displays[i].DeviceName, screens[i].Width, screens[i].Height, screens[i].Hz, x, y);
+        }).ToList());
+        for (int i = 0; i < count; i++)
         {
             int actual = DisplayManager.SetScale(displays[i].DeviceName, screens[i].ScalePercent);
             if (actual != screens[i].ScalePercent) Log.Warn($"{screens[i].Name}: масштаб {screens[i].ScalePercent}% недоступен, установлен {actual}%.");
         }
+        return wrong;
     }
 
     private static List<DisplayInfo> WaitForDisplays(int count)
@@ -180,10 +230,10 @@ public static unsafe class VirtualDisplayDriver
             {
                 // Windows могла запомнить другую топологию для этого набора дисплеев.
                 extended = true;
-                DisplayManager.ExtendDesktop();
+                try { DisplayManager.ExtendDesktop(); }
+                catch (Win32Exception e) { Log.Warn($"Режим «Расширить» не включился: {e.Message} ({e.NativeErrorCode})"); }
             }
-            if (DateTime.UtcNow > deadline)
-                throw new TimeoutException($"Windows подключила {list.Count} из {count} виртуальных мониторов. Состояние драйвера: {State}.");
+            if (DateTime.UtcNow > deadline) return list.Take(count).ToList();
             Thread.Sleep(150);
         }
     }
@@ -217,7 +267,8 @@ public static unsafe class VirtualDisplayDriver
 
     private delegate void DeviceVisitor(nint set, SP_DEVINFO_DATA* data, uint status, uint problem);
 
-    private static void ForEachDevice(DeviceVisitor visit)
+    /// <param name="includeAbsent">Обойти и записи об удалённых устройствах: включать и отключать их нельзя, только стереть.</param>
+    private static void ForEachDevice(DeviceVisitor visit, bool includeAbsent = false)
     {
         nint set = SetupDiGetClassDevsW(ref _displayClass, null, 0, 0);
         if (set == -1) throw new Win32Exception();
@@ -230,7 +281,7 @@ public static unsafe class VirtualDisplayDriver
                 if (!SetupDiGetDeviceRegistryPropertyW(set, &data, SPDRP_HARDWAREID, null, buffer, (uint)buffer.Length, null)) continue;
                 if (!Encoding.Unicode.GetString(buffer).Split('\0').Contains(HardwareId, StringComparer.OrdinalIgnoreCase)) continue;
                 uint status = 0, problem = 0;
-                CM_Get_DevNode_Status(&status, &problem, data.DevInst, 0);
+                if (CM_Get_DevNode_Status(&status, &problem, data.DevInst, 0) != 0 && !includeAbsent) continue;
                 visit(set, &data, status, problem);
             }
         }
@@ -275,5 +326,7 @@ public static unsafe class VirtualDisplayDriver
     [DllImport("setupapi", SetLastError = true, CharSet = CharSet.Unicode)] private static extern bool SetupUninstallOEMInfW(string inf, uint flags, nint reserved);
     [DllImport("setupapi", SetLastError = true, CharSet = CharSet.Unicode)] private static extern bool SetupDiGetDeviceInstanceIdW(nint set, SP_DEVINFO_DATA* data, char* id, uint size, uint* required);
     [DllImport("newdev", SetLastError = true, CharSet = CharSet.Unicode)] private static extern bool UpdateDriverForPlugAndPlayDevicesW(nint hwnd, string hardwareId, string inf, uint flags, int* reboot);
+    [DllImport("cfgmgr32")] private static extern int CM_Enable_DevNode(uint devInst, uint flags);
+    [DllImport("cfgmgr32")] private static extern int CM_Disable_DevNode(uint devInst, uint flags);
     [DllImport("cfgmgr32")] private static extern int CM_Get_DevNode_Status(uint* status, uint* problem, uint devInst, uint flags);
 }

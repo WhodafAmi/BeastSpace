@@ -42,9 +42,24 @@ public sealed class BridgeClient : IDisposable
         try { return new BridgeClient(await BridgeConnection.ConnectAsync(code, cancel.Token), bitrate); }
         catch (Exception e) when (e is OperationCanceledException or System.Net.Sockets.SocketException)
         {
-            throw new IOException($"Компьютер с очками {code.Host} не отвечает. Проверьте, что на нём запущен BeastSpace с включённым мостом и оба компьютера в одной сети.");
+            throw new IOException(await Task.Run(() => Explain(code.Host, e)));
         }
     }
+
+    private static string Explain(string host, Exception e)
+    {
+        if (e is System.Net.Sockets.SocketException { SocketErrorCode: System.Net.Sockets.SocketError.ConnectionRefused })
+            return $"Компьютер {host} в сети, но раздача очков на нём выключена. Включите её там на странице «Мост».";
+        // На запрос адреса компьютер отвечает, даже когда брандмауэр отбрасывает всё остальное.
+        var mac = new byte[8];
+        int length = mac.Length;
+        bool present = System.Net.IPAddress.TryParse(host, out var ip) && SendARP(BitConverter.ToUInt32(ip.GetAddressBytes()), 0, mac, ref length) == 0 && length > 0;
+        return present
+            ? $"Компьютер с очками {host} в сети, но не принимает подключение: его блокирует брандмауэр или антивирус на том компьютере, либо раздача там выключена. Обновите там BeastSpace, включите раздачу заново и согласитесь разрешить подключения."
+            : $"Компьютера с очками {host} нет в этой сети. Проверьте, что он включён, подключён к той же сети и код свежий: адрес мог смениться.";
+    }
+
+    [DllImport("iphlpapi")] private static extern int SendARP(uint destination, uint source, byte[] mac, ref int length);
 
     internal bool Send(Action send)
     {

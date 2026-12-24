@@ -2,10 +2,13 @@
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
 $dist = Join-Path $root 'dist'
+$version = ([xml](Get-Content (Join-Path $root 'src\BeastSpace\BeastSpace.csproj'))).SelectSingleNode('//Version').InnerText
+# У каждой версии своя папка: прошлая может быть запущена.
+$build = Join-Path $dist $version
 $dotnet = Join-Path $env:USERPROFILE '.dotnet-sdk\dotnet.exe'
 if (-not (Test-Path $dotnet)) { $dotnet = 'dotnet' }
 
-& $dotnet publish (Join-Path $root 'src\BeastSpace') -c Release -o $dist --nologo
+& $dotnet publish (Join-Path $root 'src\BeastSpace') -c Release -o $build --nologo
 if ($LASTEXITCODE) { throw 'Сборка не удалась.' }
 
 # Ключ неэкспортируемый и живёт только в хранилище этого пользователя: в репозиторий и архив попадает лишь .cer.
@@ -16,11 +19,10 @@ if (-not $cert) {
         -KeyLength 3072 -HashAlgorithm SHA256 -NotAfter (Get-Date).AddYears(5) -TextExtension '2.5.29.19={critical}{text}ca=false'
 }
 
-$exe = Join-Path $dist 'BeastSpace.exe'
+$exe = Join-Path $build 'BeastSpace.exe'
 $signature = Set-AuthenticodeSignature -FilePath $exe -Certificate $cert -HashAlgorithm SHA256 -TimestampServer 'http://timestamp.digicert.com'
 if ($signature.SignerCertificate.Thumbprint -ne $cert.Thumbprint -or -not $signature.TimeStamperCertificate) { throw "Подпись не поставлена: $($signature.StatusMessage)" }
 
-$version = ([xml](Get-Content (Join-Path $root 'src\BeastSpace\BeastSpace.csproj'))).SelectSingleNode('//Version').InnerText
 $package = Join-Path $dist 'package'
 if (Test-Path $package) { Remove-Item $package -Recurse -Force }
 New-Item -ItemType Directory $package | Out-Null

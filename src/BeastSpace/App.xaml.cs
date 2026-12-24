@@ -13,6 +13,7 @@ public partial class App : Application
     protected override async void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
+        Log.Info($"BeastSpace {typeof(App).Assembly.GetName().Version?.ToString(3)}, {Environment.OSVersion.VersionString}, администратор: {(VirtualDisplayDriver.IsAdministrator ? "да" : "нет")}, видеокарты: {string.Join(", ", Rendering.RenderEngine.AdapterNames())}.");
         if (e.Args is ["--check", _, ..])
         {
             ShutdownMode = ShutdownMode.OnExplicitShutdown;

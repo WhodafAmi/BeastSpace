@@ -75,6 +75,7 @@ public static class Diagnostics
             for (int i = 0; i < ws.Screens.Count; i++) { ws.Screens[i].Source = ScreenSource.Physical; ws.Screens[i].SourceName = displays[i].DeviceName; }
         }
         config.CompatibleCapture = args.Contains("--wgc");
+        VirtualDisplayDriver.TestFallbacks = args.Contains("--fallbacks");
         config.VirtualGpu = Option("--gpu") ?? "";
         if (args.Contains("--fake-glasses")) ws.Screens.Add(new ScreenConfig { Name = "Очки", Width = 3840, Height = 1200, Yaw = 90 });
         if (Option("--window") is { } title) ws.Screens = [new ScreenConfig { Source = ScreenSource.Window, SourceName = title }];
@@ -124,7 +125,7 @@ public static class Diagnostics
     }
 
     /// <summary>
-    /// --check-host папка [--seconds N] [--still] [--size ШxВ] [--delay мс] [--secret код]: раздаёт поддельные очки, которые крутят головой, и показывает поток в окне.
+    /// --check-host папка [--seconds N] [--still] [--size ШxВ] [--delay мс] [--secret код] [--unblock]: раздаёт поддельные очки, которые крутят головой, и показывает поток в окне.
     /// Вторая копия с --check --bridge код проверяет весь мост без железа.
     /// </summary>
     public static async Task<int> CheckHostAsync(string[] args)
@@ -138,6 +139,7 @@ public static class Diagnostics
         string primary = Session.Displays().First(d => d.Primary).DeviceName;
         var display = new DisplayInfo(primary, "Поддельные очки", "", 0, 0, size[0], size[1], 120, false, false, 1);
         using var host = new BridgeHost(new BridgeConfig { Port = 47811, ShareSecret = Option("--secret") ?? "" }, () => glasses, () => display, windowed: true);
+        if (args.Contains("--unblock")) { Firewall.Unblock(); host.CheckFirewall(); }
         await File.WriteAllTextAsync(Path.Combine(folder, "code.txt"), host.Code);
         var report = new StringBuilder();
         int shot = 0;

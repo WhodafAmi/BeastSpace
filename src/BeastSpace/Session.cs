@@ -58,7 +58,7 @@ public sealed class Session : IDisposable
                 SetStatus("Подключаю очки…");
                 await PrepareGlassesAsync();
             }
-            SetStatus("Создаю виртуальные мониторы…");
+            SetStatus("Создаю виртуальные мониторы… В первый раз это занимает до минуты.");
             await ApplyMonitorsCoreAsync();
             if (preview) StartEngine(null);
             else if (await WaitForGlassesDisplayAsync() is { } display) StartEngine(display);
@@ -291,7 +291,12 @@ public sealed class Session : IDisposable
             switch (s.Source)
             {
                 case ScreenSource.Virtual:
-                    if (virtualIndex < _virtual.Count) screens.Add(new(s, _virtual[virtualIndex].DeviceName, 0));
+                    if (virtualIndex < _virtual.Count)
+                    {
+                        // Windows могла дать не то разрешение, что просили: форма экрана должна совпасть с картинкой.
+                        if (displays.FirstOrDefault(d => d.DeviceName == _virtual[virtualIndex].DeviceName) is { } v) (s.Width, s.Height) = (v.Width, v.Height);
+                        screens.Add(new(s, _virtual[virtualIndex].DeviceName, 0));
+                    }
                     virtualIndex++;
                     break;
                 case ScreenSource.Physical:
@@ -411,7 +416,10 @@ public sealed class Session : IDisposable
 
     private static void DisableMonitors()
     {
-        if (VirtualDisplayDriver.IsAdministrator) VirtualDisplayDriver.SetEnabled(false);
+        if (!VirtualDisplayDriver.IsAdministrator) return;
+        // Откат не должен заслонять ошибку, из-за которой он начался, и мешать остановке.
+        try { VirtualDisplayDriver.SetEnabled(false); }
+        catch (Exception e) when (e is InvalidOperationException or System.ComponentModel.Win32Exception) { Log.Error("Отключение виртуальных мониторов", e); }
     }
 
     private void SetStatus(string text)

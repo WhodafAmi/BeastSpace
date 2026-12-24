@@ -11,6 +11,9 @@ public sealed record DisplayInfo(string DeviceName, string FriendlyName, string 
 }
 
 /// <summary>Перечисление дисплеев Windows, видеорежимы, положение и масштаб.</summary>
+/// <summary>Желаемый режим и место дисплея на рабочем столе.</summary>
+public readonly record struct Placement(string Device, int Width, int Height, int Hz, int X, int Y);
+
 public static unsafe class DisplayManager
 {
     public static List<DisplayInfo> GetDisplays()
@@ -54,6 +57,71 @@ public static unsafe class DisplayManager
         m.dmPositionY = y;
         int r = ChangeDisplaySettingsExW(device, &m, 0, CDS_UPDATEREGISTRY | CDS_NORESET, 0);
         if (r != 0) throw new InvalidOperationException($"{device} не принимает режим {width}×{height}@{hz} (код {r}).");
+    }
+
+    /// <summary>
+    /// Ставит режимы и места всем дисплеям сразу. На части ноутбуков обычный способ отвечает кодом -1,
+    /// поэтому повторяет его, а затем задаёт раскладку через SetDisplayConfig. Возвращает дисплеи, которые режим не приняли.
+    /// </summary>
+    public static List<Placement> Arrange(IReadOnlyList<Placement> places)
+    {
+        for (int attempt = 0; attempt < 3 && !VirtualDisplayDriver.TestFallbacks; attempt++)
+        {
+            if (attempt > 0) Thread.Sleep(400);
+            try
+            {
+                foreach (var p in places) Stage(p.Device, p.Width, p.Height, p.Hz, p.X, p.Y);
+                Commit();
+                if (WaitForModes(places) is { Count: 0 } done) return done;
+            }
+            catch (InvalidOperationException e) { Log.Warn($"Режимы мониторов, попытка {attempt + 1}: {e.Message}"); }
+        }
+        int r = ApplyConfig(places);
+        var wrong = WaitForModes(places);
+        Log.Info($"Раскладка через SetDisplayConfig: код {r}, не приняли режим: {wrong.Count} из {places.Count}.");
+        return wrong;
+    }
+
+    private static List<Placement> WaitForModes(IReadOnlyList<Placement> places)
+    {
+        for (int i = 0; ; i++)
+        {
+            var now = GetDisplays().ToDictionary(d => d.DeviceName);
+            var wrong = places.Where(p => !now.TryGetValue(p.Device, out var d) || d.Width != p.Width || d.Height != p.Height || Math.Abs(d.Hz - p.Hz) > 1).ToList();
+            if (wrong.Count == 0 || i == 10) return wrong;
+            Thread.Sleep(100);
+        }
+    }
+
+    private static int ApplyConfig(IReadOnlyList<Placement> places)
+    {
+        var (paths, modes) = QueryConfig();
+        if (paths.Length == 0) return -1;
+        for (int i = 0; i < paths.Length; i++)
+        {
+            string device = SourceName(paths[i]);
+            if (places.FirstOrDefault(p => p.Device == device) is not { Device: not null } place || paths[i].sourceModeIdx >= modes.Length) continue;
+            ref var mode = ref modes[paths[i].sourceModeIdx];
+            (mode.width, mode.height, mode.x, mode.y) = ((uint)place.Width, (uint)place.Height, place.X, place.Y);
+            // Подробности сигнала Windows подберёт сама по частоте, но прогрессивную развёртку требует указать, иначе код 87.
+            paths[i].targetModeIdx = uint.MaxValue;
+            (paths[i].refreshNum, paths[i].refreshDen, paths[i].scanLine) = ((uint)place.Hz, 1, SCANLINE_PROGRESSIVE);
+        }
+        fixed (PATH_INFO* pp = paths) fixed (MODE_INFO* pm = modes)
+            return SetDisplayConfig((uint)paths.Length, pp, (uint)modes.Length, pm, SDC_APPLY | SDC_USE_SUPPLIED | SDC_ALLOW_CHANGES | SDC_SAVE);
+    }
+
+    /// <summary>Сведения для журнала: по ним видно, почему дисплей не принял режим.</summary>
+    public static string Describe()
+    {
+        var lines = GetDisplays().Select(d =>
+        {
+            int modes = 0;
+            var m = NewMode();
+            while (EnumDisplaySettingsExW(d.DeviceName, (uint)modes, &m, 0)) modes++;
+            return $"{d.DeviceName} «{d.FriendlyName}» {d.Width}×{d.Height}@{d.Hz} ({d.X},{d.Y}) {d.AdapterName}{(d.Primary ? ", основной" : "")}{(d.IsVirtual ? ", виртуальный" : "")}{(d.CloneCount > 1 ? ", дублируется" : "")}, режимов {modes}";
+        });
+        return string.Join("; ", lines);
     }
 
     public static void Commit()
@@ -133,21 +201,23 @@ public static unsafe class DisplayManager
         return DisplayConfigGetDeviceInfo(&s.header) == 0 ? new string(s.viewGdiDeviceName) : "";
     }
 
-    private static PATH_INFO[] QueryPaths()
+    private static PATH_INFO[] QueryPaths() => QueryConfig().Paths;
+
+    private static (PATH_INFO[] Paths, MODE_INFO[] Modes) QueryConfig()
     {
         for (int attempt = 0; attempt < 5; attempt++)
         {
             uint pathCount, modeCount;
-            if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &pathCount, &modeCount) != 0) return [];
+            if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &pathCount, &modeCount) != 0) return ([], []);
             var paths = new PATH_INFO[pathCount];
             var modes = new MODE_INFO[modeCount];
             int r;
             fixed (PATH_INFO* pp = paths) fixed (MODE_INFO* pm = modes)
                 r = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &pathCount, pp, &modeCount, pm, null);
-            if (r == 0) return paths[..(int)pathCount];
-            if (r != ERROR_INSUFFICIENT_BUFFER) return [];
+            if (r == 0) return (paths[..(int)pathCount], modes[..(int)modeCount]);
+            if (r != ERROR_INSUFFICIENT_BUFFER) return ([], []);
         }
-        return [];
+        return ([], []);
     }
 
     private static DEVMODE NewMode() => new() { dmSize = (ushort)sizeof(DEVMODE) };
@@ -156,6 +226,7 @@ public static unsafe class DisplayManager
     private const uint DM_POSITION = 0x20, DM_PELSWIDTH = 0x80000, DM_PELSHEIGHT = 0x100000, DM_DISPLAYFREQUENCY = 0x400000;
     private const uint CDS_UPDATEREGISTRY = 1, CDS_NORESET = 0x10000000;
     private const uint QDC_ONLY_ACTIVE_PATHS = 2, SDC_APPLY = 0x80, SDC_TOPOLOGY_EXTEND = 4;
+    private const uint SDC_USE_SUPPLIED = 0x20, SDC_SAVE = 0x200, SDC_ALLOW_CHANGES = 0x400, SCANLINE_PROGRESSIVE = 1;
     private const int ERROR_INSUFFICIENT_BUFFER = 122;
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
@@ -195,8 +266,15 @@ public static unsafe class DisplayManager
         public uint targetStatus, flags;
     }
 
-    [StructLayout(LayoutKind.Sequential)]
-    private struct MODE_INFO { public fixed byte data[64]; }
+    /// <summary>DISPLAYCONFIG_MODE_INFO; поля после adapterId верны только для режима источника.</summary>
+    [StructLayout(LayoutKind.Explicit, Size = 64)]
+    private struct MODE_INFO
+    {
+        [FieldOffset(16)] public uint width;
+        [FieldOffset(20)] public uint height;
+        [FieldOffset(28)] public int x;
+        [FieldOffset(32)] public int y;
+    }
 
     [StructLayout(LayoutKind.Sequential, Pack = 4)]
     private struct HEADER { public int type; public uint size; public long adapterId; public uint id; }

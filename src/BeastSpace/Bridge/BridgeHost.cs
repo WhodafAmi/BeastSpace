@@ -15,7 +15,6 @@ namespace BeastSpace.Bridge;
 public sealed class BridgeHost : IDisposable
 {
     public const ushort Recalibrate = 0xFFFF;
-    private const string RuleName = "BeastSpace: мост";
     private readonly Func<GlassesLink?> _glasses;
     private readonly Func<DisplayInfo?> _findDisplay;
     private readonly bool _windowed;
@@ -49,15 +48,24 @@ public sealed class BridgeHost : IDisposable
         _tracker = new PoseTracker(glasses);
         _certificate = CreateCertificate();
         _listener = new TcpListener(IPAddress.Any, _port);
+        // Правило только для своей сети и только пока мост включён; порядок важен, см. Firewall.Allow.
+        Firewall.Allow(_port);
         try { _listener.Start(4); }
-        catch (SocketException e) { _certificate.Dispose(); throw new InvalidOperationException($"Порт {_port} занят другой программой ({e.SocketErrorCode})."); }
-        // Правило только для своей сети и только пока мост включён.
-        Firewall($"delete rule name=\"{RuleName}\"");
-        Firewall($"add rule name=\"{RuleName}\" dir=in action=allow protocol=TCP localport={_port} remoteip=localsubnet program=\"{Environment.ProcessPath}\"");
+        catch (SocketException e) { Firewall.Remove(); _certificate.Dispose(); throw new InvalidOperationException($"Порт {_port} занят другой программой ({e.SocketErrorCode})."); }
         _ = AcceptLoop();
         _pump = new Thread(PumpLoop) { IsBackground = true, Name = "Мост: датчики", Priority = ThreadPriority.Highest };
         _pump.Start();
-        Log.Info($"Мост открыт на порту {_port}.");
+        Log.Info($"Мост открыт на порту {_port}, адрес {LocalAddress()}.");
+        CheckFirewall();
+    }
+
+    /// <summary>Что в брандмауэре помешает подключиться; пусто, если помех не видно.</summary>
+    public string Obstacle { get; private set; } = "";
+
+    public void CheckFirewall()
+    {
+        Obstacle = Firewall.Problem();
+        if (Obstacle.Length > 0) Log.Warn($"Мост: {Obstacle}");
     }
 
     public string Code => new BridgeCode(LocalAddress(), _port, _secret).ToString();
@@ -78,18 +86,6 @@ public sealed class BridgeHost : IDisposable
         using var temporary = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddYears(1));
         // Schannel не берёт ключ, существующий только в памяти: нужен круг через PKCS#12.
         return X509CertificateLoader.LoadPkcs12(temporary.Export(X509ContentType.Pkcs12), null);
-    }
-
-    private static void Firewall(string arguments)
-    {
-        if (!VirtualDisplayDriver.IsAdministrator) return;
-        try
-        {
-            using var p = Process.Start(new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "netsh.exe"), $"advfirewall firewall {arguments}") { CreateNoWindow = true, UseShellExecute = false });
-            if (p is null || !p.WaitForExit(5000)) return;
-            if (p.ExitCode != 0 && arguments.StartsWith("add")) Log.Warn($"Правило брандмауэра не добавлено: код {p.ExitCode}.");
-        }
-        catch (System.ComponentModel.Win32Exception e) { Log.Warn($"Брандмауэр: {e.Message}"); }
     }
 
     private async Task AcceptLoop()
@@ -267,7 +263,7 @@ public sealed class BridgeHost : IDisposable
         CloseViewer();
         _pump.Join(2000);
         if (_subscribed is not null) _subscribed.Reported -= OnReported;
-        Firewall($"delete rule name=\"{RuleName}\"");
+        Firewall.Remove();
         _certificate.Dispose();
         Log.Info("Мост закрыт.");
     }

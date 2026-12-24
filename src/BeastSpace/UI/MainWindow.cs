@@ -91,7 +91,7 @@ public sealed class MainWindow : Window
         _second.Start();
         _fast.Start();
         // Раздача пережила перезапуск: ноутбук достаточно включить.
-        if (_session.Config.Bridge.Share) Run(() => _session.ShareAsync(true));
+        if (_session.Config.Bridge.Share) Run(() => ShareAsync(true));
     }
 
     protected override async void OnClosing(CancelEventArgs e)
@@ -576,11 +576,21 @@ public sealed class MainWindow : Window
 
     private string BridgeStatus()
     {
-        if (_session.Host is { } h) return h.Status + (h.Viewer?.Stats is { } v ? $" · показ {v.Fps:F0} кадр/с, приходит {v.DecodedFps:F0}" : "");
+        if (_session.Host is { } h) return h.Status + (h.Client is null && h.Obstacle.Length > 0 ? $". {h.Obstacle}" : "") + (h.Viewer?.Stats is { } v ? $" · показ {v.Fps:F0} кадр/с, приходит {v.DecodedFps:F0}" : "");
         if (!_session.Config.Bridge.UseRemote) return "Мост выключен, очки подключаются к этому компьютеру.";
         if (_session.Bridge is not { } b) return _session.BridgeError.Length > 0 ? _session.BridgeError : "Подключаюсь…";
         string display = b.Display is { } d ? $"дисплей {d.Width}×{d.Height} · {d.Hz} Гц" : "дисплей очков там не найден";
         return $"Связь с {b.Remote}: {(b.Glasses is null ? "очки там не подключены" : "очки на связи")}, {display}{(b.State is { Error.Length: > 0 } s ? $". Ошибка: {s.Error}" : "")}";
+    }
+
+    /// <summary>Включает раздачу и, если Windows запретила программе принимать подключения, предлагает снять запрет.</summary>
+    private async Task ShareAsync(bool share)
+    {
+        await _session.ShareAsync(share);
+        if (_session.Host is not { } host || !await Task.Run(() => Firewall.IsBlocked)) return;
+        if (MessageBox.Show(this, "Брандмауэр Windows запрещает BeastSpace принимать подключения, поэтому другой компьютер не сможет подключиться к очкам.\n\nСнять запрет? Подключаться смогут только компьютеры из вашей сети и только пока включена раздача.",
+            Title, MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes) return;
+        await Task.Run(() => { Firewall.Unblock(); host.CheckFirewall(); });
     }
 
     private UIElement BridgePage()
@@ -609,7 +619,7 @@ public sealed class MainWindow : Window
             Ui.Wrap(connect)));
 
         var share = new List<UIElement> { Ui.Label("Для компьютера, в который воткнуты очки. Датчики и картинка пойдут на другой компьютер.", 12, color: Ui.Muted),
-            Ui.Check("Раздавать очки другому компьютеру", _session.Host is not null, v => Switch(() => _session.ShareAsync(v))) };
+            Ui.Check("Раздавать очки другому компьютеру", _session.Host is not null, v => Switch(() => ShareAsync(v))) };
         if (_session.Host is { } host)
         {
             string text = host.Code;
@@ -618,7 +628,7 @@ public sealed class MainWindow : Window
             {
                 await _session.ShareAsync(false);
                 c.ShareSecret = "";
-                await _session.ShareAsync(true);
+                await ShareAsync(true);
             }))));
             share.Add(Ui.Label("Кто знает код и находится в вашей сети, может показывать картинку в очках и менять их настройки. Соединение зашифровано. Не закрывайте программу и не давайте компьютеру уснуть.", 12, color: Ui.Muted));
         }
