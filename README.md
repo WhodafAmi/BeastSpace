@@ -41,4 +41,7 @@ dotnet test --project tests/BeastSpace.Tests
 dotnet publish src/BeastSpace -c Release -o dist
 ```
 
+Подписанный exe и архив для другого ПК: `powershell -ExecutionPolicy Bypass -File packaging\release.ps1` → `dist\BeastSpace-<версия>-win-x64.zip`.
+Подпись самоподписанная: на другом ПК один раз запустите `setup.cmd` из архива. Для Smart App Control нужен сертификат публичного центра.
+
 Проверка всей цепочки без очков: `BeastSpace.exe --check ПАПКА [--layout three] [--physical] [--wgc] [--animate] [--fake-glasses] [--uninstall]`.
