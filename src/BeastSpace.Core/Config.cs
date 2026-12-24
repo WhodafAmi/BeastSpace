@@ -137,6 +137,8 @@ public sealed class Workspace
     public double Gamma { get; set; } = 100;
     public double Warmth { get; set; }
     public double Sharpness { get; set; } = 25;
+    /// <summary>Убирать красно-голубую кайму, которую ClearType оставляет у букв.</summary>
+    public bool CleanText { get; set; } = true;
     public double DimUnfocused { get; set; }
     public bool FocusBorder { get; set; }
     public bool VSync { get; set; } = true;

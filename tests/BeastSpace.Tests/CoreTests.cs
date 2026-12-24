@@ -419,6 +419,27 @@ public class BridgeTests
         Assert.Equal(0, fw % 16 + fh % 16);
     }
 
+    [Theory]
+    [InlineData(1920, 1080, 120)]
+    [InlineData(1920, 1200, 120)]
+    [InlineData(1920, 1200, 60)]
+    public void DenseFrameStaysWithinCommonDecoders(int w, int h, int hz)
+    {
+        double detail = Reprojection.FitDetail(w, h, hz, false, Reprojection.FineDetail);
+        var (fw, fh) = Reprojection.FrameSize(w, h, false, detail);
+        Assert.InRange(detail, 1.1, Reprojection.FineDetail);
+        Assert.Equal(0, fw % 16 + fh % 16);
+        Assert.True((long)(fw / 16) * (fh / 16) * hz <= 2_073_600);
+        Assert.Equal(1, Reprojection.FitDetail(w * 2, h, hz, true, Reprojection.FineDetail));
+    }
+
+    [Fact]
+    public void StateFromAnOlderHostIsStillReadable()
+    {
+        var s = System.Text.Json.JsonSerializer.Deserialize<BridgeState>("""{"ProductId":1,"ImuRate":1,"ImuRunning":true,"Temperature":1,"BiasReady":true,"Bias":[0,0,0],"Width":1,"Height":1,"Hz":1,"Generation":1,"Fps":1,"Error":""}""")!;
+        Assert.Equal((0L, ""), (s.Stalls, s.Audio));
+    }
+
     /// <summary>Довёрнутый кадр обязан совпасть с тем, что нарисовал бы компьютер сразу в новой позе.</summary>
     [Theory]
     [InlineData(FrameFlags.None)]

@@ -38,7 +38,12 @@ public sealed class BridgeViewer : IDisposable
     public (FrameMeta Meta, Quaternion Head) SnapshotPose { get; private set; }
     /// <summary>Искусственная задержка для проверки доворота.</summary>
     internal static int TestDelayMs;
+    /// <summary>Место окна при проверке: за краем стола оно никому не мешает.</summary>
+    internal static int TestLeft = 60;
     public volatile ViewerStats? Stats;
+    private long _stalls;
+    /// <summary>Сколько раз показ пропустил обновление дисплея.</summary>
+    public long Stalls => Interlocked.Read(ref _stalls);
     public event Action<Exception>? Failed;
 
     public BridgeViewer(DisplayInfo display, BridgeVideo format, bool windowed, PoseTracker tracker, Action<int> shown)
@@ -73,7 +78,7 @@ public sealed class BridgeViewer : IDisposable
 
     private void Loop()
     {
-        using var window = new OutputWindow(_windowed, _windowed ? 60 : _display.X, _windowed ? 60 : _display.Y, _windowed ? 1200 : _display.Width, _windowed ? 780 : _display.Height);
+        using var window = new OutputWindow(_windowed, _windowed ? TestLeft : _display.X, _windowed ? 60 : _display.Y, _windowed ? 1200 : _display.Width, _windowed ? 780 : _display.Height);
         using var factory = DXGI.CreateDXGIFactory2<IDXGIFactory5>(false);
         using var adapter = RenderEngine.FindAdapter(factory, _display.DeviceName);
         D3D11.D3D11CreateDevice(adapter, DriverType.Unknown, DeviceCreationFlags.BgraSupport | DeviceCreationFlags.VideoSupport,
@@ -111,6 +116,7 @@ public sealed class BridgeViewer : IDisposable
         _decode.Start();
         long statsAt = Stopwatch.GetTimestamp(), decodedAt = 0;
         int frames = 0;
+        long shownAt = 0;
         try
         {
             while (!_stop)
@@ -157,6 +163,9 @@ public sealed class BridgeViewer : IDisposable
                     if (Interlocked.Exchange(ref _snapshot, null) is { } request) { SnapshotPose = (meta, head); request.TrySetResult(RenderEngine.ReadBack(device, context, back)); }
                 }
                 swap.Present(1, PresentFlags.None).CheckError();
+                long present = Stopwatch.GetTimestamp();
+                if (shownAt != 0 && Stopwatch.GetElapsedTime(shownAt, present).TotalSeconds > 1.6 / _display.Hz) Interlocked.Increment(ref _stalls);
+                shownAt = present;
                 frames++;
                 double elapsed = Stopwatch.GetElapsedTime(statsAt).TotalSeconds;
                 if (elapsed < 0.5) continue;

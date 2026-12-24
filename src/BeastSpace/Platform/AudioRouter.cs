@@ -10,13 +10,20 @@ public sealed class AudioRouter : IDisposable
     private readonly CancellationTokenSource _cancel = new();
     private readonly Thread _thread;
 
-    public AudioRouter(AudioConfig config, BridgeClient? bridge)
+    private readonly Action<string> _muted;
+    /// <summary>Что сейчас со звуком, словами для пользователя.</summary>
+    public volatile string Status = "";
+
+    /// <param name="muted">Запоминает выключенное устройство; пусто — включено обратно.</param>
+    public AudioRouter(AudioConfig config, BridgeClient? bridge, Action<string> muted)
     {
+        _muted = muted;
+        bool silence = config.Silence;
         var mode = config.Mode;
         var apps = config.Apps.ToArray();
         var output = config.Output;
         var volume = (float)(config.Volume / 100);
-        _thread = new Thread(() => Run(mode, apps, output, volume, bridge)) { IsBackground = true };
+        _thread = new Thread(() => Run(mode, apps, output, volume, silence, bridge)) { IsBackground = true, Name = "Звук", Priority = ThreadPriority.AboveNormal };
         _thread.Start();
     }
 
@@ -52,37 +59,52 @@ public sealed class AudioRouter : IDisposable
     [DllImport("kernel32", EntryPoint = "Process32NextW", CharSet = CharSet.Unicode)]
     private static extern bool Process32Next(Microsoft.Win32.SafeHandles.SafeFileHandle snapshot, ref ProcessSnapshot entry);
 
-    private void Run(AudioMode mode, string[] apps, string output, float volume, BridgeClient? bridge)
+    private void Run(AudioMode mode, string[] apps, string output, float volume, bool silence, BridgeClient? bridge)
     {
         var captures = new Dictionary<uint, Wasapi.Capture>();
         var mix = new AudioMix();
         var samples = new short[AudioMix.Chunk];
         Wasapi.Player? player = null;
         bool remote = output.Length == 0 && bridge is not null;
+        string silenced = "";
         try
         {
+            string usual = Wasapi.DefaultOutput();
             if (!remote)
             {
                 string id = output.Length == 0 ? Wasapi.Glasses()?.Id ?? "" : output;
-                if (id.Length == 0) throw new InvalidOperationException("VITURE audio output unavailable");
+                if (id.Length == 0) { Status = "У очков нет звукового устройства на этом компьютере. Выберите наушники в списке."; return; }
+                // Повтор в то же устройство дал бы эхо.
+                if (id == usual) { Status = "Windows уже играет сюда весь звук: повторять его не нужно."; return; }
                 player = new Wasapi.Player(id);
+                Status = "Звук идёт в выбранные наушники.";
             }
             var next = DateTime.MinValue;
+            var ready = new WaitHandle[] { _cancel.Token.WaitHandle };
             while (!_cancel.IsCancellationRequested)
             {
                 if (DateTime.UtcNow >= next)
                 {
                     next = DateTime.UtcNow.AddSeconds(2);
-                    var ids = mode == AudioMode.All ? [(uint)Environment.ProcessId] : AudioApps.Roots(Processes(), apps, (uint)Environment.ProcessId);
+                    List<uint> ids = mode == AudioMode.All ? [(uint)Environment.ProcessId] : AudioApps.Roots(Processes(), apps, (uint)Environment.ProcessId);
                     foreach (var id in captures.Keys.Except(ids).ToArray())
                     {
                         captures[id].Dispose(); captures.Remove(id); mix.Remove(id);
                     }
-                    foreach (var id in ids.Except(captures.Keys))
+                    foreach (var id in ids.Except(captures.Keys).ToArray())
                     {
                         if (_cancel.IsCancellationRequested) break;
                         try { captures[id] = new Wasapi.Capture(id, mode == AudioMode.All); }
-                        catch (Exception e) { Log.Warn($"Audio capture: {e.Message}"); }
+                        catch (Exception e) { Log.Warn($"Захват звука: {e.Message}"); }
+                    }
+                    ready = [_cancel.Token.WaitHandle, .. captures.Values.Take(60).Select(c => c.Ready)];
+                    if (remote) Status = bridge!.State?.Audio is { Length: > 0 } there ? $"Звук идёт на компьютер с очками: {there}." : "Отправляю звук, но на компьютере с очками он пока не играет. Обновите там BeastSpace.";
+                    // Здесь выключаем, только когда звук точно слышно там: иначе пользователь остался бы в тишине.
+                    // На захват выключенное устройство не влияет: звук берётся раньше его громкости.
+                    if (silence && mode == AudioMode.All && silenced.Length == 0 && usual.Length > 0 && (player is not null || bridge?.State?.Audio is { Length: > 0 }) && !Wasapi.IsMuted(usual))
+                    {
+                        Wasapi.Mute(usual, true);
+                        _muted(silenced = usual);
                     }
                 }
                 foreach (var (id, capture) in captures) capture.Read(s => mix.Add(id, s));
@@ -94,16 +116,25 @@ public sealed class AudioRouter : IDisposable
                     }
                     else player!.Play(samples, samples.Length);
                 }
-                _cancel.Token.WaitHandle.WaitOne(5);
+                // Буфер захвата — 20 мс: таймер Windows с шагом 15 мс давал бы пропуски, поэтому ждём сами порции.
+                WaitHandle.WaitAny(ready, 10);
             }
         }
-        catch (Exception e) { Log.Warn($"Audio: {e.Message}"); }
+        catch (Exception e) { Status = $"Звук остановлен: {e.Message}"; Log.Warn(Status); }
         finally
         {
+            if (silenced.Length > 0) Restore(silenced, _muted);
             foreach (var capture in captures.Values) capture.Dispose();
             player?.Dispose();
             if (remote) bridge!.Send(() => bridge.Link.Send(BridgeMessage.AudioStop, []));
         }
+    }
+
+    /// <summary>Возвращает звук устройству, которое выключила программа, — в том числе после её сбоя.</summary>
+    public static void Restore(string device, Action<string> muted)
+    {
+        try { Wasapi.Mute(device, false); muted(""); }
+        catch (Exception e) { Log.Warn($"Звук устройства не включился обратно: {e.Message}"); }
     }
 
     public void Dispose()

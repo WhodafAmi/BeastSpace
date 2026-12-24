@@ -121,7 +121,7 @@ public sealed class DuplicationCapture : ScreenCapture
     private readonly CursorShape _cursor;
     private int _cursorX, _cursorY;
     private bool _cursorVisible;
-    private long _retryAt, _copiedAt;
+    private long _retryAt, _copiedAt, _lostAt;
 
     public override string Kind => "DXGI";
 
@@ -147,7 +147,12 @@ public sealed class DuplicationCapture : ScreenCapture
         {
             if (Stopwatch.GetTimestamp() < _retryAt) return;
             try { Open(); }
-            catch (SharpGen.Runtime.SharpGenException) { _retryAt = Stopwatch.GetTimestamp() + Stopwatch.Frequency / 4; return; }
+            catch (SharpGen.Runtime.SharpGenException)
+            {
+                // Обычно захват возвращается через кадр-другой: первую секунду пробуем часто, чтобы экран не замирал.
+                _retryAt = Stopwatch.GetTimestamp() + Stopwatch.Frequency / (Stopwatch.GetElapsedTime(_lostAt).TotalSeconds < 1 ? 50 : 4);
+                return;
+            }
         }
         var result = _duplication!.AcquireNextFrame(0, out var info, out IDXGIResource? resource);
         if (result == Vortice.DXGI.ResultCode.WaitTimeout) return;
@@ -162,7 +167,7 @@ public sealed class DuplicationCapture : ScreenCapture
             // Смена режима, UAC или полноэкранная игра: захват надо открыть заново.
             _duplication.Dispose();
             _duplication = null;
-            _retryAt = Stopwatch.GetTimestamp() + Stopwatch.Frequency / 10;
+            _retryAt = _lostAt = Stopwatch.GetTimestamp();
             return;
         }
         bool changed = false;

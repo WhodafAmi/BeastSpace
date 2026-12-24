@@ -165,7 +165,8 @@ public sealed class RenderEngine : IDisposable
 
         // Кадр для моста шире поля зрения очков: запас нужен, чтобы повернуть его под свежую позу уже на месте.
         var (panelWidth, panelHeight) = _target is { } panel ? (panel.Width, panel.Height) : (1, 1);
-        var (videoWidth, videoHeight) = Reprojection.FrameSize(panelWidth, panelHeight, _scene.Stereo);
+        double detail = Reprojection.FitDetail(panelWidth, panelHeight, _target?.Hz ?? 60, _scene.Stereo, _bridge?.Detail ?? 1);
+        var (videoWidth, videoHeight) = Reprojection.FrameSize(panelWidth, panelHeight, _scene.Stereo, detail);
         using var video = _bridge?.OpenVideo(device, context, videoWidth, videoHeight, _target!.Hz);
         using var frame = video is null ? null : device.CreateTexture2D(new Texture2DDescription(Format.B8G8R8A8_UNorm, (uint)videoWidth, (uint)videoHeight, 1, 1, BindFlags.RenderTarget | BindFlags.ShaderResource));
         using var pacer = video is null ? null : new PreciseTimer(_target!.Hz);
@@ -356,7 +357,7 @@ public sealed class RenderEngine : IDisposable
                 float eyeWidth = bufferWidth / (float)eyes;
                 double zoom = ws.Zoom * (IsPreview && window is not null ? window.PreviewZoom : 1);
                 float marginX = 1, marginY = 1, tanX, tanY, offsetX = MathF.Tan((float)(ws.OffsetX * Math.PI / 180)), offsetY = MathF.Tan((float)(ws.OffsetY * Math.PI / 180));
-                if (video is not null) (marginX, marginY) = (bufferWidth / (float)panelWidth, bufferHeight / (float)panelHeight);
+                if (video is not null) (marginX, marginY) = ((float)(bufferWidth / (panelWidth * detail)), (float)(bufferHeight / (panelHeight * detail)));
                 tanX = ScreenGeometry.TanHalfHorizontal(ws.FovDiagonal) / (float)(zoom / 100);
                 tanY = tanX * (bufferHeight / marginY) / (eyeWidth / marginX);
                 var projection = ScreenGeometry.ProjectionFromTangents(tanX * marginX, tanY * marginY, offsetX, offsetY);
@@ -365,7 +366,7 @@ public sealed class RenderEngine : IDisposable
                 foreach (var m in meshes)
                     if (m.IsVisible(head, seenRadius) && captures.TryGetValue(m.Screen.Key, out var c) && m.IsShrunk(c, pixels)) c.EnsureMips(context);
                 gpu.Begin(context, target!);
-                var kernel = TextFilter.Weights(ws.Sharpness);
+                var kernel = TextFilter.Weights(ws.Sharpness) with { W = ws.CleanText ? 1 : 0 };
                 for (int eye = 0; eye < eyes; eye++)
                 {
                     context.RSSetViewport(new Viewport(eye * eyeWidth, 0, eyeWidth, bufferHeight));

@@ -46,6 +46,18 @@ public partial class App : Application
             Shutdown(await Diagnostics.CheckAudioAsync(audioReport));
             return;
         }
+        if (args is ["--check-link", var linkFolder])
+        {
+            ShutdownMode = ShutdownMode.OnExplicitShutdown;
+            Shutdown(await PictureCheck.LinkAsync(linkFolder));
+            return;
+        }
+        if (args is ["--check-picture", var pictures])
+        {
+            ShutdownMode = ShutdownMode.OnExplicitShutdown;
+            Shutdown(await PictureCheck.RunAsync(pictures));
+            return;
+        }
         if (args is ["--check-render", var renderReport])
         {
             ShutdownMode = ShutdownMode.OnExplicitShutdown;

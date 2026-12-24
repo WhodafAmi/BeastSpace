@@ -5,7 +5,7 @@ cbuffer Screen : register(b0)
     float4 Look;   // теплота, не используется, непрозрачность, затемнение
     float4 Size;   // ширина, высота текстуры, толщина рамки, 1 — есть уменьшенные копии
     float4 Frame;  // цвет рамки
-    float4 Kernel; // веса фильтра, см. TextFilter
+    float4 Kernel; // веса фильтра, см. TextFilter; w — 1: убирать цветную кайму букв
 };
 Texture2D Source : register(t0);
 SamplerState Smooth : register(s0);
@@ -42,10 +42,31 @@ float3 Resample(float2 uv, float2 dx, float2 dy)
     return sum;
 }
 
+// ClearType рисует буквы субпикселями обычного монитора: слева красная кайма, справа голубая. В очках субпиксели лежат иначе,
+// и кайма видна. Её признак — соседние цвета взаимно гасятся; у настоящего цвета (ссылка, картинка) они в одну сторону,
+// его не трогаем. Яркость, а с ней и чёткость букв, остаётся прежней.
+float3 CleanFringe(float3 c, float2 uv, float2 dx)
+{
+    static const float3 luma = float3(0.2126, 0.7152, 0.0722);
+    static const float w[7] = { 0.06, 0.12, 0.20, 0.24, 0.20, 0.12, 0.06 };
+    float step_ = max(1, length(dx * Size.xy)) / Size.x, spread = 0;
+    float3 mean = 0;
+    [unroll] for (int k = 0; k < 7; k++)
+    {
+        float3 s = Source.SampleLevel(Smooth, uv + float2((k - 3) * step_, 0), 0).rgb;
+        s -= dot(s, luma);
+        mean += s * w[k];
+        spread += length(s) * w[k];
+    }
+    float real = smoothstep(0.6, 0.95, length(mean) / max(spread, 1e-4));
+    return lerp(dot(c, luma) + mean, c, real);
+}
+
 float4 PsMain(VsOut i) : SV_Target
 {
     float2 dx = ddx(i.Uv), dy = ddy(i.Uv), grad = max(abs(dx) + abs(dy), 1e-6);
     float3 c = Resample(i.Uv, dx, dy);
+    if (Kernel.w > 0) c = CleanFringe(c, i.Uv, dx);
     c = pow(saturate(c), 1 / Tone.w);
     c = saturate((c - 0.5) * Tone.y + 0.5) * Tone.x;
     c = lerp(dot(c, float3(0.2126, 0.7152, 0.0722)).xxx, c, Tone.z);

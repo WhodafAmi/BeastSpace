@@ -39,6 +39,8 @@ public sealed class BridgeConfig
     /// <summary>Кому разрешено брать наши очки.</summary>
     public List<BridgePeer> Trusted { get; set; } = [];
     public int BitrateMbps { get; set; } = 120;
+    /// <summary>Во сколько раз кадр для моста плотнее дисплея очков: запас нужен, чтобы доворот не съедал чёткость букв.</summary>
+    public double Detail { get; set; } = Reprojection.FineDetail;
     /// <summary>Секрет для подключения по коду вручную.</summary>
     public string ShareSecret { get; set; } = "";
     public int Port { get; set; } = DefaultPort;
@@ -59,6 +61,7 @@ public sealed class BridgeConfig
         if (!BridgeBeacon.IsId(Id)) Id = BridgeBeacon.NewId();
         Name = BridgeBeacon.CleanName(Name);
         BitrateMbps = Math.Clamp(BitrateMbps, 20, 400);
+        Detail = Detail > 1 ? Reprojection.FineDetail : 1;
         if (Port is < 1024 or > 65535) Port = DefaultPort;
         if (!BridgeCode.IsSecret(ShareSecret ?? "")) ShareSecret = "";
         Known = Valid(Known, p => p.Id.Length == 0 || BridgeBeacon.IsId(p.Id));
@@ -102,7 +105,10 @@ public sealed record BridgeWelcome(BridgeAnswer Answer, string Id, string Name, 
 public enum BridgeMessage : byte { Hello = 1, State, Pose, HidRequest, HidReply, HidReport, VideoStart, VideoFrame, VideoAck, VideoStop, Hidden, Ping, AudioFrame, AudioStop }
 
 /// <summary>Состояние хозяина очков. ProductId 0 — очки не подключены, Width 0 — их дисплея нет.</summary>
-public sealed record BridgeState(int ProductId, double ImuRate, bool ImuRunning, float Temperature, bool BiasReady, float[] Bias, int Width, int Height, int Hz, int Generation, double Fps, string Error);
+/// <param name="Stalls">Сколько раз с начала показа кадр в очках опоздал.</param>
+/// <param name="Audio">Устройство, где сейчас звучит присланный звук; пусто — не звучит.</param>
+public sealed record BridgeState(int ProductId, double ImuRate, bool ImuRunning, float Temperature, bool BiasReady, float[] Bias, int Width, int Height, int Hz, int Generation, double Fps, string Error,
+    long Stalls = 0, string Audio = "");
 
 [StructLayout(LayoutKind.Sequential, Pack = 4)]
 public struct BridgePose
@@ -178,10 +184,22 @@ public sealed record BridgeCode(string Host, int Port, string Secret)
 /// <summary>Доворот готового кадра под новую позу головы. Для чистого вращения он геометрически точен.</summary>
 public static class Reprojection
 {
-    /// <summary>Размер кадра с запасом по краям: на него хватает поворота, пока кадр в пути.</summary>
-    public static (int Width, int Height) FrameSize(int width, int height, bool stereo)
+    /// <summary>Для 1080p 2208×1232 превращается в 2752×1552.</summary>
+    public const double FineDetail = 1.25;
+
+    /// <summary>Плотность, при которой кадр ещё вмещается в H.264 уровня 5.2 — предел большинства видеокарт.</summary>
+    public static double FitDetail(int width, int height, int hz, bool stereo, double wanted)
     {
-        const double margin = 1.15;
+        if (stereo) return 1;
+        double fit = Math.Min(wanted, Math.Sqrt(2_073_600.0 * 256 / (width * 1.15 * height * 1.15 * hz)));
+        return fit < 1.05 ? 1 : fit;
+    }
+
+    /// <summary>Размер кадра с запасом по краям: на него хватает поворота, пока кадр в пути.</summary>
+    /// <param name="detail">Плотность кадра. Для стереопары не действует: она и так упирается в предел ширины.</param>
+    public static (int Width, int Height) FrameSize(int width, int height, bool stereo, double detail = 1)
+    {
+        double margin = 1.15 * (stereo ? 1 : detail);
         // 4096 — предел ширины H.264; кратность 16 избавляет от обрезки в кодеке.
         int w = Math.Min(4096, (int)(width * margin)) / 16 * 16, h = Math.Min(2304, (int)(height * margin)) / 16 * 16;
         if (stereo) w = w / 32 * 32;

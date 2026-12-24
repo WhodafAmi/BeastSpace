@@ -267,6 +267,7 @@ public sealed class MainWindow : Window
         if (!_session.Active) _apply.Visibility = Visibility.Collapsed;
         bool glasses = _session.Glasses is not null;
         if (glasses != _glassesSeen) { _glassesSeen = glasses; if (_nav.SelectedIndex == 3) ShowPage(); }
+        if (_audioStatus is not null) _audioStatus.Text = _session.AudioStatus;
         // Кто-то взял или вернул очки, появилась помеха: на странице другие кнопки.
         if (_bridgeStatus is not null && BridgeButtons() != _bridgeButtons) ShowPage();
         if (_bridgeStatus is not null) _bridgeStatus.Text = BridgeStatus();
@@ -648,6 +649,7 @@ public sealed class MainWindow : Window
         page.Children.Add(Ui.Section("Картинка",
             Row("Резкость текста", 0, 150, 1, w.Sharpness, "%", v => w.Sharpness = v),
             Ui.Label("Лесенка на буквах или мыло? «Экраны» → «Сделать все чёткими»: мониторы станут рисовать текст вдвое плотнее. Резкость больше 25 % подчёркивает буквы, но возвращает мерцание.", 12, color: Ui.Muted),
+            Ui.Check("Убирать красно-голубую кайму у букв (ClearType)", w.CleanText, v => { w.CleanText = v; SceneChanged(); }),
             Row("Яркость", 10, 150, 1, w.Brightness, "%", v => w.Brightness = v),
             Row("Контраст", 50, 200, 1, w.Contrast, "%", v => w.Contrast = v),
             Row("Насыщенность", 0, 200, 1, w.Saturation, "%", v => w.Saturation = v),
@@ -664,11 +666,14 @@ public sealed class MainWindow : Window
                 var d = new Workspace();
                 (w.Stereo, w.FovDiagonal, w.IpdMm, w.Zoom, w.OffsetX, w.OffsetY) = (d.Stereo, d.FovDiagonal, d.IpdMm, d.Zoom, 0, 0);
                 (w.Sharpness, w.Brightness, w.Contrast, w.Saturation, w.Gamma, w.Warmth, w.DimUnfocused, w.FocusBorder, w.VSync, w.TearGuard, w.HalfRate) = (d.Sharpness, 100, 100, 100, 100, 0, 0, false, true, true, false);
+                w.CleanText = true;
                 SceneChanged();
                 ShowPage();
             }))));
         return page;
     }
+
+    private TextBlock? _audioStatus;
 
     private UIElement AudioPage()
     {
@@ -677,11 +682,13 @@ public sealed class MainWindow : Window
         var rows = new List<UIElement>
         {
             Ui.Row("Передавать", Ui.Combo([(AudioMode.Off, "Выключено"), (AudioMode.All, "Весь звук"), (AudioMode.Apps, "Выбранные приложения")], a.Mode, v => { a.Mode = v; Apply(); ShowPage(); })),
-            Ui.Label("Исходный звук Windows сохраняется.", 12, color: Ui.Muted)
+            (_audioStatus = Ui.Label(_session.AudioStatus, 12, color: Ui.Muted)),
         };
+        if (a.Mode == AudioMode.All) rows.Add(Ui.Check("Не играть в колонках этого компьютера, пока звук идёт в наушники", a.Silence, v => { a.Silence = v; Apply(); }));
+        if (a.Mode == AudioMode.Apps) rows.Add(Ui.Label("В колонках этого компьютера выбранные приложения тоже слышно: Windows не даёт выключить их по отдельности, не потеряв звук и в наушниках.", 12, color: Ui.Muted));
         try
         {
-            rows.Add(Ui.Row("Наушники", Ui.Combo(Wasapi.Outputs().Select(d => (d.Id, d.Name)).Prepend(("", "VITURE (в том числе через мост)")), a.Output, v => { a.Output = v; Apply(); })));
+            rows.Add(Ui.Row("Наушники", Ui.Combo(Wasapi.Outputs().Select(d => (d.Id, d.Name)).Prepend(("", "Очки (в том числе через мост)")), a.Output, v => { a.Output = v; Apply(); })));
             if (a.Mode == AudioMode.Apps)
             {
                 var names = AudioRouter.Processes().Select(p => p.Name).Concat(a.Apps).Distinct(StringComparer.OrdinalIgnoreCase).Order().ToArray();
@@ -997,7 +1004,9 @@ public sealed class MainWindow : Window
             new Border { Height = 10 }, _devices,
             Ui.Wrap(Ui.Button("Искать ещё раз", () => _session.Network?.Search())),
             new NumberRow("Качество, Мбит/с", 20, 400, 10, c.BitrateMbps, "", v => { c.BitrateMbps = (int)v; _saveNeeded = true; }),
-            Ui.Label("Для провода 120–250, для Wi-Fi 50–100. Действует со следующего подключения.", 12, color: Ui.Muted)));
+            Ui.Label("Для провода 120–250, для Wi-Fi 50–100. Действует со следующего подключения.", 12, color: Ui.Muted),
+            Ui.Check("Повышенная чёткость букв: кадр плотнее дисплея очков", c.Detail > 1, v => { c.Detail = v ? Reprojection.FineDetail : 1; _saveNeeded = true; }),
+            Ui.Label("Действует со следующего запуска вывода. Если компьютер с очками не успевает, выключится сама.", 12, color: Ui.Muted)));
         if (_session.Network is { Devices.Count: 0 } network) network.Search();
 
         var own = new List<UIElement>

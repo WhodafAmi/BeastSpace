@@ -56,6 +56,8 @@ public sealed class Session : IDisposable, IBridgeOwner
         Config = config;
         Gaze = new GazeControl(this);
         GlassesReported += Gaze.OnReport;
+        // Прошлый запуск мог оборваться, пока колонки были выключены.
+        if (config.Audio.MutedDevice is { Length: > 0 } silent) _ = Task.Run(() => AudioRouter.Restore(silent, Muted));
     }
 
     public Workspace Workspace => Config.Active;
@@ -191,14 +193,35 @@ public sealed class Session : IDisposable, IBridgeOwner
     }
 
     private DateTime _rateAt;
+    private int _slow;
+    private long _stalls;
     private Dictionary<string, double> _densities = [];
 
     /// <summary>Раз в полминуты: по этим строкам видно, где теряются кадры, если картинка дёргается.</summary>
     private void LogFrameRate()
     {
-        if (Engine?.Stats is not { } s || DateTime.UtcNow < _rateAt) return;
+        if (Engine?.Stats is not { } s) return;
+        // Тот компьютер не успевает распаковывать плотный кадр: плавность важнее, возвращаем обычный.
+        _slow = Bridge is { Detail: > 1 } && s.LinkMs > 28 ? _slow + 1 : 0;
+        if (_slow >= 6)
+        {
+            _slow = 0;
+            Config.Bridge.Detail = 1;
+            SettingsChanged?.Invoke();
+            Log.Warn($"Мост: задержка {s.LinkMs:F0} мс, перехожу на обычную чёткость кадра.");
+            CloseEngine();
+            return;
+        }
+        if (DateTime.UtcNow < _rateAt) return;
         _rateAt = DateTime.UtcNow.AddSeconds(30);
-        string bridge = Bridge is { State: { } state } ? $", в очках {state.Fps:F0} кадр/с, мост {s.LinkMs:F0} мс" : "";
+        string bridge = "";
+        if (Bridge is { State: { } state } link)
+        {
+            // Счётчик на том компьютере начинается заново с каждым показом.
+            long late = state.Stalls >= _stalls ? state.Stalls - _stalls : state.Stalls;
+            _stalls = state.Stalls;
+            bridge = $", в очках {state.Fps:F0} кадр/с, опозданий {late}, мост {s.LinkMs:F0} мс, худший кадр {link.TakeWorstMs():F0} мс";
+        }
         Log.Info($"Кадры: нарисовано {s.DrawnFps:F0}/с, {s.CpuMs:F1} мс{bridge}. Захват за всё время: {s.Captures}.");
     }
 
@@ -768,6 +791,7 @@ public sealed class Session : IDisposable, IBridgeOwner
     {
         ScreenCapture.Compatible = Config.CompatibleCapture;
         _displays = Displays();
+        if (Bridge is not null) Bridge.Detail = Config.Bridge.Detail;
         var engine = new RenderEngine(target, BuildScene(target, _displays), () => TestPose ?? Glasses?.Pose ?? default, target is null ? null : Bridge);
         engine.Stopped += error =>
         {
@@ -793,8 +817,12 @@ public sealed class Session : IDisposable, IBridgeOwner
         _audio?.Dispose();
         _audio = null;
         if (Engine?.Target is null || Config.Audio.Mode == AudioMode.Off) return;
-        _audio = new AudioRouter(Config.Audio, Bridge);
+        _audio = new AudioRouter(Config.Audio, Bridge, Muted);
     }
+
+    public string AudioStatus => Config.Audio.Mode == AudioMode.Off ? "" : _audio?.Status ?? "Звук пойдёт, когда начнётся вывод в очки.";
+
+    private void Muted(string device) { Config.Audio.MutedDevice = device; SettingsChanged?.Invoke(); }
 
     private void CloseEngine()
     {

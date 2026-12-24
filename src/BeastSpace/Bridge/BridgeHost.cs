@@ -409,9 +409,12 @@ public sealed class BridgeHost : IDisposable
         _owner.SettingsChanged();
     }
 
+    private volatile string _audio = "";
+
     private void ReceiveLoop(BridgeConnection c)
     {
         Wasapi.Player? audio = null;
+        var audioRetry = DateTime.MinValue;
         try
         {
             while (ReferenceEquals(_client, c))
@@ -426,15 +429,25 @@ public sealed class BridgeHost : IDisposable
                             _ = AnswerAsync(c, sequence, id, packet.Data[4..].ToArray());
                             break;
                         case BridgeMessage.VideoStart: OpenViewer(c, packet.Read<BridgeVideo>()); break;
-                        case BridgeMessage.VideoStop: CloseViewer(); audio?.Dispose(); audio = null; break;
-                        case BridgeMessage.AudioStop: audio?.Dispose(); audio = null; break;
+                        case BridgeMessage.VideoStop: CloseViewer(); audio?.Dispose(); audio = null; _audio = ""; break;
+                        case BridgeMessage.AudioStop: audio?.Dispose(); audio = null; _audio = ""; break;
                         case BridgeMessage.AudioFrame when _viewer is not null && packet.Length == AudioMix.Chunk * 2:
                             try
                             {
-                                if (audio is null && Wasapi.Glasses() is { } output) audio = new Wasapi.Player(output.Id);
-                                audio?.Play(MemoryMarshal.Cast<byte, short>(packet.Data).ToArray(), AudioMix.Chunk);
+                                if (audio is null)
+                                {
+                                    if (DateTime.UtcNow < audioRetry) break;
+                                    audioRetry = DateTime.UtcNow.AddSeconds(5);
+                                    // Не нашли звук очков — играем туда, куда этот компьютер играет обычно: там могут быть наушники.
+                                    string usual = Wasapi.DefaultOutput();
+                                    if ((Wasapi.Glasses() ?? Wasapi.Outputs().FirstOrDefault(o => o.Id == usual)) is not { } output) break;
+                                    audio = new Wasapi.Player(output.Id);
+                                    _audio = output.Name;
+                                    Log.Info($"Мост: звук с другого компьютера играет в «{output.Name}».");
+                                }
+                                audio.Play(MemoryMarshal.Cast<byte, short>(packet.Data).ToArray(), AudioMix.Chunk);
                             }
-                            catch (Exception e) { Log.Warn($"Bridge audio: {e.Message}"); audio?.Dispose(); audio = null; }
+                            catch (Exception e) { Log.Warn($"Мост: звук остановлен: {e.Message}"); audio?.Dispose(); audio = null; _audio = ""; }
                             break;
                         case BridgeMessage.Hidden when packet.Length == 1 && _viewer is { } h: h.Hidden = packet.Data[0] != 0; break;
                     }
@@ -442,6 +455,7 @@ public sealed class BridgeHost : IDisposable
         }
         catch (Exception e) when (BridgeConnection.IsLinkError(e) || e is ArgumentException) { if (!_cancel.IsCancellationRequested && ReferenceEquals(_client, c)) Log.Warn($"Мост: связь прервана: {e.Message}"); }
         audio?.Dispose();
+        _audio = "";
         c.Dispose();
         lock (_gate) { if (!ReferenceEquals(_client, c)) return; _client = null; }
         CloseViewer();
@@ -526,7 +540,7 @@ public sealed class BridgeHost : IDisposable
                 var d = _display;
                 var bias = g?.GyroBias ?? default;
                 c.Send(BridgeMessage.State, JsonSerializer.SerializeToUtf8Bytes(new BridgeState(g?.ProductId ?? 0, g?.ImuRate ?? 0, g?.ImuRunning ?? false, g?.Temperature ?? 0, g?.BiasReady ?? false,
-                    [bias.X, bias.Y, bias.Z], d?.Width ?? 0, d?.Height ?? 0, d?.Hz ?? 0, _generation, _viewer?.Stats?.Fps ?? 0, _error)));
+                    [bias.X, bias.Y, bias.Z], d?.Width ?? 0, d?.Height ?? 0, d?.Hz ?? 0, _generation, _viewer?.Stats?.Fps ?? 0, _error, _viewer?.Stalls ?? 0, _audio)));
             });
         }
         SetThreadExecutionState(0x80000000);

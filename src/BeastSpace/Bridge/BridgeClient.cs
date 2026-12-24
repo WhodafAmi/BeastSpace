@@ -24,6 +24,10 @@ public sealed class BridgeClient : IDisposable
     public BridgeState? State { get; private set; }
     public bool Closed { get; private set; }
     public double LatencyMs => _stream?.LatencyMs ?? 0;
+    /// <summary>Плотность кадра, см. BridgeConfig.Detail. Действует со следующего начала показа.</summary>
+    public double Detail { get; set; } = 1;
+    /// <summary>Самый долгий путь кадра с прошлого вызова: средняя задержка рывков не показывает.</summary>
+    public double TakeWorstMs() => _stream?.TakeWorstMs() ?? 0;
     public string Remote => _link.Remote;
     public event Action? Changed;
 
@@ -213,12 +217,14 @@ public sealed class BridgeVideoStream : IDisposable
     private readonly ConcurrentDictionary<int, (FrameMeta Meta, long Sent)> _flying = new();
     private readonly AutoResetEvent _wake = new(false);
     private volatile Exception? _error;
-    private double _latency;
+    private double _latency, _worst;
     private int _tag;
     private bool _hidden;
 
     /// <summary>От отрисовки кадра здесь до готовности к показу в очках, включая обратный путь подтверждения.</summary>
     public double LatencyMs => Volatile.Read(ref _latency);
+
+    internal double TakeWorstMs() => Interlocked.Exchange(ref _worst, 0);
 
     internal BridgeVideoStream(BridgeClient client, ID3D11Device device, ID3D11DeviceContext context, BridgeVideo format, int bitrate)
     {
@@ -272,6 +278,7 @@ public sealed class BridgeVideoStream : IDisposable
         if (!_flying.TryRemove(tag, out var f)) return;
         double ms = Stopwatch.GetElapsedTime(f.Sent).TotalMilliseconds;
         Volatile.Write(ref _latency, _latency == 0 ? ms : _latency + (ms - _latency) * 0.05);
+        if (ms > Volatile.Read(ref _worst)) Volatile.Write(ref _worst, ms);
         _wake.Set();
     }
 

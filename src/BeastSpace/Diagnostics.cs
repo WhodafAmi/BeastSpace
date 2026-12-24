@@ -37,9 +37,6 @@ public static class Diagnostics
             foreach (var o in outputs) t.AppendLine($"Вывод: {o.Name}{(o.Id == usual ? " (по умолчанию)" : "")}");
             var spare = outputs.LastOrDefault(o => o.Id != usual && !Wasapi.IsMuted(o.Id)) ?? throw new InvalidOperationException("Нет свободного устройства вывода.");
             t.AppendLine($"Проверяю на: {spare.Name}");
-            foreach (var (pid, ex) in new[] { ((uint)Environment.ProcessId, false), ((uint)Environment.ProcessId, false), ((uint)Environment.ProcessId, true), (4u, false), ((uint)Process.GetProcessesByName("explorer")[0].Id, false), ((uint)Process.GetProcessesByName("explorer")[0].Id, false) })
-                try { using var c = new Wasapi.Capture(pid, ex); t.AppendLine($"probe {pid} {ex}: ok"); }
-                catch (Exception e) { t.AppendLine($"probe {pid} {ex}: {e.HResult:X8}"); }
             double Level(uint process, bool everythingElse)
             {
                 using var capture = new Wasapi.Capture(process, everythingElse);
@@ -68,6 +65,22 @@ public static class Diagnostics
             await child.WaitForExitAsync();
             t.AppendLine($"Свой тон: {own:F1}; программа выключена в микшере: {programMuted:F1}; устройство без звука: {deviceMuted:F1}; другой процесс: {other:F1}, виден в списке: {listed}");
             code = own > 30 && other > 30 && listed ? 0 : 1;
+            // Передача целиком: колонки на пару секунд замолкают и обязаны включиться обратно.
+            bool before = Wasapi.IsMuted(usual);
+            string noted = "?";
+            var config = new AudioConfig { Mode = AudioMode.All, Output = spare.Id, Silence = true };
+            var router = new AudioRouter(config, null, d => noted = d);
+            await Task.Delay(1500);
+            string status = router.Status;
+            bool during = Wasapi.IsMuted(usual);
+            router.Dispose();
+            bool after = Wasapi.IsMuted(usual);
+            config.Output = usual;
+            var echo = new AudioRouter(config, null, _ => { });
+            await Task.Delay(500);
+            t.AppendLine($"Колонки выключены: до {before}, во время {during}, после {after}, запомнено «{noted}». {status} | То же устройство: {echo.Status}");
+            echo.Dispose();
+            if (!during || after != before || noted.Length > 0) code = 1;
         }
         catch (Exception e) { t.AppendLine(e.ToString()); }
         File.WriteAllText(report, t.ToString());
@@ -366,7 +379,7 @@ public static class Diagnostics
     }
 
     /// <summary>Отвечает на просьбы вместо человека и записывает цифры, чтобы их можно было сравнить с другой стороной.</summary>
-    private sealed class CheckOwner(string folder, bool refuse) : IBridgeOwner
+    internal sealed class CheckOwner(string folder, bool refuse) : IBridgeOwner
     {
         public async Task<bool> ConfirmAsync(PairRequest request, CancellationToken cancel)
         {
@@ -573,7 +586,7 @@ public static class Diagnostics
     }
 
     /// <summary>Очки без железа: плавно качают головой и отвечают на команды.</summary>
-    private sealed class FakeGlasses(bool still) : GlassesLink
+    internal sealed class FakeGlasses(bool still) : GlassesLink
     {
         private readonly Dictionary<ushort, byte> _values = new() { [0x142] = 0x36, [0x122] = 5, [0x201] = 7, [0x330] = 3 };
         public override int ProductId => 0x1201;
