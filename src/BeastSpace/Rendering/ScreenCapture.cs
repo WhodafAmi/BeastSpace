@@ -21,11 +21,22 @@ public abstract class ScreenCapture : IDisposable
     public int Height { get; private set; }
     public long Frames { get; protected set; }
     public abstract string Kind { get; }
+    private bool _mipsReady;
 
     protected ScreenCapture(ID3D11Device device) => Device = device;
 
     /// <summary>Забирает свежий кадр, если он есть. Не ждёт.</summary>
     public abstract void Update(ID3D11DeviceContext context);
+
+    /// <summary>Уменьшенные копии нужны только сильно уменьшенным экранам, а стоят дороже самого захвата.</summary>
+    public void EnsureMips(ID3D11DeviceContext context)
+    {
+        if (_mipsReady || View is null) return;
+        context.GenerateMips(View);
+        _mipsReady = true;
+    }
+
+    protected void Refreshed() { _mipsReady = false; Frames++; }
 
     protected void EnsureOutput(int width, int height)
     {
@@ -51,6 +62,14 @@ public abstract class ScreenCapture : IDisposable
     /// <summary>Всегда использовать Windows Graphics Capture (для ноутбуков, где быстрый захват сбоит).</summary>
     public static bool Compatible { get; set; }
 
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> Noted = new();
+    /// <summary>Повторы той же причины в журнал не идут.</summary>
+    private static void Note(string device, string text)
+    {
+        if (!Noted.TryGetValue(device, out string? last) || last != text) Log.Warn($"{device}: {text}");
+        Noted[device] = text;
+    }
+
     /// <summary>Быстрый захват на той же видеокарте; если он недоступен — Windows Graphics Capture.</summary>
     public static ScreenCapture OpenDisplay(ID3D11Device device, CursorPainter painter, IDXGIAdapter1 renderAdapter, string deviceName)
     {
@@ -65,14 +84,29 @@ public abstract class ScreenCapture : IDisposable
                     return new DuplicationCapture(device, painter, output);
                 }
             }
-            Log.Info($"{deviceName} на другой видеокарте, использую Windows Graphics Capture.");
+            Note(deviceName, $"на другой видеокарте ({RenderEngine.DescribeOutputs()}), использую Windows Graphics Capture.");
         }
         catch (Exception e) when (e is SharpGen.Runtime.SharpGenException or NotSupportedException)
         {
-            Log.Warn($"{deviceName}: быстрый захват недоступен ({e.Message}), использую Windows Graphics Capture.");
+            Note(deviceName, $"быстрый захват недоступен ({e.Message.Trim()}), использую Windows Graphics Capture.");
         }
         return GraphicsCapture.ForMonitor(device, deviceName);
     }
+}
+
+/// <summary>Неподвижная картинка: подсказки поверх экранов.</summary>
+public sealed unsafe class StillImage : ScreenCapture
+{
+    public override string Kind => "картинка";
+
+    public StillImage(ID3D11Device device, ID3D11DeviceContext context, FrameImage image) : base(device)
+    {
+        EnsureOutput(image.Width, image.Height);
+        fixed (byte* p = image.Pixels) context.UpdateSubresource(Output!, 0, null, (nint)p, (uint)image.Width * 4, 0);
+        Refreshed();
+    }
+
+    public override void Update(ID3D11DeviceContext context) { }
 }
 
 /// <summary>DXGI Desktop Duplication: минимальная задержка, курсор рисуется отдельно.</summary>
@@ -86,7 +120,7 @@ public sealed class DuplicationCapture : ScreenCapture
     private readonly CursorShape _cursor;
     private int _cursorX, _cursorY;
     private bool _cursorVisible;
-    private long _retryAt;
+    private long _retryAt, _copiedAt;
 
     public override string Kind => "DXGI";
 
@@ -128,8 +162,11 @@ public sealed class DuplicationCapture : ScreenCapture
         bool changed = false;
         using (resource)
         {
-            if (info.LastPresentTime != 0 || _desktop is null)
+            // Windows шлёт кадры и тогда, когда на экране ничего не поменялось. Раз в четверть секунды копируем в любом случае.
+            long now = Stopwatch.GetTimestamp();
+            if (_desktop is null || info.LastPresentTime != 0 && (info.TotalMetadataBufferSize > 0 || now - _copiedAt > Stopwatch.Frequency / 4))
             {
+                _copiedAt = now;
                 using var frame = resource!.QueryInterface<ID3D11Texture2D>();
                 var d = frame.Description;
                 if (_desktop is null || Width != d.Width || Height != d.Height)
@@ -154,8 +191,7 @@ public sealed class DuplicationCapture : ScreenCapture
         if (!changed || _desktop is null) return;
         context.CopySubresourceRegion(Output!, 0, 0, 0, 0, _desktop, 0);
         if (_cursorVisible) _painter.Draw(context, _target!, Width, Height, _cursor, _cursorX, _cursorY);
-        context.GenerateMips(View!);
-        Frames++;
+        Refreshed();
     }
 
     private unsafe void ReadShape(uint size)
@@ -253,8 +289,7 @@ public sealed unsafe class GraphicsCapture : ScreenCapture
                 context.CopySubresourceRegion(Output!, 0, 0, 0, 0, texture, 0,
                     new Box(0, 0, 0, (int)Math.Min(d.Width, (uint)size.Width), (int)Math.Min(d.Height, (uint)size.Height), 1));
             }
-            context.GenerateMips(View!);
-            Frames++;
+            Refreshed();
             if (size.Width == _size.Width && size.Height == _size.Height) return;
             _size = size;
         }

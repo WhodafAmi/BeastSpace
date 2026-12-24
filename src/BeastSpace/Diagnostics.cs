@@ -28,7 +28,7 @@ public static class Diagnostics
         if (session.Glasses is { } g)
             t.AppendLine($"Датчики: {(g.ImuRunning ? $"{g.ImuRate:F0} Гц" : "остановлены")}, {g.Temperature:F1} °C, калибровка {(g.BiasReady ? "готова" : "идёт — положите очки неподвижно")}");
         if (session.Engine?.Stats is { } s)
-            t.AppendLine($"Рендер{(s.LinkMs > 0 ? $" через мост, {s.LinkMs:F0} мс до очков" : "")}: {s.Width}×{s.Height}{(s.Stereo ? " стерео" : "")}, {s.Fps:F0} кадр/с, {s.CpuMs:F2} мс на кадр\nЗахват: {s.Captures}");
+            t.AppendLine($"Рендер{(s.LinkMs > 0 ? $" через мост, {s.LinkMs:F0} мс до очков" : "")}: {s.Width}×{s.Height}{(s.Stereo ? " стерео" : "")}, {s.Fps:F0} кадр/с (нарисовано {s.DrawnFps:F0}), {s.CpuMs:F2} мс на кадр\nЗахват: {s.Captures}");
         return t.ToString();
     }
 
@@ -53,6 +53,17 @@ public static class Diagnostics
         window.Show();
     }
 
+    /// <summary>Мелкий текст в середине монитора: по нему видно чёткость.</summary>
+    private static void ShowText(DisplayInfo display)
+    {
+        var panel = new System.Windows.Controls.StackPanel { Background = Brushes.White };
+        foreach (int size in new[] { 11, 12, 14, 16, 20 })
+            panel.Children.Add(new System.Windows.Controls.TextBlock { FontSize = size, Foreground = Brushes.Black, Margin = new(8, 2, 8, 2), Text = $"{size} пкс: Съешь же ещё этих мягких французских булок. The quick brown fox 0123456789 {{}}[]();" });
+        var window = new System.Windows.Window { WindowStyle = System.Windows.WindowStyle.None, ShowActivated = false, Topmost = true, Width = 900, Height = 300, Content = panel };
+        window.SourceInitialized += (_, _) => SetWindowPos(new System.Windows.Interop.WindowInteropHelper(window).Handle, 0, display.X + (display.Width - 900) / 2, display.Y + (display.Height - 300) / 2, 900, 300, 0x14);
+        window.Show();
+    }
+
     [System.Runtime.InteropServices.DllImport("user32")] private static extern bool SetWindowPos(nint hwnd, nint after, int x, int y, int w, int h, uint flags);
 
     /// <summary>
@@ -74,10 +85,11 @@ public static class Diagnostics
             ws.Screens = ws.Screens.Take(displays.Count).ToList();
             for (int i = 0; i < ws.Screens.Count; i++) { ws.Screens[i].Source = ScreenSource.Physical; ws.Screens[i].SourceName = displays[i].DeviceName; }
         }
+        if (args.Contains("--host")) Layouts.AddHost(ws.Screens, DesktopPlan.HostScreens(Session.Displays(), null), ws.Surface, ws.FovDiagonal);
         config.CompatibleCapture = args.Contains("--wgc");
         VirtualDisplayDriver.TestFallbacks = args.Contains("--fallbacks");
         config.VirtualGpu = Option("--gpu") ?? "";
-        if (args.Contains("--fake-glasses")) ws.Screens.Add(new ScreenConfig { Name = "Очки", Width = 3840, Height = 1200, Yaw = 90 });
+        if (args.Contains("--fake-glasses")) ws.Screens.Add(new ScreenConfig { Name = "Очки", Width = args.Contains("--stereo") ? 3840 : 1920, Height = 1200, Hz = 120, Yaw = 90, HeadLocked = true });
         if (Option("--window") is { } title) ws.Screens = [new ScreenConfig { Source = ScreenSource.Window, SourceName = title }];
         if (Option("--bridge") is { } code) { config.Bridge.UseRemote = true; config.Bridge.Code = code; config.Bridge.BitrateMbps = int.Parse(Option("--mbps") ?? "120"); }
         if (args.Contains("--stereo")) ws.Stereo = StereoMode.SideBySide;
@@ -85,6 +97,7 @@ public static class Diagnostics
         try
         {
             await session.StartAsync(preview: !config.Bridge.UseRemote);
+            if (args.Contains("--text")) ShowText(VirtualDisplayDriver.DisplayOf(ws.VirtualScreens.First(), Session.Displays())!);
             if (args.Contains("--animate")) Animate(Session.Displays().First(d => d.IsVirtual));
             if (args.Contains("--no-virtual-capture"))
             {
@@ -96,9 +109,12 @@ public static class Diagnostics
             for (int i = 0; i < seconds; i++)
             {
                 await Task.Delay(1000);
-                if (config.Bridge.UseRemote) await session.TickAsync();
+                if (config.Bridge.UseRemote || args.Contains("--change")) await session.TickAsync();
                 Log.Info($"Проверка {i + 1} с: {session.Engine?.Stats}");
             }
+            if (args.Contains("--change")) await CheckChangeAsync(session);
+            if (args.Contains("--gaze")) await CheckGazeAsync(session);
+            if (args.Contains("--hint")) { session.Engine!.ShowHint(UI.HintImage.Draw("Курсор ведёт взгляд\nL+ левая · L− правая · R+ зажать · R− палец"), 10); await Task.Delay(300); }
             if (session.Engine is null) throw new InvalidOperationException(session.Status);
             SavePng(await session.Engine.SnapshotAsync().WaitAsync(TimeSpan.FromSeconds(5)), Path.Combine(folder, "frame.png"));
             await File.WriteAllTextAsync(Path.Combine(folder, "report.txt"), Report(session));
@@ -106,12 +122,25 @@ public static class Diagnostics
             if (args.Contains("--fake-glasses"))
             {
                 // Роль очков играет последний виртуальный монитор: проверяем полноэкранное стерео без железа.
-                var glasses = Session.Displays().Last(d => d is { IsVirtual: true, Width: 3840, Height: 1200 });
+                bool stereo = args.Contains("--stereo"), turning = false;
+                var glasses = VirtualDisplayDriver.DisplayOf(ws.Screens.First(s => s.Name == "Очки"), Session.Displays())!;
+                ws.TearGuard = !args.Contains("--direct");
+                ws.HalfRate = args.Contains("--half");
+                var fake = new FakeGlasses(false);
                 var scene = session.BuildScene(null);
-                using var engine = new RenderEngine(glasses, scene with { Stereo = true, Screens = scene.Screens.Where(s => s.Display != glasses.DeviceName).ToList() }, () => default);
+                // Один дисплей нельзя захватывать дважды из одной программы.
+                session.Engine.SetScene(scene with { Screens = [] });
+                await Task.Delay(300);
+                using var engine = new RenderEngine(glasses, scene with { Stereo = stereo, Screens = scene.Screens.Where(s => s.Display != glasses.DeviceName).ToList() },
+                    () => turning ? fake.Pose : new HeadPose(Quaternion.CreateFromYawPitchRoll(0.0571f, 0.0213f, 0), default, Stopwatch.GetTimestamp(), true));
+                await Task.Delay(500);
+                engine.Recenter();
+                await Task.Delay(1500);
+                Log.Info($"Проверка очков, голова неподвижна: {engine.Stats}");
+                SavePng(await engine.SnapshotAsync().WaitAsync(TimeSpan.FromSeconds(5)), Path.Combine(folder, "glasses.png"));
+                turning = true;
                 await Task.Delay(2500);
-                Log.Info($"Проверка стерео: {engine.Stats}");
-                SavePng(await engine.SnapshotAsync().WaitAsync(TimeSpan.FromSeconds(5)), Path.Combine(folder, "stereo.png"));
+                Log.Info($"Проверка очков, голова движется: {engine.Stats}");
             }
             await session.StopAsync();
             return 0;
@@ -123,6 +152,82 @@ public static class Diagnostics
             return 1;
         }
         finally { if (args.Contains("--uninstall")) VirtualDisplayDriver.Uninstall(); }
+    }
+
+    /// <summary>
+    /// Управление взглядом без очков: поддельные сообщения кнопок и взгляд в середину первого монитора, где открыто наше окно.
+    /// Чужие окна нажатий не получают, курсор возвращается на место.
+    /// </summary>
+    private static async Task CheckGazeAsync(Session session)
+    {
+        var seen = new List<string>();
+        var display = VirtualDisplayDriver.DisplayOf(session.Workspace.VirtualScreens.First(), Session.Displays())!;
+        var window = new System.Windows.Window { WindowStyle = System.Windows.WindowStyle.None, ShowActivated = false, Topmost = true, Width = 1200, Height = 800, Background = Brushes.DarkGreen };
+        window.SourceInitialized += (_, _) => SetWindowPos(new System.Windows.Interop.WindowInteropHelper(window).Handle, 0, display.X + 360, display.Y + 140, 1200, 800, 0x14);
+        window.MouseDown += (_, e) => seen.Add($"{e.ChangedButton}-вниз");
+        window.MouseUp += (_, e) => seen.Add($"{e.ChangedButton}-вверх");
+        window.TouchDown += (_, e) => { seen.Add("палец-вниз"); e.Handled = true; };
+        window.TouchUp += (_, e) => { seen.Add("палец-вверх"); e.Handled = true; };
+        window.Show();
+        await Task.Delay(400);
+        var back = Cursor();
+        var gaze = session.Gaze;
+        async Task Report(ushort id, int value) { gaze.OnReport(id, value); await Task.Delay(350); }
+        try
+        {
+            await Report(VitureProtocol.ReportDof, 1);
+            seen.Add($"режим {gaze.Mode}");
+            // Первое сообщение задаёт исходный уровень: настоящие очки читаются при входе в режим.
+            await Report(VitureProtocol.ReportBrightness, 5);
+            await Report(VitureProtocol.ReportFilm, 4);
+            var now = Cursor();
+            seen.Add(now.X >= display.X + 360 && now.X < display.X + 1560 && now.Y >= display.Y + 140 && now.Y < display.Y + 940 ? "курсор на экране" : $"КУРСОР МИМО {now}");
+            await Report(VitureProtocol.ReportBrightness, 6);
+            await Report(VitureProtocol.ReportBrightness, 4);
+            await Report(VitureProtocol.ReportFilm, 5);
+            await Report(VitureProtocol.ReportFilm, 5);
+            await Report(VitureProtocol.ReportFilm, 3);
+            await Report(VitureProtocol.ReportFilm, 3);
+            await Report(VitureProtocol.ReportDof, 1);
+            seen.Add($"режим {gaze.Mode}");
+            await Report(VitureProtocol.ReportBrightness, 6);
+            seen.Add(gaze.Grabbing ? "экран взят" : "ЭКРАН НЕ ВЗЯТ");
+            await Report(VitureProtocol.ReportBrightness, 6);
+            seen.Add(gaze.Grabbing ? "ЭКРАН НЕ ОТПУЩЕН" : "экран поставлен");
+            await Report(VitureProtocol.ReportDof, 1);
+            seen.Add($"режим {gaze.Mode}");
+        }
+        finally { gaze.Stop(); window.Close(); SetCursorPos(back.X, back.Y); }
+        Log.Info($"Проверка взгляда: {string.Join(", ", seen)}");
+    }
+
+    private struct POINT { public int X, Y; public override readonly string ToString() => $"{X},{Y}"; }
+    [System.Runtime.InteropServices.DllImport("user32")] private static extern bool GetCursorPos(out POINT p);
+    [System.Runtime.InteropServices.DllImport("user32")] private static extern bool SetCursorPos(int x, int y);
+    private static POINT Cursor() { GetCursorPos(out var p); return p; }
+
+    /// <summary>Меняет число мониторов на ходу: остальные обязаны продолжать работать, окна на них — оставаться на месте.</summary>
+    private static async Task CheckChangeAsync(Session session)
+    {
+        var ws = session.Workspace;
+        async Task Step(string what)
+        {
+            var kept = ws.VirtualScreens.Select(s => (s, Display: VirtualDisplayDriver.DisplayOf(s, Session.Displays())?.DevicePath)).Where(x => x.Display is not null).ToList();
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            await session.ApplyMonitorsAsync();
+            long took = clock.ElapsedMilliseconds;
+            for (int i = 0; i < 3; i++) { await Task.Delay(700); await session.TickAsync(); }
+            var displays = Session.Displays();
+            int moved = kept.Count(k => ws.Screens.Contains(k.s) && VirtualDisplayDriver.DisplayOf(k.s, displays)?.DevicePath != k.Display);
+            Log.Info($"Проверка «{what}»: {took} мс, мониторов {displays.Count(d => d.IsVirtual)} из {ws.VirtualScreens.Count()}, сменили устройство {moved}, захват: {session.Engine?.Stats?.Captures}");
+        }
+        ScreenConfig Extra(int w, int h) { var s = new ScreenConfig { Name = $"Новый {w}", Width = w, Height = h, Yaw = 60, Pitch = 20 }; s.SetPixelPerfect(58); SpaceLayout.Resolve(s, ws.Screens, ws.Surface); ws.Screens.Add(s); return s; }
+        Extra(1920, 1200);
+        await Step("добавлен обычный");
+        ws.Screens.Remove(ws.VirtualScreens.First());
+        await Step("удалён первый");
+        Extra(2222, 1112);
+        await Step("добавлен с новым режимом");
     }
 
     /// <summary>
@@ -159,6 +264,22 @@ public static class Diagnostics
             catch (Exception e) when (e is TimeoutException or OperationCanceledException) { report.AppendLine($"снимок: {e.Message}"); }
         }
         await File.WriteAllTextAsync(Path.Combine(folder, "report.txt"), report.ToString());
+        return 0;
+    }
+
+    /// <summary>--check-send папка: доходит ли длинная ссылка до программы, запущенной через рабочий стол, и лишена ли та прав администратора. Браузер не открывается.</summary>
+    public static async Task<int> CheckSendAsync(string folder)
+    {
+        folder = Path.GetFullPath(folder);
+        Directory.CreateDirectory(folder);
+        var sender = new LogSender("Проверка", LogSender.ReadLog());
+        string result = Path.Combine(folder, "sent.txt"), script = Path.Combine(folder, "sent.cmd");
+        File.Delete(result);
+        await File.WriteAllTextAsync(script, $"@>\"{folder}\\arg.txt\" echo %1\r\n@whoami /groups | find \"S-1-16-\" > \"{result}\"\r\n");
+        LogSender.ShellOpen(script, $"\"{sender.Link}\"");
+        for (int i = 0; i < 50 && !File.Exists(result); i++) await Task.Delay(100);
+        await Task.Delay(300);
+        await File.WriteAllTextAsync(Path.Combine(folder, "report.txt"), $"Браузер: {LogSender.Browser()}\nСсылка: {sender.Link.Length}, дошло: {(File.Exists(Path.Combine(folder, "arg.txt")) ? (await File.ReadAllTextAsync(Path.Combine(folder, "arg.txt"))).Trim().Trim('"').Length : 0)}\nЗаявка на GitHub: {await sender.IsDeliveredAsync()}\nФайл: {sender.SaveFile()}\n{(File.Exists(result) ? await File.ReadAllTextAsync(result) : "не запустилось")}");
         return 0;
     }
 

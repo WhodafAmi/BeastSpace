@@ -45,6 +45,8 @@ public static class VitureProtocol
     public const ushort ReportImuRaw = 0x7309, ReportImuRawAlt = 0x6309;
     public const ushort ReportBrightness = 0x7122, ReportVolume = 0x7201, ReportFilm = 0x7330;
     public const ushort ReportDof = 0x7143, ReportDisplayMode = 0x7142, ReportWear = 0x7321;
+    /// <summary>Долгое нажатие R1; приходит без значения.</summary>
+    public const ushort ReportRecenter = 0x7130;
 
     public const int MaxBrightness = 8, MaxVolume = 15, MaxFilm = 8;
 

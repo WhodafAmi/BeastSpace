@@ -10,33 +10,39 @@ public readonly record struct ScreenVertex(Vector3 Position, Vector2 Uv);
 public static class ScreenGeometry
 {
     public const int Columns = 64;
+    /// <summary>Пикселей по ширине на один глаз.</summary>
+    public const int PanelWidth = 1920;
 
     /// <summary>Полоса треугольников панели в её собственных координатах, центр в нуле, лицом к +Z.</summary>
     public static ScreenVertex[] BuildMesh(ScreenConfig s)
     {
-        float w = (float)s.WidthMeters, h = (float)s.HeightMeters;
-        float curve = (float)Math.Clamp(s.Curvature / 100, 0, 1);
         var v = new ScreenVertex[(Columns + 1) * 2];
         for (int i = 0; i <= Columns; i++)
         {
             float u = i / (float)Columns;
-            float arc = (u - 0.5f) * w, x = arc, z = 0;
-            if (curve > 0.001f)
-            {
-                float r = MathF.Max((float)s.Distance / curve, w / (2 * MathF.PI));
-                x = r * MathF.Sin(arc / r);
-                z = r * (1 - MathF.Cos(arc / r));
-            }
-            v[i * 2] = new(new Vector3(x, h / 2, z), new Vector2(u, 0));
-            v[i * 2 + 1] = new(new Vector3(x, -h / 2, z), new Vector2(u, 1));
+            v[i * 2] = new(PointOn(s, u - 0.5f, 0.5f), new Vector2(u, 0));
+            v[i * 2 + 1] = new(PointOn(s, u - 0.5f, -0.5f), new Vector2(u, 1));
         }
         return v;
     }
 
-    public static Matrix4x4 World(ScreenConfig s) =>
-        Matrix4x4.CreateFromYawPitchRoll(-Rad(s.TiltY), Rad(s.TiltX), -Rad(s.Roll))
-        * Matrix4x4.CreateTranslation(0, 0, -(float)s.Distance)
-        * Matrix4x4.CreateFromYawPitchRoll(-Rad(s.Yaw), Rad(s.Pitch), 0);
+    /// <summary>Точка панели в её координатах; x и y — доли ширины и высоты от −0,5 до 0,5.</summary>
+    public static Vector3 PointOn(ScreenConfig s, float x, float y)
+    {
+        float w = (float)s.WidthMeters, arc = x * w, curve = (float)Math.Clamp(s.Curvature / 100, 0, 1);
+        if (curve <= 0.001f) return new Vector3(arc, y * (float)s.HeightMeters, 0);
+        float r = MathF.Max((float)s.Distance / curve, w / (2 * MathF.PI));
+        return new Vector3(r * MathF.Sin(arc / r), y * (float)s.HeightMeters, r * (1 - MathF.Cos(arc / r)));
+    }
+
+    public static Matrix4x4 World(ScreenConfig s, SpaceSurface surface = SpaceSurface.Cylinder)
+    {
+        var tilt = Matrix4x4.CreateFromYawPitchRoll(-Rad(s.TiltY), Rad(s.TiltX), -Rad(s.Roll));
+        if (surface == SpaceSurface.Sphere) return tilt * Matrix4x4.CreateTranslation(0, 0, -(float)s.Distance) * Matrix4x4.CreateFromYawPitchRoll(-Rad(s.Yaw), Rad(s.Pitch), 0);
+        // Ровная стена: панель поднимается, но остаётся вертикальной, поэтому ряды не сходятся клином.
+        float up = (float)s.Distance * MathF.Tan(Rad(Math.Clamp(s.Pitch, -80, 80)));
+        return tilt * Matrix4x4.CreateTranslation(0, up, -(float)s.Distance) * Matrix4x4.CreateRotationY(-Rad(s.Yaw));
+    }
 
     /// <summary>Вид для глаза, смещённого по горизонтали на eyeOffset метров.</summary>
     public static Matrix4x4 View(Quaternion head, float eyeOffset) =>
@@ -60,9 +66,9 @@ public static class ScreenGeometry
     }
 
     /// <summary>Пересечение взгляда с экраном: координаты 0..1 или null.</summary>
-    public static Vector2? HitTest(ScreenConfig s, Quaternion head)
+    public static Vector2? HitTest(ScreenConfig s, Quaternion head, SpaceSurface surface = SpaceSurface.Cylinder)
     {
-        Matrix4x4.Invert(World(s), out var inv);
+        Matrix4x4.Invert(World(s, surface), out var inv);
         var origin = Vector3.Transform(Vector3.Zero, inv);
         var dir = Vector3.TransformNormal(Vector3.Transform(-Vector3.UnitZ, head), inv);
         float w = (float)s.WidthMeters, h = (float)s.HeightMeters;

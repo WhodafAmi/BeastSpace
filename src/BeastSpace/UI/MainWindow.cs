@@ -45,7 +45,7 @@ public sealed class MainWindow : Window
         MinHeight = 600;
         Background = Ui.Back;
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
-        _pages = [("Экраны", ScreensPage), ("Изображение", ImagePage), ("Слежение", TrackingPage), ("Очки", GlassesPage), ("Клавиши", HotkeysPage), ("Мост", BridgePage), ("Система", SystemPage)];
+        _pages = [("Экраны", ScreensPage), ("Изображение", ImagePage), ("Слежение", TrackingPage), ("Очки", GlassesPage), ("Клавиши", HotkeysPage), ("Взгляд", GazePage), ("Мост", BridgePage), ("Система", SystemPage)];
 
         _start = Ui.Button("▶ В очки", () => Run(() => _session.StartAsync(false)), true);
         _preview = Ui.Button("Предпросмотр", () => Run(() => _session.StartAsync(true)));
@@ -79,6 +79,9 @@ public sealed class MainWindow : Window
 
         _map.SelectionChanged += s => { _selected = s; ShowPage(); };
         _map.Moved += _ => SceneChanged();
+        _map.Dropped += _ => { SceneMoved(); ShowPage(); };
+        _session.Gaze.Hint += text => { if (_session.Engine is { } e) e.ShowHint(HintImage.Draw(text), 3.5); };
+        _session.Gaze.Placed += s => { _selected = s; SceneMoved(); if (_nav.SelectedIndex == 0) ShowPage(); };
         _session.Changed += () => Dispatcher.BeginInvoke(Refresh);
         _session.GlassesReported += (id, value) => Dispatcher.BeginInvoke(() => { if (_glassesRows.TryGetValue(id, out var row)) row.Show(value); });
         _second.Tick += async (_, _) => { if (_busy) return; await _session.TickAsync(); Refresh(); if (_saveNeeded) Save(); if (_session.Config.CheckUpdates && DateTime.UtcNow > _nextUpdateCheck) await CheckUpdatesAsync(); };
@@ -189,7 +192,14 @@ public sealed class MainWindow : Window
             c.LogsArePublicAccepted = true;
             _saveNeeded = true;
         }
-        Run(() => Task.Run(() => LogSender.Send(_session)));
+        Run(async () =>
+        {
+            var sender = await Task.Run(() => new LogSender(Diagnostics.Report(_session), LogSender.ReadLog()));
+            string opened;
+            try { opened = await Task.Run(sender.Open); }
+            catch (InvalidOperationException e) { opened = e.Message; }
+            new SendLogWindow(sender, opened) { Owner = this }.Show();
+        });
     }
 
     private async void Run(Func<Task> action)
@@ -208,6 +218,9 @@ public sealed class MainWindow : Window
 
     private void Save() { _saveNeeded = false; _session.SaveConfig(); }
     private void SceneChanged() { _saveNeeded = true; _session.UpdateScene(); _map.InvalidateVisual(); }
+    /// <summary>Экраны встали на новые места: рабочий стол Windows повторит их порядок.</summary>
+    private void SceneMoved() { SceneChanged(); _session.RequestArrange(); }
+
     private void ModesChanged()
     {
         _saveNeeded = true;
@@ -229,11 +242,14 @@ public sealed class MainWindow : Window
 
     private void FastTick()
     {
+        // Пока экран несут взглядом, он обновляется почти с частотой кадра.
+        _fast.Interval = TimeSpan.FromMilliseconds(_session.Gaze.Grabbing ? 12 : 50);
+        _session.Gaze.TickGrab();
         _session.TickCursor();
-        if (++_fastTicks % 2 != 0) return;
+        if (++_fastTicks % (_session.Gaze.Grabbing ? 8 : 2) != 0) return;
         var stats = _session.Engine?.Stats;
         string sensors = _session.Glasses is { } g ? $"Beast: датчики {g.ImuRate:F0} Гц{(g.BiasReady ? "" : ", калибровка — подержите очки неподвижно секунду")}" : _session.Config.Bridge.UseRemote ? _session.Bridge is null ? "Мост: нет связи с компьютером очков" : "Мост: очки к тому компьютеру не подключены" : "Очки по USB не найдены";
-        _stats.Text = stats is null ? sensors : $"{sensors} · {stats.Width}×{stats.Height}{(stats.Stereo ? " 3D" : "")} · {stats.Fps:F0} кадр/с · {stats.CpuMs:F1} мс{(stats.LinkMs > 0 ? $" · мост {stats.LinkMs:F0} мс" : "")}";
+        _stats.Text = stats is null ? sensors : $"{sensors} · {stats.Width}×{stats.Height}{(stats.Stereo ? " 3D" : "")} · {stats.Fps:F0} кадр/с · {stats.CpuMs:F1} мс{(stats.LinkMs > 0 ? $" · мост {stats.LinkMs:F0} мс" : "")}{_session.Gaze.Mode switch { GazeMode.Cursor => " · курсор ведёт взгляд", GazeMode.Move => " · расстановка взглядом", _ => "" }}";
         _map.Gaze = stats is null ? null : (stats.YawDeg, stats.PitchDeg);
         if (_map.Parent is not null) _map.InvalidateVisual();
     }
@@ -255,6 +271,12 @@ public sealed class MainWindow : Window
                 case HotkeyAction.CycleFollow: Ws.Follow = (FollowMode)(((int)Ws.Follow + 1) % 3); SceneChanged(); if (_nav.SelectedIndex == 2) ShowPage(); break;
                 case HotkeyAction.CursorToGaze: _session.CursorToGaze(); break;
                 case HotkeyAction.FocusScreenHere: if (_session.BringCursorScreenHere() is not null) { _saveNeeded = true; if (_nav.SelectedIndex == 0) ShowPage(); } break;
+                case HotkeyAction.GazeCursor: _session.Gaze.Toggle(GazeMode.Cursor); break;
+                case HotkeyAction.GazeMove: _session.Gaze.Toggle(GazeMode.Move); break;
+                case HotkeyAction.GazeLeft: if (_session.Gaze.Mode == GazeMode.Move) _session.Gaze.ToggleGrab(); else _session.Gaze.Click(false); break;
+                case HotkeyAction.GazeRight: if (_session.Gaze.Mode == GazeMode.Move) _session.Gaze.NextAction(); else _session.Gaze.Click(true); break;
+                case HotkeyAction.GazeHold: _session.Gaze.ToggleHold(); break;
+                case HotkeyAction.GazeTouch: _session.Gaze.ToggleTouch(); break;
                 case HotkeyAction.ZoomIn: Ws.Zoom = Math.Min(400, Ws.Zoom * 1.1); SceneChanged(); break;
                 case HotkeyAction.ZoomOut: Ws.Zoom = Math.Max(25, Ws.Zoom / 1.1); SceneChanged(); break;
                 case HotkeyAction.BrightnessUp: await Step(VitureProtocol.GetBrightness, VitureProtocol.SetBrightness, VitureProtocol.ReportBrightness, 1, VitureProtocol.MaxBrightness); break;
@@ -289,6 +311,7 @@ public sealed class MainWindow : Window
         if (_selected is null || !Ws.Screens.Contains(_selected)) _selected = Ws.Screens.FirstOrDefault();
         _map.Screens = Ws.Screens;
         _map.Selected = _selected;
+        _map.Surface = Ws.Surface;
         _map.FovHorizontal = Math.Atan(ScreenGeometry.TanHalfHorizontal(Ws.FovDiagonal)) * 360 / Math.PI;
         var config = _session.Config;
         var workspaces = Ui.Combo(config.Workspaces.Select(w => (w.Name, w.Name)), Ws.Name, SelectWorkspace);
@@ -296,7 +319,7 @@ public sealed class MainWindow : Window
         workspaces.Margin = new Thickness(0, 0, 8, 0);
         var layouts = Ui.Combo(Layouts.All, "", id =>
         {
-            Ws.Screens = Layouts.Build(id, Ws.Screens.FirstOrDefault(s => s.Source == ScreenSource.Virtual)?.Hz ?? 60);
+            Ws.Screens = NewScreens(id, Ws.Screens.FirstOrDefault(s => s.Source == ScreenSource.Virtual)?.Hz ?? 60);
             _selected = Ws.Screens[0];
             ModesChanged();
             Dispatcher.BeginInvoke(ShowPage);
@@ -306,19 +329,25 @@ public sealed class MainWindow : Window
 
         var page = new StackPanel();
         page.Children.Add(Ui.Section("Рабочее пространство", Ui.Wrap(workspaces,
-            Ui.Button("Новое", () => AddWorkspace(new Workspace { Name = "Пространство", Screens = Layouts.Build("one", 60) })),
+            Ui.Button("Новое", () => AddWorkspace(new Workspace { Name = "Пространство", Screens = NewScreens("one", 60) })),
             Ui.Button("Копия", () => { var w = Ws.Clone(); w.Name += " — копия"; AddWorkspace(w); }),
             Ui.Button("Экспорт…", ExportWorkspace), Ui.Button("Импорт…", ImportWorkspace),
             Ui.Button("Удалить", DeleteWorkspace)),
             Ui.Row("Название", Ui.Input(Ws.Name, RenameWorkspace)),
-            Ui.Row("Готовая раскладка", layouts)));
+            Ui.Row("Готовая раскладка", layouts),
+            Ui.Row("Поверхность", Ui.Combo([(SpaceSurface.Cylinder, "Ровная стена — ряды стоят друг над другом"), (SpaceSurface.Sphere, "Сфера — каждый экран повёрнут к глазам")], Ws.Surface, v => { Ws.Surface = v; SpaceLayout.Tidy(Ws.Screens, v); SceneMoved(); Dispatcher.BeginInvoke(ShowPage); })),
+            Ui.Check("Показывать и настоящие экраны этого компьютера", config.ShowHostScreens, ShowHost)));
         page.Children.Add(_map);
         page.Children.Add(Ui.Wrap(
+            Ui.Button("Расставить ровно", () => { SpaceLayout.Tidy(Ws.Screens, Ws.Surface); SceneMoved(); ShowPage(); }, true),
+            Ui.Button("Сделать все чёткими", () => { foreach (var s in Ws.Screens) s.SetPixelPerfect(Ws.FovDiagonal); Ws.Zoom = 100; SpaceLayout.Tidy(Ws.Screens, Ws.Surface); SceneMoved(); ShowPage(); }),
+            Ui.Label("Перетаскивайте экраны мышью: они прилипают краями. Alt — ставить свободно.", 12, color: Ui.Muted)));
+        page.Children.Add(Ui.Wrap(
             Ui.Button("+ Монитор", () => AddScreen(new ScreenConfig { Source = ScreenSource.Virtual })),
-            Ui.Button("+ Физический экран", () => AddScreen(new ScreenConfig { Source = ScreenSource.Physical, Name = "Экран ПК", SourceName = Session.Displays().FirstOrDefault(d => d is { IsVirtual: false, IsGlasses: false })?.DeviceName ?? "" })),
+            Ui.Button("+ Физический экран", () => AddScreen(new ScreenConfig { Source = ScreenSource.Physical, Name = "Экран ПК", SourceName = UnusedHost() })),
             Ui.Button("+ Окно программы", () => AddScreen(new ScreenConfig { Source = ScreenSource.Window, Name = "Окно" })),
             Ui.Button("Дублировать", () => { if (_selected is { } s) AddScreen(s.Clone(true)); }),
-            Ui.Button("Удалить экран", () => { if (_selected is { } s) { Ws.Screens.Remove(s); _selected = null; ModesChanged(); _session.UpdateScene(); ShowPage(); } })));
+            Ui.Button("Удалить экран", () => { if (_selected is { } s) { Ws.Screens.Remove(s); _selected = null; ModesChanged(); _session.UpdateScene(); _session.RequestArrange(); ShowPage(); } })));
         if (_selected is { } screen) page.Children.Add(ScreenEditor(screen));
         return page;
     }
@@ -339,19 +368,18 @@ public sealed class MainWindow : Window
             source.Add(Ui.Row("Готовое разрешение", Ui.Combo(presets.Select(p => (p.Item1, $"{p.Item1} — {p.Item2}")), $"{s.Width}×{s.Height}", v =>
             {
                 var wh = v.Split('×');
-                double angle = s.AngularWidth;
                 (s.Width, s.Height) = (int.Parse(wh[0]), int.Parse(wh[1]));
-                s.SetAngularWidth(angle);
+                Fit(s);
                 ModesChanged();
                 Dispatcher.BeginInvoke(ShowPage);
             })));
             source.Add(new NumberRow("Ширина", 640, 7680, 2, s.Width, "пкс", v => { s.Width = (int)v; ModesChanged(); }));
             source.Add(new NumberRow("Высота", 480, 4320, 2, s.Height, "пкс", v => { s.Height = (int)v; ModesChanged(); }));
             source.Add(new NumberRow("Частота", 24, 240, 1, s.Hz, "Гц", v => { s.Hz = (int)v; ModesChanged(); }));
-            source.Add(Ui.Row("Масштаб Windows", Ui.Combo(new[] { 100, 125, 150, 175, 200, 225, 250, 300 }.Select(p => (p, $"{p}%")), s.ScalePercent, v => { s.ScalePercent = v; ModesChanged(); })));
+            source.Add(Ui.Row("Масштаб Windows", Ui.Combo(new[] { 100, 125, 150, 175, 200, 225, 250, 300 }.Select(p => (p, $"{p}%")), s.ScalePercent, v => { s.ScalePercent = v; Fit(s); ModesChanged(); Dispatcher.BeginInvoke(ShowPage); })));
         }
         else if (s.Source == ScreenSource.Physical)
-            source.Add(Ui.Row("Экран", Ui.Combo(Session.Displays().Where(d => !d.IsVirtual).Select(d => (d.DeviceName, d.Title)), s.SourceName, v => { s.SourceName = v; SceneChanged(); })));
+            source.Add(Ui.Row("Экран", Ui.Combo(Session.Displays().Where(d => !d.IsVirtual).Select(d => (d.DeviceName, d.Title)).Prepend(("", "Основной экран компьютера")), s.SourceName, v => { s.SourceName = v; SceneChanged(); })));
         else
         {
             source.Add(Ui.Row("Окно", Ui.Combo(WindowList.GetAll().Select(w => (w.Title, w.Title)), s.SourceName, v => { s.SourceName = v; SceneChanged(); Dispatcher.BeginInvoke(ShowPage); })));
@@ -360,10 +388,12 @@ public sealed class MainWindow : Window
         panel.Children.Add(Ui.Section(s.Name, [.. source]));
 
         NumberRow? diagonal = null, angular = null;
-        void SizeChanged() { diagonal!.Show(s.DiagonalInches); angular!.Show(s.AngularWidth); SceneChanged(); }
+        var sharpness = Ui.Label(SharpnessOf(s), 12, color: Ui.Muted);
+        void SizeChanged() { diagonal!.Show(s.DiagonalInches); angular!.Show(s.AngularWidth); sharpness.Text = SharpnessOf(s); SceneChanged(); }
         diagonal = new NumberRow("Диагональ", 5, 300, 0.5, s.DiagonalInches, "″", v => { s.DiagonalInches = v; SizeChanged(); });
         angular = new NumberRow("Ширина в поле зрения", 5, 150, 0.5, s.AngularWidth, "°", v => { s.SetAngularWidth(v); SizeChanged(); });
         panel.Children.Add(Ui.Section("Положение и форма",
+            Ui.Wrap(Ui.Button("Чёткий размер", () => { Fit(s); SceneMoved(); ShowPage(); }, true), sharpness),
             new NumberRow("Влево / вправо", -180, 180, 0.1, s.Yaw, "°", v => { s.Yaw = v; SceneChanged(); }),
             new NumberRow("Вниз / вверх", -85, 85, 0.1, s.Pitch, "°", v => { s.Pitch = v; SceneChanged(); }),
             new NumberRow("Расстояние", 0.3, 20, 0.05, s.Distance, "м", v => { s.Distance = v; SizeChanged(); }),
@@ -384,19 +414,50 @@ public sealed class MainWindow : Window
             MessageBox.Show(this, $"Поддерживается до {VddSettings.MaxMonitors} виртуальных мониторов.", Title);
             return;
         }
-        // Новый экран встаёт справа от самого правого.
-        if (Ws.Screens.Count > 0)
+        if (s.Source == ScreenSource.Physical && Session.Displays().FirstOrDefault(d => s.SourceName.Length > 0 ? d.DeviceName == s.SourceName : d.Primary) is { } host)
+            (s.Width, s.Height, s.ScalePercent) = (host.Width, host.Height, DisplayManager.GetScale(host.DeviceName));
+        s.SetPixelPerfect(Ws.FovDiagonal);
+        // Новый экран продолжает средний ряд вправо, потом влево, а когда по бокам далеко — встаёт сверху.
+        var row = Ws.Screens.Where(x => x is { Enabled: true, HeadLocked: false } && Math.Abs(x.Pitch) < 8).Select(x => SpaceLayout.BoxOf(x, Ws.Surface)).ToList();
+        if (row.Count > 0)
         {
-            var last = Ws.Screens.MaxBy(x => x.Yaw)!;
-            if (s.Source != ScreenSource.Virtual || s.DiagonalInches == 60) s.SetAngularWidth(40);
-            s.Yaw = Math.Round(Math.Min(170, last.Yaw + (last.AngularWidth + s.AngularWidth) / 2 + 2), 1);
-            s.Pitch = last.Pitch;
+            double half = SpaceLayout.BoxOf(s, Ws.Surface).HalfU, right = row.Max(b => b.U + b.HalfU), left = row.Min(b => b.U - b.HalfU);
+            (s.Yaw, s.Pitch) = right + half <= 90 ? (right + half + SpaceLayout.Gap, 0) : left - half >= -90 ? (left - half - SpaceLayout.Gap, 0) : (0, 30);
         }
+        SpaceLayout.Resolve(s, Ws.Screens, Ws.Surface);
         if (s.Source == ScreenSource.Virtual) s.Name = $"Монитор {Ws.Screens.Count + 1}";
         Ws.Screens.Add(s);
         _selected = s;
-        if (s.Source == ScreenSource.Virtual) ModesChanged(); else SceneChanged();
+        if (s.Source == ScreenSource.Virtual) ModesChanged(); else SceneMoved();
         ShowPage();
+    }
+
+    private List<ScreenConfig> NewScreens(string layout, int hz) => Layouts.Build(layout, hz, Ws.Surface, _session.HostScreens(), Ws.FovDiagonal);
+
+    /// <summary>Чёткий размер и место, где экран не задевает соседей.</summary>
+    private void Fit(ScreenConfig s) { s.SetPixelPerfect(Ws.FovDiagonal); SpaceLayout.Resolve(s, Ws.Screens, Ws.Surface); }
+
+    private string SharpnessOf(ScreenConfig s) => (s.TexelsPerPixel(Ws.FovDiagonal, Ws.Zoom) * 100 / Math.Max(100, s.ScalePercent)) switch
+    {
+        > 1.05 and var r => $"Сейчас мельче чёткого в {r:0.0#} раза: текст теряет детали.",
+        < 0.95 and var r => $"Сейчас крупнее чёткого в {1 / r:0.0#} раза.",
+        _ => "Размер чёткий: пиксель экрана равен пикселю очков.",
+    };
+
+    /// <summary>Настоящий экран, которого в пространстве ещё нет. Основной обозначается пустым именем.</summary>
+    private string UnusedHost()
+    {
+        var used = Ws.Screens.Where(s => s.Source == ScreenSource.Physical).Select(s => s.SourceName).ToHashSet();
+        return used.Contains("") ? Session.Displays().FirstOrDefault(d => d is { IsHost: true, Primary: false } && !used.Contains(d.DeviceName))?.DeviceName ?? "" : "";
+    }
+
+    private void ShowHost(bool show)
+    {
+        _session.Config.ShowHostScreens = show;
+        Ws.Screens.RemoveAll(s => s.Source == ScreenSource.Physical);
+        if (show) Layouts.AddHost(Ws.Screens, _session.HostScreens(), Ws.Surface, Ws.FovDiagonal);
+        SceneMoved();
+        Dispatcher.BeginInvoke(ShowPage);
     }
 
     private void SelectWorkspace(string name)
@@ -470,6 +531,7 @@ public sealed class MainWindow : Window
             Ui.Label("Если при повороте головы экраны «плывут», подстройте поле зрения: у Beast паспортные 58°.", 12, color: Ui.Muted)));
         page.Children.Add(Ui.Section("Картинка",
             Row("Резкость текста", 0, 150, 1, w.Sharpness, "%", v => w.Sharpness = v),
+            Ui.Label("Мыльный текст? Сначала «Экраны» → «Сделать все чёткими»: мельче пикселей очков буквы теряют детали. Нужен экран поменьше — уменьшите его разрешение, а не размер.", 12, color: Ui.Muted),
             Row("Яркость", 10, 150, 1, w.Brightness, "%", v => w.Brightness = v),
             Row("Контраст", 50, 200, 1, w.Contrast, "%", v => w.Contrast = v),
             Row("Насыщенность", 0, 200, 1, w.Saturation, "%", v => w.Saturation = v),
@@ -479,11 +541,13 @@ public sealed class MainWindow : Window
             Row("Затемнять остальные экраны", 0, 95, 1, w.DimUnfocused, "%", v => w.DimUnfocused = v),
             Ui.Check("Рамка вокруг экрана, на который смотрю", w.FocusBorder, v => { w.FocusBorder = v; SceneChanged(); }),
             Ui.Check("Вертикальная синхронизация (без разрывов кадра)", w.VSync, v => { w.VSync = v; SceneChanged(); }),
+            Ui.Check("Усиленная защита от полос и разрывов (задержка больше на кадр)", w.TearGuard, v => { w.TearGuard = v; SceneChanged(); }),
+            Ui.Check("Беречь видеокарту: рисовать каждый второй кадр", w.HalfRate, v => { w.HalfRate = v; SceneChanged(); }),
             Ui.Wrap(Ui.Button("Сбросить изображение", () =>
             {
                 var d = new Workspace();
                 (w.Stereo, w.FovDiagonal, w.IpdMm, w.Zoom, w.OffsetX, w.OffsetY) = (d.Stereo, d.FovDiagonal, d.IpdMm, d.Zoom, 0, 0);
-                (w.Sharpness, w.Brightness, w.Contrast, w.Saturation, w.Gamma, w.Warmth, w.DimUnfocused, w.FocusBorder, w.VSync) = (d.Sharpness, 100, 100, 100, 100, 0, 0, false, true);
+                (w.Sharpness, w.Brightness, w.Contrast, w.Saturation, w.Gamma, w.Warmth, w.DimUnfocused, w.FocusBorder, w.VSync, w.TearGuard, w.HalfRate) = (d.Sharpness, 100, 100, 100, 100, 0, 0, false, true, true, false);
                 SceneChanged();
                 ShowPage();
             }))));
@@ -590,7 +654,39 @@ public sealed class MainWindow : Window
         [HotkeyAction.CursorToGaze] = "Курсор туда, куда смотрю", [HotkeyAction.FocusScreenHere] = "Экран с курсором — сюда", [HotkeyAction.ZoomIn] = "Крупнее", [HotkeyAction.ZoomOut] = "Мельче",
         [HotkeyAction.BrightnessUp] = "Яркость очков +", [HotkeyAction.BrightnessDown] = "Яркость очков −", [HotkeyAction.FilmDarker] = "Линзы темнее", [HotkeyAction.FilmLighter] = "Линзы светлее",
         [HotkeyAction.NextWorkspace] = "Следующее пространство",
+        [HotkeyAction.GazeCursor] = "Режим курсора взглядом", [HotkeyAction.GazeMove] = "Режим расстановки взглядом", [HotkeyAction.GazeLeft] = "Левый щелчок / взять экран", [HotkeyAction.GazeRight] = "Правый щелчок / что меняет голова",
+        [HotkeyAction.GazeHold] = "Зажать или отпустить левую кнопку", [HotkeyAction.GazeTouch] = "Палец на экране (прокрутка взглядом)",
     };
+
+    // ───────────── Управление взглядом ─────────────
+
+    private UIElement GazePage()
+    {
+        var c = _session.Config.Gaze;
+        var page = new StackPanel();
+        string left = c.SwapClicks ? "правый щелчок" : "левый щелчок", right = c.SwapClicks ? "левый щелчок" : "правый щелчок";
+        TextBlock Text(string t) { var l = Ui.Label(t, 13); l.Margin = new Thickness(0, 2, 0, 2); return l; }
+        page.Children.Add(Ui.Section("Кнопки очков, пока идёт вывод",
+            Ui.Check("Управлять мышью и экранами кнопками очков", c.Buttons, v => { c.Buttons = v; _saveNeeded = true; }),
+            Ui.Label("L+ и L− — кнопки яркости и громкости, R+ и R− — затемнения линз, R1 — встроенного 3DoF.", 12, color: Ui.Muted),
+            Text("R1 — по кругу: режим курсора, расстановка экранов, обычный режим. Долгое R1 — центрировать.")));
+        page.Children.Add(Ui.Section("Режим курсора: мышь идёт за взглядом",
+            Text($"L+ — {left}. L− — {right}. Два быстрых нажатия — двойной щелчок."),
+            Text("R+ — зажать левую кнопку, ещё раз — отпустить: так переносят окна и выделяют текст."),
+            Text("R− — приложить палец к экрану, ещё раз — убрать: страница прокручивается вслед за взглядом."),
+            Text("Возьмётесь за обычную мышь — взгляд уступит ей, пока снова не поведёте головой."),
+            new NumberRow("Плавность курсора", 0, 100, 1, c.Smoothing, "%", v => { c.Smoothing = v; _saveNeeded = true; }),
+            Ui.Check("Поменять левый и правый щелчок местами", c.SwapClicks, v => { c.SwapClicks = v; _saveNeeded = true; Dispatcher.BeginInvoke(ShowPage); })));
+        page.Children.Add(Ui.Section("Расстановка экранов взглядом",
+            Text("L+ — взять экран, на который смотрите, и поставить его. Экраны не заезжают друг на друга и прилипают краями."),
+            Text("L−, пока экран взят, — что меняет голова: место, наклон, расстояние. Без взятого экрана — выровнять его и сделать чётким."),
+            Text("R+ и R− — крупнее и мельче.")));
+        page.Children.Add(Ui.Section("Без кнопок очков",
+            Text("То же самое делают горячие клавиши, их можно сменить на странице «Клавиши»."),
+            Ui.Check("Показывать подсказки в очках", c.Hints, v => { c.Hints = v; _saveNeeded = true; }),
+            Ui.Label("В этих режимах кнопки не меняют яркость, громкость и затемнение. Если нажатие не срабатывает, нажмите все кнопки по разу и отправьте логи: каждое сообщение очков туда попадает.", 12, color: Ui.Muted)));
+        return page;
+    }
 
     private UIElement HotkeysPage()
     {

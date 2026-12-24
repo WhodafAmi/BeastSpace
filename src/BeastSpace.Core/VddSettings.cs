@@ -10,7 +10,24 @@ public static class VddSettings
     public const int MaxMonitors = 10;
 
     private static readonly (int W, int H)[] Common =
-        [(1920, 1080), (1920, 1200), (2560, 1440), (2560, 1600), (3440, 1440), (3840, 2160), (1080, 1920), (1440, 2560)];
+        [(1920, 1080), (1920, 1200), (2560, 1440), (2560, 1600), (3440, 1440), (3840, 2160), (1080, 1920), (1440, 2560), (3840, 1080), (5120, 1440), (1600, 900), (1280, 720)];
+
+    /// <summary>
+    /// Все нужные режимы уже есть в файле. Тогда работающие мониторы не перезапускаются:
+    /// список драйвер читает только при запуске устройства.
+    /// </summary>
+    public static bool Covers(string xml, IReadOnlyList<ScreenConfig> screens, string gpuName)
+    {
+        try
+        {
+            var root = XDocument.Parse(xml).Root!;
+            string gpu = root.Element("gpu")?.Element("friendlyname")?.Value ?? "";
+            if (gpu != (string.IsNullOrWhiteSpace(gpuName) ? "default" : gpuName) || root.Element("monitors")?.Element("count")?.Value != "1") return false;
+            var modes = root.Descendants("resolution").Select(r => ((int?)r.Element("width"), (int?)r.Element("height"), (int?)r.Element("refresh_rate"))).ToHashSet();
+            return screens.All(s => modes.Contains((s.Width, s.Height, s.Hz)));
+        }
+        catch (Exception e) when (e is System.Xml.XmlException or FormatException or OverflowException) { return false; }
+    }
 
     /// <summary>Режимы общие для всех устройств, а монитор у каждого устройства один.</summary>
     public static string Build(IReadOnlyList<ScreenConfig> screens, string gpuName)

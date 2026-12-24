@@ -255,13 +255,7 @@ public class ConfigTests
         {
             var list = Layouts.Build(id, 60);
             Assert.InRange(list.Count, 1, VddSettings.MaxMonitors);
-            for (int i = 0; i < list.Count; i++)
-            for (int j = i + 1; j < list.Count; j++)
-            {
-                double dx = Math.Abs(Math.IEEERemainder(list[i].Yaw - list[j].Yaw, 360)), dy = Math.Abs(list[i].Pitch - list[j].Pitch);
-                bool apart = dx >= (list[i].AngularWidth + list[j].AngularWidth) / 2 - 0.5 || dy >= (list[i].AngularHeight + list[j].AngularHeight) / 2 - 0.5;
-                Assert.True(apart, $"{id}: экраны {i + 1} и {j + 1} перекрываются");
-            }
+            LayoutTests.AssertApart(list, SpaceSurface.Cylinder, id);
         }
     }
 
@@ -310,7 +304,7 @@ public class ConfigTests
         Assert.Equal((640, 7680, 24), (s.Width, s.Height, s.Hz));
         Assert.Equal(120, c.Active.FovDiagonal);
         Assert.Equal(3, c.Glasses.GyroBias.Length);
-        Assert.Equal(12, c.Hotkeys.Count);
+        Assert.Equal(18, c.Hotkeys.Count);
     }
 
     [Fact]
@@ -324,19 +318,6 @@ public class ConfigTests
         Assert.Contains(("5120", "1440", "144"), modes);
         Assert.Contains(("1080", "1920", "75"), modes);
         Assert.True(modes.Count <= VddSettings.MaxModes);
-    }
-
-    [Fact]
-    public void Desktop_rows_follow_space_layout()
-    {
-        var list = Layouts.Build("five", 60);
-        var p = Layouts.ArrangeDesktop(list, 1920, 0);
-        Assert.Equal((1920, 0), p[3]);
-        Assert.Equal((3840, 0), p[4]);
-        Assert.Equal((1920, 1080), p[1]);
-        Assert.Equal((3840, 1080), p[0]);
-        Assert.Equal((5760, 1080), p[2]);
-        Assert.Equal(5, p.Distinct().Count());
     }
 }
 

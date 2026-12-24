@@ -44,6 +44,8 @@ public sealed unsafe class OutputWindow : IDisposable
         ShowWindow(Handle, visible ? SW_SHOWNOACTIVATE : 0);
     }
 
+    public void MoveTo(int x, int y) => SetWindowPos(Handle, 0, x, y, 0, 0, 0x0415);
+
     public void Pump()
     {
         MSG m;
@@ -123,6 +125,7 @@ public sealed unsafe class OutputWindow : IDisposable
     [DllImport("user32", SetLastError = true)] private static extern ushort RegisterClassExW(WNDCLASSEX* c);
     [DllImport("user32", SetLastError = true, CharSet = CharSet.Unicode)] private static extern nint CreateWindowExW(uint ex, string cls, string title, uint style, int x, int y, int w, int h, nint parent, nint menu, nint instance, nint param);
     [DllImport("user32")] private static extern bool DestroyWindow(nint hwnd);
+    [DllImport("user32")] private static extern bool SetWindowPos(nint hwnd, nint after, int x, int y, int w, int h, uint flags);
     [DllImport("user32")] private static extern bool ShowWindow(nint hwnd, int cmd);
     [DllImport("user32")] private static extern bool GetClientRect(nint hwnd, RECT* r);
     [DllImport("user32")] private static extern bool SetWindowDisplayAffinity(nint hwnd, uint affinity);

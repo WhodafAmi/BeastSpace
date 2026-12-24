@@ -72,6 +72,8 @@ public sealed class GlassesDevice : GlassesLink
     private readonly Lock _poseGate = new();
     private HeadPose _pose;
     private volatile bool _closed;
+    private readonly List<SafeFileHandle> _watched = [];
+    private int _logged;
     private float _nominalDt = 1f / 500;
     private long _rateStart, _rateCount;
 
@@ -107,7 +109,9 @@ public sealed class GlassesDevice : GlassesLink
             if (handle.IsInvalid) { Log.Warn($"HID {pid:X4} не открылся: код {Marshal.GetLastWin32Error()}."); handle.Dispose(); continue; }
             if (!IsControlInterface(handle)) { handle.Dispose(); continue; }
             Log.Info($"Очки VITURE Beast подключены (35CA:{pid:X4}).");
-            return new GlassesDevice(handle, pid, bias);
+            var device = new GlassesDevice(handle, pid, bias);
+            device.WatchButtons();
+            return device;
         }
         return null;
     }
@@ -171,7 +175,11 @@ public sealed class GlassesDevice : GlassesLink
                 if (n < 1 + VitureProtocol.HeaderSize || !VitureProtocol.TryParse(buffer.AsSpan(1, n - 1), out var frame)) continue;
                 if (VitureProtocol.TryParseImu(frame, out var sample)) OnSample(sample);
                 else if (_waiting.TryGetValue(frame.MessageId, out var tcs)) tcs.TrySetResult(frame);
-                else if (frame.MessageId >= 0x7000 && frame.Payload.Length > 0) OnReported(frame.MessageId, frame.Payload[0]);
+                else if (frame.MessageId >= 0x7000)
+                {
+                    if (_logged++ < 300) Log.Info($"Сообщение очков 0x{frame.MessageId:X4}: {Convert.ToHexString(frame.Payload)}");
+                    OnReported(frame.MessageId, frame.Payload.Length > 0 ? frame.Payload[0] : 0);
+                }
             }
         }
         catch (Exception e) when (e is IOException or ObjectDisposedException or OperationCanceledException or UnauthorizedAccessException)
@@ -181,6 +189,30 @@ public sealed class GlassesDevice : GlassesLink
             _closed = true;
             lock (_poseGate) _pose = default;
             OnDisconnected();
+        }
+    }
+
+    /// <summary>
+    /// Кнопки громкости очки дублируют отдельным устройством (Consumer Control). Пишем его отчёты в журнал:
+    /// по ним видно, сообщает ли прошивка об отпускании кнопки.
+    /// </summary>
+    private void WatchButtons()
+    {
+        foreach (var (path, pid) in EnumerateHid())
+        {
+            var handle = CreateFileW(path, 0x80000000, 3, 0, 3, 0, 0);
+            if (handle.IsInvalid || Caps(handle) is not { UsagePage: 0x0C } caps) { handle.Dispose(); continue; }
+            lock (_watched) _watched.Add(handle);
+            new Thread(() =>
+            {
+                try
+                {
+                    var buffer = new byte[Math.Max(1, (int)caps.InputReportByteLength)];
+                    using var stream = new FileStream(handle, FileAccess.Read, 0, false);
+                    for (int i = 0, n; i < 200 && !_closed && (n = stream.Read(buffer, 0, buffer.Length)) > 0; i++) Log.Info($"Кнопки 35CA:{pid:X4}: {Convert.ToHexString(buffer.AsSpan(0, n))}");
+                }
+                catch (Exception e) when (e is IOException or ObjectDisposedException or OperationCanceledException or UnauthorizedAccessException or ArgumentException) { }
+            }) { IsBackground = true, Name = "Кнопки очков" }.Start();
         }
     }
 
@@ -204,20 +236,23 @@ public sealed class GlassesDevice : GlassesLink
         if (!_closed && ImuRunning) StopImuAsync().Wait(500);
         _closed = true;
         CancelIoEx(_handle, 0);
+        lock (_watched) foreach (var h in _watched) if (!h.IsClosed) CancelIoEx(h, 0);
         _stream.Dispose();
         _handle.Dispose();
         if (Thread.CurrentThread != _reader) _reader.Join(1000);
     }
 
     /// <summary>Beast публикует несколько HID-интерфейсов; управляющий — с вендорской страницей 0xFF00 и отчётами 64 байта.</summary>
-    private static unsafe bool IsControlInterface(SafeFileHandle handle)
+    private static bool IsControlInterface(SafeFileHandle handle) => Caps(handle) is
+        { UsagePage: 0xFF00, InputReportByteLength: VitureProtocol.ReportSize + 1, OutputReportByteLength: VitureProtocol.ReportSize + 1 };
+
+    private static unsafe HIDP_CAPS? Caps(SafeFileHandle handle)
     {
-        if (!HidD_GetPreparsedData(handle, out nint data)) return false;
+        if (!HidD_GetPreparsedData(handle, out nint data)) return null;
         try
         {
             HIDP_CAPS caps;
-            return HidP_GetCaps(data, &caps) == 0x00110000 && caps.UsagePage == 0xFF00
-                && caps.InputReportByteLength == VitureProtocol.ReportSize + 1 && caps.OutputReportByteLength == VitureProtocol.ReportSize + 1;
+            return HidP_GetCaps(data, &caps) == 0x00110000 ? caps : null;
         }
         finally { HidD_FreePreparsedData(data); }
     }

@@ -8,7 +8,6 @@ namespace BeastSpace.UI;
 /// <summary>Карта пространства вокруг пользователя: экраны перетаскиваются мышью, рамка — текущий взгляд.</summary>
 public sealed class SpaceMap : FrameworkElement
 {
-    private const double MaxPitch = 60;
     private ScreenConfig? _dragged;
     private Point _grab;
 
@@ -17,19 +16,26 @@ public sealed class SpaceMap : FrameworkElement
     public (double Yaw, double Pitch)? Gaze { get; set; }
     public double FovHorizontal { get; set; } = 50;
     public event Action<ScreenConfig>? SelectionChanged;
+    public SpaceSurface Surface { get; set; }
     public event Action<ScreenConfig>? Moved;
+    /// <summary>Экран отпустили на новом месте.</summary>
+    public event Action<ScreenConfig>? Dropped;
 
     public SpaceMap() { ClipToBounds = true; Focusable = true; }
 
     // Кольцо в 360° занимает всю ширину, если экраны стоят вокруг; иначе показываем переднюю половину крупнее.
     private double HalfYaw => Screens.Any(s => Math.Abs(s.Yaw) + s.AngularWidth / 2 > 95) ? 180 : 100;
-    private double Scale => Math.Min(ActualWidth / (HalfYaw * 2), ActualHeight / (MaxPitch * 2));
-    private Point ToPoint(double yaw, double pitch) => new(ActualWidth / 2 + yaw * Scale, ActualHeight / 2 - pitch * Scale);
+    private double HalfHeight => Screens.Select(s => SpaceLayout.BoxOf(s, Surface)).Select(b => Math.Max(b.Top, -b.Bottom) + 4).Append(50).Max();
+    private double Scale => _dragged is null ? _scale = Math.Min(ActualWidth / (HalfYaw * 2), ActualHeight / (HalfHeight * 2)) : _scale;
+    private double _scale = 1;
+    private bool _moved;
+    private Point ToPoint(double yaw, double v) => new(ActualWidth / 2 + yaw * Scale, ActualHeight / 2 - v * Scale);
 
     private Rect RectOf(ScreenConfig s)
     {
-        double w = (s.Curvature > 50 ? s.WidthMeters / s.Distance * 180 / Math.PI : s.AngularWidth) * Scale, h = s.AngularHeight * Scale;
-        var c = ToPoint(s.Yaw, s.Pitch);
+        var b = SpaceLayout.BoxOf(s, Surface);
+        double w = b.HalfU * 2 * Scale, h = (b.Up + b.Down) * Scale;
+        var c = ToPoint(b.U, (b.Top + b.Bottom) / 2);
         return new Rect(c.X - w / 2, c.Y - h / 2, Math.Max(8, w), Math.Max(8, h));
     }
 
@@ -52,17 +58,15 @@ public sealed class SpaceMap : FrameworkElement
             var r = RectOf(s);
             bool selected = ReferenceEquals(s, Selected);
             dc.PushOpacity(s.Enabled ? 1 : 0.35);
-            dc.PushTransform(new RotateTransform(s.Roll, r.X + r.Width / 2, r.Y + r.Height / 2));
             dc.DrawRoundedRectangle(selected ? new SolidColorBrush(Color.FromArgb(0x55, 0x2D, 0x9C, 0xFF)) : Ui.Card, new Pen(selected ? Ui.Accent : Ui.Muted, selected ? 2 : 1), r, 4, 4);
             var name = TextOf(s.Name, 12, Ui.Text, r.Width - 8);
             dc.DrawText(name, new Point(r.X + 6, r.Y + 4));
             if (r.Height > 40) dc.DrawText(TextOf(s.Source == ScreenSource.Window ? "окно" : s.Source == ScreenSource.Physical ? "физический" : $"{s.Width}×{s.Height}@{s.Hz}", 10, Ui.Muted, r.Width - 8), new Point(r.X + 6, r.Y + 20));
             dc.Pop();
-            dc.Pop();
         }
         var view = Gaze ?? (0, 0);
         double fw = FovHorizontal * Scale, fh = fw * 10 / 16;
-        var g = ToPoint(Math.IEEERemainder(view.Yaw, 360), view.Pitch);
+        var g = ToPoint(Math.IEEERemainder(view.Yaw, 360), SpaceLayout.ToV(view.Pitch, Surface));
         dc.DrawRoundedRectangle(null, new Pen(Ui.Warn, 1.2) { DashStyle = DashStyles.Dash }, new Rect(g.X - fw / 2, g.Y - fh / 2, fw, fh), 3, 3);
     }
 
@@ -77,7 +81,7 @@ public sealed class SpaceMap : FrameworkElement
         if (hit is null) return;
         Selected = hit;
         _dragged = hit;
-        var c = ToPoint(hit.Yaw, hit.Pitch);
+        var c = ToPoint(hit.Yaw, SpaceLayout.ToV(hit.Pitch, Surface));
         _grab = new Point(p.X - c.X, p.Y - c.Y);
         CaptureMouse();
         SelectionChanged?.Invoke(hit);
@@ -88,12 +92,24 @@ public sealed class SpaceMap : FrameworkElement
     {
         if (_dragged is null) return;
         var p = e.GetPosition(this);
-        double snap = Keyboard.Modifiers.HasFlag(ModifierKeys.Shift) ? 0.1 : 1;
-        _dragged.Yaw = Math.Clamp(Math.Round((p.X - _grab.X - ActualWidth / 2) / Scale / snap) * snap, -180, 180);
-        _dragged.Pitch = Math.Clamp(Math.Round((ActualHeight / 2 - p.Y + _grab.Y) / Scale / snap) * snap, -85, 85);
+        double max = SpaceLayout.MaxPitch(Surface);
+        _dragged.Yaw = Math.Round(Math.Clamp((p.X - _grab.X - ActualWidth / 2) / Scale, -180, 180), 1);
+        _dragged.Pitch = Math.Round(Math.Clamp(SpaceLayout.ToPitch((ActualHeight / 2 - p.Y + _grab.Y) / Scale, Surface), -max, max), 1);
+        // Экраны твёрдые: соседний отодвигает перетаскиваемый и притягивает его край. Alt отключает это.
+        if (!Keyboard.Modifiers.HasFlag(ModifierKeys.Alt)) SpaceLayout.Resolve(_dragged, Screens, Surface);
+        _moved = true;
         Moved?.Invoke(_dragged);
         InvalidateVisual();
     }
 
-    protected override void OnMouseLeftButtonUp(MouseButtonEventArgs e) { _dragged = null; ReleaseMouseCapture(); }
+    protected override void OnMouseLeftButtonUp(MouseButtonEventArgs e) { ReleaseMouseCapture(); }
+
+    protected override void OnLostMouseCapture(MouseEventArgs e)
+    {
+        if (_dragged is not { } s) return;
+        _dragged = null;
+        if (_moved) Dropped?.Invoke(s);
+        _moved = false;
+        InvalidateVisual();
+    }
 }

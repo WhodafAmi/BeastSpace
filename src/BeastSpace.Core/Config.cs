@@ -13,7 +13,7 @@ public sealed class ScreenConfig
     public string Name { get; set; } = "Монитор";
     public bool Enabled { get; set; } = true;
     public ScreenSource Source { get; set; } = ScreenSource.Virtual;
-    /// <summary>Имя дисплея (\\.\DISPLAY1) или часть заголовка окна.</summary>
+    /// <summary>Имя дисплея (\\.\DISPLAY1) или часть заголовка окна. Для экрана ПК пусто — основной.</summary>
     public string SourceName { get; set; } = "";
 
     public int Width { get; set; } = 1920;
@@ -37,15 +37,44 @@ public sealed class ScreenConfig
     [JsonIgnore] public double Aspect => (double)Math.Max(1, Width) / Math.Max(1, Height);
     [JsonIgnore] public double WidthMeters => DiagonalInches * 0.0254 * Aspect / Math.Sqrt(Aspect * Aspect + 1);
     [JsonIgnore] public double HeightMeters => WidthMeters / Aspect;
-    [JsonIgnore] public double AngularWidth => 2 * Math.Atan(WidthMeters / 2 / Math.Max(0.1, Distance)) * 180 / Math.PI;
+    [JsonIgnore] public double AngularWidth => AngleOf(WidthMeters);
     [JsonIgnore] public double AngularHeight => 2 * Math.Atan(HeightMeters / 2 / Math.Max(0.1, Distance)) * 180 / Math.PI;
+
+    /// <summary>Сколько градусов занимает панель шириной w; у изогнутой это дуга, а не хорда.</summary>
+    private double AngleOf(double w)
+    {
+        double d = Math.Max(0.1, Distance), curve = Math.Clamp(Curvature / 100, 0, 1);
+        if (curve < 0.001) return 2 * Math.Atan(w / 2 / d) * 180 / Math.PI;
+        double r = Math.Max(d / curve, w / (2 * Math.PI)), arc = w / 2 / r;
+        double half = Math.Atan2(r * Math.Sin(arc), d - r * (1 - Math.Cos(arc)));
+        return (half < 0 ? half + 2 * Math.PI : half) * 360 / Math.PI;
+    }
 
     /// <summary>Подбирает диагональ так, чтобы экран занимал заданный угол по ширине.</summary>
     public void SetAngularWidth(double degrees)
     {
-        double w = 2 * Distance * Math.Tan(degrees * Math.PI / 360);
+        double w = 2 * Distance * Math.Tan(Math.Min(170, degrees) * Math.PI / 360);
+        if (Curvature > 0)
+        {
+            double low = 0, high = 2 * Math.PI * Distance;
+            for (int i = 0; i < 40; i++) { w = (low + high) / 2; if (AngleOf(w) < degrees) low = w; else high = w; }
+        }
         DiagonalInches = Math.Round(w * Math.Sqrt(Aspect * Aspect + 1) / Aspect / 0.0254, 1);
     }
+
+    /// <summary>
+    /// Чёткий размер: пиксель монитора равен пикселю очков. При масштабе Windows больше 100 % экран берётся мельче,
+    /// чтобы текст остался того же размера, что на обычном мониторе.
+    /// </summary>
+    public void SetPixelPerfect(double fovDiagonal)
+    {
+        double w = Distance * Width * 100 / Math.Max(100, ScalePercent) * 2 * ScreenGeometry.TanHalfHorizontal(fovDiagonal) / ScreenGeometry.PanelWidth;
+        DiagonalInches = Math.Round(w * Math.Sqrt(Aspect * Aspect + 1) / Aspect / 0.0254, 2);
+    }
+
+    /// <summary>Сколько пикселей монитора приходится на пиксель очков в центре экрана: больше 1 — мелкий текст теряется.</summary>
+    public double TexelsPerPixel(double fovDiagonal, double zoomPercent = 100) =>
+        Width / (WidthMeters / Math.Max(0.1, Distance) * ScreenGeometry.PanelWidth / (2 * ScreenGeometry.TanHalfHorizontal(fovDiagonal)) * zoomPercent / 100);
 
     public ScreenConfig Clone(bool newId = false)
     {
@@ -60,6 +89,7 @@ public sealed class Workspace
 {
     public string Name { get; set; } = "Основное";
     public List<ScreenConfig> Screens { get; set; } = [];
+    public SpaceSurface Surface { get; set; } = SpaceSurface.Cylinder;
 
     public FollowMode Follow { get; set; } = FollowMode.Anchored;
     public double Smoothing { get; set; } = 30;
@@ -86,6 +116,10 @@ public sealed class Workspace
     public double DimUnfocused { get; set; }
     public bool FocusBorder { get; set; }
     public bool VSync { get; set; } = true;
+    /// <summary>Кадр собирает сама Windows: разрывов не бывает, задержка больше примерно на кадр.</summary>
+    public bool TearGuard { get; set; } = true;
+    /// <summary>Рисовать каждый второй кадр очков.</summary>
+    public bool HalfRate { get; set; }
 
     public Workspace Clone() => JsonSerializer.Deserialize<Workspace>(JsonSerializer.Serialize(this, ConfigStore.Json), ConfigStore.Json)!;
 
@@ -101,6 +135,15 @@ public sealed class GlassesConfig
     public float[] GyroBias { get; set; } = [0, 0, 0];
 }
 
+public sealed class GazeConfig
+{
+    /// <summary>Кнопки очков управляют курсором и экранами.</summary>
+    public bool Buttons { get; set; } = true;
+    public bool SwapClicks { get; set; }
+    public double Smoothing { get; set; } = 50;
+    public bool Hints { get; set; } = true;
+}
+
 public sealed class HotkeyConfig
 {
     public HotkeyAction Action { get; set; }
@@ -111,16 +154,22 @@ public enum HotkeyAction
 {
     Recenter, ToggleOutput, CycleFollow, CursorToGaze, ZoomIn, ZoomOut,
     BrightnessUp, BrightnessDown, FilmDarker, FilmLighter, NextWorkspace, FocusScreenHere,
+    GazeCursor, GazeMove, GazeLeft, GazeRight, GazeHold, GazeTouch,
 }
 
 public sealed class AppConfig
 {
+    public const int CurrentVersion = 2;
+    /// <summary>У файлов до 0.4 стоит 1.</summary>
     public int Version { get; set; } = 1;
     public string ActiveWorkspace { get; set; } = "Основное";
     public List<Workspace> Workspaces { get; set; } = [];
     public GlassesConfig Glasses { get; set; } = new();
     public List<HotkeyConfig> Hotkeys { get; set; } = [];
     public BridgeConfig Bridge { get; set; } = new();
+    public GazeConfig Gaze { get; set; } = new();
+    /// <summary>Показывать в пространстве и настоящие экраны этого компьютера.</summary>
+    public bool ShowHostScreens { get; set; } = true;
     public string OutputDisplay { get; set; } = "";
     public bool KeepVirtualMonitors { get; set; }
     public bool KeepCursorOffGlasses { get; set; } = true;
@@ -159,6 +208,12 @@ public sealed class AppConfig
         new() { Action = HotkeyAction.FilmDarker, Keys = "Ctrl+Alt+F8" },
         new() { Action = HotkeyAction.FilmLighter, Keys = "Ctrl+Alt+F7" },
         new() { Action = HotkeyAction.NextWorkspace, Keys = "Ctrl+Alt+N" },
+        new() { Action = HotkeyAction.GazeCursor, Keys = "Ctrl+Alt+1" },
+        new() { Action = HotkeyAction.GazeMove, Keys = "Ctrl+Alt+2" },
+        new() { Action = HotkeyAction.GazeLeft, Keys = "Ctrl+Alt+3" },
+        new() { Action = HotkeyAction.GazeRight, Keys = "Ctrl+Alt+4" },
+        new() { Action = HotkeyAction.GazeHold, Keys = "Ctrl+Alt+5" },
+        new() { Action = HotkeyAction.GazeTouch, Keys = "Ctrl+Alt+6" },
     ];
 
     /// <summary>Приводит значения из файла к допустимым, чтобы повреждённый профиль не ломал запуск.</summary>
@@ -171,6 +226,8 @@ public sealed class AppConfig
         if (Glasses.GyroBias is not { Length: 3 } || Glasses.GyroBias.Any(v => !float.IsFinite(v) || Math.Abs(v) > 0.2f)) Glasses.GyroBias = [0, 0, 0];
         Glasses.ImuRateCode = Math.Clamp(Glasses.ImuRateCode, 0, VitureProtocol.ImuRates.Length - 1);
         if (VitureProtocol.VideoModes.All(m => m.Code != Glasses.VideoMode)) Glasses.VideoMode = 0x36;
+        Gaze ??= new();
+        Gaze.Smoothing = Clamp(Gaze.Smoothing, 0, 100, 50);
         Bridge ??= new();
         Bridge.Code ??= "";
         Bridge.BitrateMbps = Math.Clamp(Bridge.BitrateMbps, 20, 400);
@@ -210,6 +267,23 @@ public sealed class AppConfig
             }
         }
         if (Workspaces.All(w => w.Name != ActiveWorkspace)) ActiveWorkspace = Workspaces[0].Name;
+    }
+
+    /// <summary>
+    /// Профили до 0.4 расставлялись на глаз и мельче пикселей очков. Один раз приводит их к чёткому размеру и ровным рядам
+    /// и добавляет экраны компьютера. Возвращает true, если что-то изменилось.
+    /// </summary>
+    public bool Upgrade(Func<IReadOnlyList<ScreenConfig>> hostScreens)
+    {
+        if (Version >= CurrentVersion) return false;
+        Version = CurrentVersion;
+        foreach (var w in Workspaces)
+        {
+            foreach (var s in w.Screens.Where(s => s.Source == ScreenSource.Virtual)) s.SetPixelPerfect(w.FovDiagonal);
+            SpaceLayout.Tidy(w.Screens, w.Surface);
+            if (ShowHostScreens && w.Screens.All(s => s.Source != ScreenSource.Physical)) Layouts.AddHost(w.Screens, hostScreens(), w.Surface, w.FovDiagonal);
+        }
+        return true;
     }
 
     private static double Clamp(double v, double min, double max, double fallback) => double.IsFinite(v) ? Math.Clamp(v, min, max) : fallback;

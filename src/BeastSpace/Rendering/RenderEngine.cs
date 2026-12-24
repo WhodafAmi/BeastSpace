@@ -12,14 +12,23 @@ using Vortice.Mathematics;
 namespace BeastSpace.Rendering;
 
 /// <summary>Экран с уже найденным источником: дисплей Windows или окно.</summary>
-public sealed record ResolvedScreen(ScreenConfig Config, string? Display, nint Window)
+public sealed record ResolvedScreen(ScreenConfig Config, string? Display, nint Window, DisplayInfo? Area = null)
 {
     public string Key => Display ?? $"hwnd:{Window}";
 }
 
 public sealed record Scene(Workspace Workspace, IReadOnlyList<ResolvedScreen> Screens, bool Stereo);
 
-public sealed record EngineStats(double Fps, double CpuMs, int Width, int Height, bool Stereo, string? GazeScreenId, Vector2 GazeUv, string Captures, double YawDeg, double PitchDeg, double LinkMs = 0);
+public sealed record EngineStats(double Fps, double CpuMs, int Width, int Height, bool Stereo, string? GazeScreenId, Vector2 GazeUv, string Captures, double YawDeg, double PitchDeg, double LinkMs = 0, double DrawnFps = 0);
+
+/// <summary>Куда смотрит пользователь в этом кадре. Area — дисплей под взглядом.</summary>
+public sealed record GazePoint(string? ScreenId, Vector2 Uv, DisplayInfo? Area, double YawDeg, double PitchDeg);
+
+/// <summary>Какой экран обвести: Id = null — тот, на который смотрят.</summary>
+public sealed record ScreenHighlight(string? Id, bool Grabbed)
+{
+    public static readonly ScreenHighlight None = new("", false), Gaze = new(null, false);
+}
 
 /// <summary>Кадр в BGRA для снимка экрана.</summary>
 public sealed record FrameImage(int Width, int Height, byte[] Pixels);
@@ -27,7 +36,11 @@ public sealed record FrameImage(int Width, int Height, byte[] Pixels);
 /// <summary>Поток рендера: захват экранов → поза головы → кадр в очки.</summary>
 public sealed class RenderEngine : IDisposable
 {
-    private readonly DisplayInfo? _target;
+    private volatile DisplayInfo? _target;
+    private int _moved;
+    private volatile bool _hold;
+    private (FrameImage Image, long Until)? _hint;
+    private readonly Lock _hintGate = new();
     private readonly Func<HeadPose> _poseSource;
     private readonly BridgeClient? _bridge;
     private readonly Thread _thread;
@@ -38,6 +51,11 @@ public sealed class RenderEngine : IDisposable
     private TaskCompletionSource<FrameImage>? _snapshot;
 
     public volatile EngineStats? Stats;
+    /// <summary>Взгляд в последнем кадре.</summary>
+    public volatile GazePoint? Gaze;
+    /// <summary>Вызывается каждый кадр из потока рендера.</summary>
+    public Action<GazePoint>? GazeMoved;
+    public volatile ScreenHighlight Highlight = ScreenHighlight.None;
     /// <summary>Поток завершился сам: null — пользователь закрыл окно, иначе ошибка.</summary>
     public event Action<Exception?>? Stopped;
 
@@ -57,6 +75,17 @@ public sealed class RenderEngine : IDisposable
     public bool IsPreview => _target is null;
     public DisplayInfo? Target => _target;
     public bool Hidden { get => _hidden; set => _hidden = value; }
+    /// <summary>Замораживает захват: экраны показывают последний кадр, пока Windows перестраивает дисплеи.</summary>
+    public void Hold(bool hold) => _hold = hold;
+
+    /// <summary>Дисплей очков переехал на рабочем столе: окно идёт за ним без перезапуска.</summary>
+    public void MoveTo(DisplayInfo target) { _target = target; Interlocked.Exchange(ref _moved, 1); }
+
+    public void ShowHint(FrameImage image, double seconds)
+    {
+        lock (_hintGate) _hint = (image, Stopwatch.GetTimestamp() + (long)(seconds * Stopwatch.Frequency));
+    }
+
     public void SetScene(Scene scene) => _scene = scene;
     public void Recenter() => Interlocked.Exchange(ref _recenter, 1);
 
@@ -80,7 +109,7 @@ public sealed class RenderEngine : IDisposable
         {
             for (int attempt = 0; !_stop; attempt++)
             {
-                try { RenderLoop(); break; }
+                try { if (RenderLoop()) attempt = -1; else break; }
                 catch (SharpGen.Runtime.SharpGenException e) when (attempt < 5 && !_stop && IsDeviceLost(e))
                 {
                     Log.Warn($"Видеокарта сброшена, перезапускаю рендер: {e.Message}");
@@ -100,8 +129,11 @@ public sealed class RenderEngine : IDisposable
     private static bool IsDeviceLost(SharpGen.Runtime.SharpGenException e) =>
         e.ResultCode == Vortice.DXGI.ResultCode.DeviceRemoved || e.ResultCode == Vortice.DXGI.ResultCode.DeviceReset || e.ResultCode == Vortice.DXGI.ResultCode.DeviceHung;
 
-    private unsafe void RenderLoop()
+    /// <summary>true — изменился способ показа, цикл надо начать заново.</summary>
+    private unsafe bool RenderLoop()
     {
+        // Кадр, собранный самой Windows, не рвётся ни при каких настройках видеодрайвера.
+        bool guard = _bridge is null && _target is not null && _scene.Workspace is { TearGuard: true, VSync: true }, vsync = _scene.Workspace.VSync;
         using var window = _bridge is not null ? null : _target is { } t
             ? new OutputWindow(false, t.X, t.Y, t.Width, t.Height)
             : new OutputWindow(true, 120, 80, 1280, 800);
@@ -114,18 +146,21 @@ public sealed class RenderEngine : IDisposable
         using (var mt = device.QueryInterface<ID3D11Multithread>()) mt.SetMultithreadProtected(true);
         Log.Info($"Рендер на {adapter.Description1.Description}, {(window is null ? "вывод через мост" : $"окно {window.Width}×{window.Height}")}.");
 
-        bool tearing = factory.PresentAllowTearing;
-        var flags = SwapChainFlags.FrameLatencyWaitableObject | (tearing ? SwapChainFlags.AllowTearing : 0);
+        bool tearing = !vsync && factory.PresentAllowTearing;
+        var flags = guard ? SwapChainFlags.None : SwapChainFlags.FrameLatencyWaitableObject | (tearing ? SwapChainFlags.AllowTearing : 0);
+        uint buffers = guard ? 1u : 3u;
         using var swap1 = window is null ? null : factory.CreateSwapChainForHwnd(device, window.Handle, new SwapChainDescription1
         {
-            Width = (uint)Math.Max(8, window.Width), Height = (uint)Math.Max(8, window.Height), Format = Format.B8G8R8A8_UNorm, BufferCount = 2,
-            BufferUsage = Usage.RenderTargetOutput, SampleDescription = SampleDescription.Default, SwapEffect = SwapEffect.FlipDiscard,
+            Width = (uint)Math.Max(8, window.Width), Height = (uint)Math.Max(8, window.Height), Format = Format.B8G8R8A8_UNorm, BufferCount = buffers,
+            BufferUsage = Usage.RenderTargetOutput, SampleDescription = SampleDescription.Default, SwapEffect = guard ? SwapEffect.Discard : SwapEffect.FlipDiscard,
             Scaling = Scaling.Stretch, AlphaMode = AlphaMode.Ignore, Flags = flags,
         });
         if (window is not null) factory.MakeWindowAssociation(window.Handle, WindowAssociationFlags.IgnoreAll);
         using var swap = swap1?.QueryInterface<IDXGISwapChain2>();
-        if (swap is not null) swap.MaximumFrameLatency = 1;
-        nint waitable = swap?.FrameLatencyWaitableObject ?? 0;
+        if (guard) { using var dxgi = device.QueryInterface<IDXGIDevice1>(); dxgi.MaximumFrameLatency = 1; }
+        else if (swap is not null) swap.MaximumFrameLatency = 1;
+        nint waitable = guard ? 0 : swap?.FrameLatencyWaitableObject ?? 0;
+        if (window is not null) Log.Info($"Показ: {(guard ? "кадр собирает Windows" : vsync ? "напрямую, с синхронизацией" : tearing ? "напрямую, без синхронизации" : "напрямую")}.");
 
         // Кадр для моста шире поля зрения очков: запас нужен, чтобы повернуть его под свежую позу уже на месте.
         var (panelWidth, panelHeight) = _target is { } panel ? (panel.Width, panel.Height) : (1, 1);
@@ -136,9 +171,22 @@ public sealed class RenderEngine : IDisposable
 
         using var painter = new CursorPainter(device);
         using var gpu = new ScreenPipeline(device);
+        using var idle = new PreciseTimer(_target?.Hz ?? 60);
+        // Windows собирает кадры в такт основному монитору: с ним на 200 Гц очкам на 120 Гц досталась бы лишняя половина работы.
+        // Предел чуть выше частоты очков, чтобы не спорить с настоящей синхронизацией.
+        using var limit = _target is { } paced && window is not null && vsync ? new PreciseTimer(paced.Hz * 1.02 / (_scene.Workspace.HalfRate ? 2 : 1)) : null;
+        bool half = _scene.Workspace.HalfRate;
+        var outputs = new CurrentAdapter(factory, adapter);
         var captures = new Dictionary<string, ScreenCapture>();
-        var retryAt = new Dictionary<string, long>();
-        var meshes = new List<(ResolvedScreen Screen, ID3D11Buffer Buffer, Matrix4x4 World)>();
+        var retry = new Dictionary<string, (long At, int Failures, string Error)>();
+        var polled = new Dictionary<string, long>();
+        var meshes = new List<SpacePanel>();
+        (Quaternion Head, long Frames, Scene? Scene, ScreenHighlight Highlight, object? Hint) drawn = default;
+        (FrameImage Image, StillImage Texture, SpacePanel Panel)? hint = null;
+        bool slot = false;
+        int skipped = 0;
+        var seen = Quaternion.Identity;
+        float seenRadius = 180;
         var view = new ViewController();
         ID3D11RenderTargetView? target = null;
         int bufferWidth = 0, bufferHeight = 0;
@@ -154,7 +202,8 @@ public sealed class RenderEngine : IDisposable
                 if (window is not null)
                 {
                     window.Pump();
-                    if (window.CloseRequested) return;
+                    if (window.CloseRequested) return false;
+                    if (Interlocked.Exchange(ref _moved, 0) == 1 && _target is { } moved) window.MoveTo(moved.X, moved.Y);
                     window.SetVisible(!_hidden);
                 }
                 video?.SetHidden(_hidden);
@@ -164,7 +213,7 @@ public sealed class RenderEngine : IDisposable
                     pacer!.Wait();
                     if (!video.WaitReady(1000 / _target!.Hz)) continue;
                 }
-                else WaitForSingleObject(waitable, 100);
+                else if (waitable != 0 && !slot) { WaitForSingleObject(waitable, 100); slot = true; }
                 long start = Stopwatch.GetTimestamp();
 
                 if (window is { Width: < 8 } or { Height: < 8 }) { Thread.Sleep(30); continue; }
@@ -175,7 +224,7 @@ public sealed class RenderEngine : IDisposable
                     target?.Dispose();
                     bufferWidth = window.Width;
                     bufferHeight = window.Height;
-                    swap!.ResizeBuffers(2, (uint)bufferWidth, (uint)bufferHeight, Format.B8G8R8A8_UNorm, flags).CheckError();
+                    swap!.ResizeBuffers(buffers, (uint)bufferWidth, (uint)bufferHeight, Format.B8G8R8A8_UNorm, flags).CheckError();
                     using var back = swap.GetBuffer<ID3D11Texture2D>(0);
                     target = device.CreateRenderTargetView(back);
                 }
@@ -183,19 +232,24 @@ public sealed class RenderEngine : IDisposable
                 var scene = _scene;
                 if (!ReferenceEquals(scene, built))
                 {
+                    if (video is null && _target is not null && scene.Workspace is var w && ((w.TearGuard && w.VSync) != guard || w.VSync != vsync || w.HalfRate != half)) return true;
                     foreach (var m in meshes) m.Buffer.Dispose();
                     meshes.Clear();
                     // Дальние экраны рисуются первыми, ближние перекрывают их.
-                    foreach (var s in scene.Screens.OrderByDescending(s => s.Config.Distance))
-                        meshes.Add((s, gpu.CreateMesh(ScreenGeometry.BuildMesh(s.Config)), ScreenGeometry.World(s.Config)));
+                    foreach (var s in scene.Screens.OrderByDescending(s => s.Config.Distance)) meshes.Add(gpu.CreatePanel(s, scene.Workspace.Surface));
                     foreach (string gone in captures.Keys.Except(scene.Screens.Select(s => s.Key)).ToList()) { captures[gone].Dispose(); captures.Remove(gone); }
                     built = scene;
                 }
 
-                foreach (var s in scene.Screens)
+                foreach (var m in meshes)
                 {
+                    if (_hold) break;
+                    var s = m.Screen;
                     if (captures.TryGetValue(s.Key, out var capture) && capture is not GraphicsCapture { Closed: true })
                     {
+                        // Экраны за спиной обновляются четыре раза в секунду: копировать их каждый кадр незачем.
+                        if (!m.IsVisible(seen, seenRadius) && polled.TryGetValue(s.Key, out long last) && start - last < Stopwatch.Frequency / 4) continue;
+                        polled[s.Key] = start;
                         long updating = Stopwatch.GetTimestamp();
                         capture.Update(context);
                         if (Stopwatch.GetElapsedTime(updating).TotalMilliseconds > 50) Log.Warn($"{s.Key}: захват занял {Stopwatch.GetElapsedTime(updating).TotalMilliseconds:F0} мс.");
@@ -203,19 +257,23 @@ public sealed class RenderEngine : IDisposable
                     }
                     capture?.Dispose();
                     captures.Remove(s.Key);
-                    if (retryAt.TryGetValue(s.Key, out long at) && start < at) continue;
+                    if (retry.TryGetValue(s.Key, out var wait) && start < wait.At) continue;
                     try
                     {
                         capture = s.Display is not null
-                            ? ScreenCapture.OpenDisplay(device, painter, adapter, s.Display)
+                            ? ScreenCapture.OpenDisplay(device, painter, outputs.Get(), s.Display)
                             : GraphicsCapture.ForWindow(device, s.Window);
                         captures[s.Key] = capture;
+                        retry.Remove(s.Key);
                         Log.Info($"{s.Config.Name}: захват {capture.Kind} {s.Key}.");
                     }
                     catch (Exception e) when (e is SharpGen.Runtime.SharpGenException or COMException or InvalidOperationException or ArgumentException)
                     {
-                        Log.Warn($"{s.Config.Name}: захват не открылся ({e.Message.Trim()} {e.TargetSite?.Name}), повтор через секунду.");
-                        retryAt[s.Key] = start + Stopwatch.Frequency;
+                        // Свежий монитор Windows отдаёт для захвата не сразу. Пауза растёт до 5 секунд, а в журнал попадает только новая причина.
+                        int failures = wait.Failures + 1;
+                        string error = $"{e.Message.Trim()} {e.TargetSite?.Name}";
+                        if (error != wait.Error) Log.Warn($"{s.Config.Name}: захват {s.Key} не открылся ({error}), буду повторять.");
+                        retry[s.Key] = (Stopwatch.GetTimestamp() + Stopwatch.Frequency * Math.Min(5, failures), failures, error);
                     }
                 }
 
@@ -244,7 +302,34 @@ public sealed class RenderEngine : IDisposable
                 ResolvedScreen? gaze = null;
                 Vector2 gazeUv = default;
                 foreach (var m in meshes)
-                    if (ScreenGeometry.HitTest(m.Screen.Config, m.Screen.Config.HeadLocked ? Quaternion.Identity : head) is { } uv) { gaze = m.Screen; gazeUv = uv; }
+                    if (ScreenGeometry.HitTest(m.Screen.Config, m.Screen.Config.HeadLocked ? Quaternion.Identity : head, ws.Surface) is { } uv) { gaze = m.Screen; gazeUv = uv; }
+                var (headYaw, headPitch) = ViewController.YawPitch(head);
+                var look = new GazePoint(gaze?.Config.Id, gazeUv, gaze?.Area, -headYaw * 180 / Math.PI, headPitch * 180 / Math.PI);
+                Gaze = look;
+                GazeMoved?.Invoke(look);
+
+                (FrameImage Image, long Until)? wanted;
+                lock (_hintGate) { if (_hint is { } h && h.Until < now) _hint = null; wanted = _hint; }
+                if (!ReferenceEquals(wanted?.Image, hint?.Image))
+                {
+                    hint?.Texture.Dispose();
+                    hint?.Panel.Buffer.Dispose();
+                    hint = wanted is { } text ? (text.Image, new StillImage(device, context, text.Image), gpu.CreatePanel(HintScreen(text.Image, ws), SpaceSurface.Sphere)) : null;
+                }
+                seen = head;
+                var highlight = Highlight;
+                long captured = 0;
+                foreach (var c in captures.Values) captured += c.Frames;
+                // Голова неподвижна и на экранах ничего не изменилось: прежний кадр ещё верен, видеокарта отдыхает.
+                if (video is null && target is not null && _snapshot is null && ReferenceEquals(drawn.Scene, scene) && drawn.Frames == captured && drawn.Highlight == highlight && ReferenceEquals(drawn.Hint, hint?.Image)
+                    && AngleBetween(drawn.Head, head) < 0.00008f)
+                {
+                    skipped++;
+                    Report();
+                    idle.Wait();
+                    continue;
+                }
+                drawn = (head, captured, scene, highlight, hint?.Image);
 
                 context.ClearRenderTargetView(target, new Color4(0, 0, 0, 1));
                 int eyes = scene.Stereo ? 2 : 1;
@@ -255,6 +340,10 @@ public sealed class RenderEngine : IDisposable
                 tanX = ScreenGeometry.TanHalfHorizontal(ws.FovDiagonal) / (float)(zoom / 100);
                 tanY = tanX * (bufferHeight / marginY) / (eyeWidth / marginX);
                 var projection = ScreenGeometry.ProjectionFromTangents(tanX * marginX, tanY * marginY, offsetX, offsetY);
+                seenRadius = MathF.Atan(MathF.Sqrt(tanX * tanX * marginX * marginX + tanY * tanY * marginY * marginY)) * 180 / MathF.PI + 6 + pose.AngularVelocity.Length() * 6;
+                float pixels = eyeWidth / marginX / (2 * tanX);
+                foreach (var m in meshes)
+                    if (m.IsVisible(head, seenRadius) && captures.TryGetValue(m.Screen.Key, out var c) && m.IsShrunk(c, pixels)) c.EnsureMips(context);
                 gpu.Begin(context, target!);
                 for (int eye = 0; eye < eyes; eye++)
                 {
@@ -264,16 +353,19 @@ public sealed class RenderEngine : IDisposable
                     var locked = ScreenGeometry.View(Quaternion.Identity, offset) * projection;
                     foreach (var m in meshes)
                     {
-                        if (!captures.TryGetValue(m.Screen.Key, out var c) || c.View is null) continue;
-                        bool focused = ReferenceEquals(m.Screen, gaze);
+                        if (!captures.TryGetValue(m.Screen.Key, out var c) || c.View is null || !m.IsVisible(head, seenRadius)) continue;
+                        bool focused = ReferenceEquals(m.Screen, gaze), marked = highlight.Id is null ? focused : highlight.Id == m.Screen.Config.Id;
                         gpu.Draw(context, m.Buffer, c, new ScreenConstants
                         {
                             Transform = m.World * (m.Screen.Config.HeadLocked ? locked : world),
                             Tone = new((float)ws.Brightness / 100, (float)ws.Contrast / 100, (float)ws.Saturation / 100, (float)Math.Max(0.1, ws.Gamma / 100)),
                             Look = new((float)ws.Warmth / 100, (float)ws.Sharpness / 100, (float)m.Screen.Config.Opacity / 100, focused ? 0 : (float)ws.DimUnfocused / 100),
-                            Size = new(c.Width, c.Height, ws.FocusBorder && focused ? 3 : 0, 0),
+                            Size = new(c.Width, c.Height, marked ? 6 : ws.FocusBorder && focused ? 3 : 0, m.IsShrunk(c, pixels) ? 1 : 0),
+                            Frame = marked && highlight.Grabbed ? new(1, 0.6f, 0.1f, 1) : new(0.15f, 0.65f, 1, 1),
                         });
                     }
+                    if (hint is { } note)
+                        gpu.Draw(context, note.Panel.Buffer, note.Texture, new ScreenConstants { Transform = note.Panel.World * locked, Tone = new(1, 1, 1, 1), Look = new(0, 0, 0.92f, 0), Size = new(note.Texture.Width, note.Texture.Height, 0, 0) });
                 }
                 if (Interlocked.Exchange(ref _snapshot, null) is { } request)
                 {
@@ -289,30 +381,75 @@ public sealed class RenderEngine : IDisposable
                         Flags = (ws.LockRoll ? FrameFlags.LockRoll : 0) | (ws.Follow == FollowMode.HeadLocked ? FrameFlags.HeadLocked : 0) | (eyes == 2 ? FrameFlags.Stereo : 0),
                         TanX = tanX, TanY = tanY, OffsetX = offsetX, OffsetY = offsetY, MarginX = marginX, MarginY = marginY,
                     });
-                else (ws.VSync || !tearing ? swap!.Present(1, PresentFlags.None) : swap!.Present(0, PresentFlags.AllowTearing)).CheckError();
+                else (tearing ? swap!.Present(0, PresentFlags.AllowTearing) : swap!.Present(ws.HalfRate ? 2u : 1u, PresentFlags.None)).CheckError();
+                slot = false;
+                limit?.Wait();
                 frames++;
-                double elapsed = Stopwatch.GetElapsedTime(statsAt).TotalSeconds;
-                if (elapsed >= 0.25)
+                Report();
+
+                void Report()
                 {
-                    var (yaw, pitch) = ViewController.YawPitch(head);
-                    Stats = new EngineStats(frames / elapsed, cpu / frames, bufferWidth, bufferHeight, eyes == 2, gaze?.Config.Id, gazeUv,
+                    double elapsed = Stopwatch.GetElapsedTime(statsAt).TotalSeconds;
+                    if (elapsed < 0.25) return;
+                    Stats = new EngineStats((frames + skipped) / elapsed, frames == 0 ? 0 : cpu / frames, bufferWidth, bufferHeight, scene.Stereo, gaze?.Config.Id, gazeUv,
                         string.Join(", ", captures.Select(c => $"{c.Key.TrimStart('\\', '.')}: {c.Value.Kind} {c.Value.Width}×{c.Value.Height} кадров {c.Value.Frames}")),
-                        -yaw * 180 / Math.PI, pitch * 180 / Math.PI, video?.LatencyMs ?? 0);
-                    frames = 0;
+                        look.YawDeg, look.PitchDeg, video?.LatencyMs ?? 0, frames / elapsed);
+                    frames = skipped = 0;
                     cpu = 0;
                     statsAt = Stopwatch.GetTimestamp();
                 }
             }
+            return false;
         }
         finally
         {
             foreach (var c in captures.Values) c.Dispose();
             foreach (var m in meshes) m.Buffer.Dispose();
+            hint?.Texture.Dispose();
+            hint?.Panel.Buffer.Dispose();
+            outputs.Dispose();
             context.ClearState();
             target?.Dispose();
             context.Flush();
             if (waitable != 0) CloseHandle(waitable);
         }
+    }
+
+    private static float AngleBetween(Quaternion a, Quaternion b)
+    {
+        var d = Quaternion.Conjugate(a) * b;
+        return 2 * new Vector3(d.X, d.Y, d.Z).Length();
+    }
+
+    /// <summary>Подсказка висит перед глазами чуть ниже центра, пиксель в пиксель.</summary>
+    private static ResolvedScreen HintScreen(FrameImage image, Workspace ws)
+    {
+        var s = new ScreenConfig { Width = image.Width, Height = image.Height, Pitch = -9, HeadLocked = true };
+        s.SetPixelPerfect(ws.FovDiagonal);
+        return new(s, null, 0);
+    }
+
+    /// <summary>
+    /// Список выходов видеокарты застывает в момент создания фабрики. Мониторы, добавленные позже, видны только через новую:
+    /// иначе быстрый захват считает их чужими и уступает медленному.
+    /// </summary>
+    private sealed class CurrentAdapter(IDXGIFactory5 factory, IDXGIAdapter1 adapter) : IDisposable
+    {
+        private readonly object _id = adapter.Description1.Luid;
+        private IDXGIFactory5? _factory;
+        private IDXGIAdapter1? _adapter;
+
+        public IDXGIAdapter1 Get()
+        {
+            if ((_factory ?? factory).IsCurrent) return _adapter ?? adapter;
+            Dispose();
+            _factory = DXGI.CreateDXGIFactory2<IDXGIFactory5>(false);
+            for (uint i = 0; _factory.EnumAdapters1(i, out IDXGIAdapter1? a).Success; i++)
+                if (_id.Equals(a!.Description1.Luid)) return _adapter = a; else a.Dispose();
+            return adapter;
+        }
+
+        public void Dispose() { _adapter?.Dispose(); _factory?.Dispose(); (_adapter, _factory) = (null, null); }
     }
 
     internal static IDXGIAdapter1 FindAdapter(IDXGIFactory5 factory, string? deviceName)
@@ -334,6 +471,22 @@ public sealed class RenderEngine : IDisposable
         using var factory = DXGI.CreateDXGIFactory2<IDXGIFactory5>(false);
         using var adapter = FindAdapter(factory, deviceName);
         return adapter.Description1.Description;
+    }
+
+    /// <summary>Какие дисплеи к какой видеокарте относит DXGI: по этому видно, почему захват пошёл запасным путём.</summary>
+    public static string DescribeOutputs()
+    {
+        var lines = new List<string>();
+        using var factory = DXGI.CreateDXGIFactory2<IDXGIFactory5>(false);
+        for (uint i = 0; factory.EnumAdapters1(i, out IDXGIAdapter1? adapter).Success; i++)
+            using (adapter)
+            {
+                var names = new List<string>();
+                for (uint j = 0; adapter!.EnumOutputs(j, out IDXGIOutput? output).Success; j++)
+                    using (output) names.Add($"{output!.Description.DeviceName.TrimStart('\\', '.')}{(output.Description.AttachedToDesktop ? "" : " не на столе")}");
+                lines.Add($"{adapter.Description1.Description}: {string.Join(' ', names)}");
+            }
+        return string.Join("; ", lines);
     }
 
     public static List<string> AdapterNames()
@@ -367,7 +520,18 @@ public sealed class RenderEngine : IDisposable
 public struct ScreenConstants
 {
     public Matrix4x4 Transform;
-    public System.Numerics.Vector4 Tone, Look, Size;
+    public System.Numerics.Vector4 Tone, Look, Size, Frame;
+}
+
+/// <summary>Экран, готовый к рисованию.</summary>
+public sealed record SpacePanel(ResolvedScreen Screen, ID3D11Buffer Buffer, Matrix4x4 World, Vector3 Direction, float Radius)
+{
+    /// <summary>Попадает ли экран в круг заданного радиуса (градусы) вокруг взгляда.</summary>
+    public bool IsVisible(Quaternion head, float radius) => Screen.Config.HeadLocked || Radius + radius >= 180
+        || MathF.Acos(Math.Clamp(Vector3.Dot(Direction, Vector3.Transform(-Vector3.UnitZ, head)), -1, 1)) * 180 / MathF.PI < Radius + radius;
+
+    /// <summary>Экран показан почти вдвое мельче своих пикселей: без уменьшенных копий он рябит.</summary>
+    public bool IsShrunk(ScreenCapture source, float pixelsPerUnit) => source.Width > 1.7 * Screen.Config.WidthMeters / Math.Max(0.1, Screen.Config.Distance) * pixelsPerUnit;
 }
 
 /// <summary>Шейдеры и состояния для рисования панелей.</summary>
@@ -378,7 +542,7 @@ public sealed class ScreenPipeline : IDisposable
     private readonly ID3D11PixelShader _ps;
     private readonly ID3D11InputLayout _layout;
     private readonly ID3D11Buffer _constants;
-    private readonly ID3D11SamplerState _sampler;
+    private readonly ID3D11SamplerState _sampler, _smooth;
     private readonly ID3D11BlendState _blend;
     private readonly ID3D11RasterizerState _raster;
 
@@ -391,12 +555,21 @@ public sealed class ScreenPipeline : IDisposable
         _layout = device.CreateInputLayout(
             [new InputElementDescription("POSITION", 0, Format.R32G32B32_Float, 0, 0), new InputElementDescription("TEXCOORD", 0, Format.R32G32_Float, 12, 0)], vs);
         _constants = device.CreateBuffer(new BufferDescription((uint)Marshal.SizeOf<ScreenConstants>(), BindFlags.ConstantBuffer, ResourceUsage.Default));
-        _sampler = device.CreateSamplerState(new SamplerDescription(Filter.Anisotropic, TextureAddressMode.Clamp, TextureAddressMode.Clamp, TextureAddressMode.Clamp, -0.25f, 16, ComparisonFunction.Never, 0, float.MaxValue));
+        _sampler = device.CreateSamplerState(new SamplerDescription(Filter.Anisotropic, TextureAddressMode.Clamp, TextureAddressMode.Clamp, TextureAddressMode.Clamp, -0.25f, 4, ComparisonFunction.Never, 0, float.MaxValue));
+        _smooth = device.CreateSamplerState(new SamplerDescription(Filter.MinMagMipLinear, TextureAddressMode.Clamp, TextureAddressMode.Clamp, TextureAddressMode.Clamp));
         _blend = device.CreateBlendState(new BlendDescription(Blend.One, Blend.InverseSourceAlpha));
         _raster = device.CreateRasterizerState(new RasterizerDescription(CullMode.None, FillMode.Solid));
     }
 
-    public ID3D11Buffer CreateMesh(ScreenVertex[] vertices) => _device.CreateBuffer(vertices, BindFlags.VertexBuffer, ResourceUsage.Immutable);
+    public SpacePanel CreatePanel(ResolvedScreen screen, SpaceSurface surface)
+    {
+        var s = screen.Config;
+        var vertices = ScreenGeometry.BuildMesh(s);
+        var world = ScreenGeometry.World(s, surface);
+        var center = Vector3.Normalize(Vector3.Transform(Vector3.Zero, world));
+        float radius = vertices.Max(v => MathF.Acos(Math.Clamp(Vector3.Dot(center, Vector3.Normalize(Vector3.Transform(v.Position, world))), -1, 1))) * 180 / MathF.PI;
+        return new(screen, _device.CreateBuffer(vertices, BindFlags.VertexBuffer, ResourceUsage.Immutable), world, center, radius);
+    }
 
     public void Begin(ID3D11DeviceContext context, ID3D11RenderTargetView target)
     {
@@ -410,6 +583,7 @@ public sealed class ScreenPipeline : IDisposable
         context.PSSetShader(_ps);
         context.PSSetConstantBuffer(0, _constants);
         context.PSSetSampler(0, _sampler);
+        context.PSSetSampler(1, _smooth);
     }
 
     public void Draw(ID3D11DeviceContext context, ID3D11Buffer mesh, ScreenCapture capture, in ScreenConstants constants)
@@ -422,6 +596,6 @@ public sealed class ScreenPipeline : IDisposable
 
     public void Dispose()
     {
-        _vs.Dispose(); _ps.Dispose(); _layout.Dispose(); _constants.Dispose(); _sampler.Dispose(); _blend.Dispose(); _raster.Dispose();
+        _vs.Dispose(); _ps.Dispose(); _layout.Dispose(); _constants.Dispose(); _sampler.Dispose(); _smooth.Dispose(); _blend.Dispose(); _raster.Dispose();
     }
 }

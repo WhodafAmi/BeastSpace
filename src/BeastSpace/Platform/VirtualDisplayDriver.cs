@@ -80,8 +80,47 @@ public static unsafe class VirtualDisplayDriver
         finally { SetupDiDestroyDeviceInfoList(set); }
     }
 
-    /// <summary>Создаёт ровно столько виртуальных мониторов, сколько экранов в списке, и задаёт им режимы и места.</summary>
-    public static List<DisplayInfo> Apply(IReadOnlyList<ScreenConfig> screens, string gpuName, bool arrange)
+    /// <summary>Какое устройство изображает экран. Удаление одного монитора не должно сдвигать окна на остальных.</summary>
+    private static readonly Dictionary<string, string> Assigned = [];
+
+    /// <summary>Находит дисплей экрана по устройству: имя \\.\DISPLAYn Windows может сменить в любой момент.</summary>
+    public static DisplayInfo? DisplayOf(ScreenConfig screen, IEnumerable<DisplayInfo> displays)
+    {
+        lock (Assigned)
+        {
+            if (!Assigned.TryGetValue(screen.Id, out string? device)) return null;
+            var all = displays.Where(d => d.IsVirtual).OrderBy(d => d.Ordinal).ToList();
+            if (all.FirstOrDefault(d => IsDevice(d, device)) is { } found) return found;
+            // Windows не назвала устройство дисплея: остаётся порядок номеров.
+            if (all.Any(d => d.DevicePath.Length > 0)) return null;
+            return all.ElementAtOrDefault(Assigned.Values.Order(StringComparer.OrdinalIgnoreCase).ToList().IndexOf(device));
+        }
+    }
+
+    private static bool IsDevice(DisplayInfo display, string instanceId) => display.DevicePath.Contains(instanceId.Replace('\\', '#') + "#", StringComparison.OrdinalIgnoreCase);
+
+    private static List<string> Assign(IReadOnlyList<ScreenConfig> screens)
+    {
+        lock (Assigned)
+        {
+            var free = Devices().OrderByDescending(d => d.Started).ThenBy(d => d.InstanceId, StringComparer.OrdinalIgnoreCase).Select(d => d.InstanceId).ToList();
+            foreach (string gone in Assigned.Where(a => screens.All(s => s.Id != a.Key) || !free.Contains(a.Value)).Select(a => a.Key).ToList()) Assigned.Remove(gone);
+            foreach (string taken in Assigned.Values) free.Remove(taken);
+            foreach (var s in screens)
+            {
+                if (Assigned.ContainsKey(s.Id)) continue;
+                Assigned[s.Id] = free[0];
+                free.RemoveAt(0);
+            }
+            return screens.Select(s => Assigned[s.Id]).ToList();
+        }
+    }
+
+    /// <summary>
+    /// Создаёт ровно столько виртуальных мониторов, сколько экранов в списке, и задаёт им режимы и масштаб.
+    /// Уже работающие мониторы не перезапускаются. Места на рабочем столе расставляет вызывающий.
+    /// </summary>
+    public static List<DisplayInfo> Apply(IReadOnlyList<ScreenConfig> screens, string gpuName, Func<IReadOnlyList<DisplayInfo>, List<Placement>> arrange)
     {
         if (screens.Count == 0) { SetEnabled(false); return []; }
         if (screens.Count > VddSettings.MaxMonitors) throw new InvalidOperationException($"Поддерживается не больше {VddSettings.MaxMonitors} виртуальных мониторов.");
@@ -109,20 +148,21 @@ public static unsafe class VirtualDisplayDriver
     /// <summary>Для проверки: основные способы считаются неудачными, работают только запасные.</summary>
     public static bool TestFallbacks { get; set; }
 
-    private static bool TryApply(IReadOnlyList<ScreenConfig> screens, string gpuName, bool arrange, out string problem)
+    private static bool TryApply(IReadOnlyList<ScreenConfig> screens, string gpuName, Func<IReadOnlyList<DisplayInfo>, List<Placement>> arrange, out string problem)
     {
-        string xml = VddSettings.Build(screens, gpuName);
-        if (!File.Exists(SettingsPath) || File.ReadAllText(SettingsPath) != xml)
+        if (!File.Exists(SettingsPath) || !VddSettings.Covers(File.ReadAllText(SettingsPath), screens, gpuName))
         {
             // Список режимов драйвер читает только при запуске устройства.
-            SetEnabled(false);
+            Log.Info("Нужны новые режимы мониторов: перезапускаю их.");
+            SetEnabled([]);
             WriteSettings(screens, gpuName);
         }
         for (int missing = screens.Count - Devices().Count; missing > 0; missing--) AddDevice(ExtractPackage());
-        SetEnabled(screens.Count);
-        var current = WaitForDisplays(screens.Count);
+        var devices = Assign(screens);
+        SetEnabled(devices.ToHashSet(StringComparer.OrdinalIgnoreCase));
+        var current = WaitForDisplays(devices);
         if (current.Count == 0) { problem = "Windows не подключила ни одного виртуального монитора."; return false; }
-        var wrong = Configure(screens, current, arrange);
+        var wrong = Configure(screens, arrange);
         problem = current.Count < screens.Count ? $"Windows подключила {current.Count} из {screens.Count} виртуальных мониторов."
             : wrong.Count > 0 ? $"Режим не приняли: {string.Join(", ", wrong.Select(w => $"{w.Device} {w.Width}×{w.Height}@{w.Hz}"))}." : "";
         if (TestFallbacks && gpuName.Length > 0) problem = "Проверка запасного пути.";
@@ -134,12 +174,11 @@ public static unsafe class VirtualDisplayDriver
     public static List<DisplayInfo> VirtualDisplays() =>
         DisplayManager.GetDisplays().Where(d => d.IsVirtual).OrderBy(d => d.Ordinal).ToList();
 
-    public static void SetEnabled(bool enabled) => SetEnabled(enabled ? int.MaxValue : 0);
+    public static void SetEnabled(bool enabled) => SetEnabled(enabled ? Devices().Select(d => d.InstanceId).ToHashSet(StringComparer.OrdinalIgnoreCase) : []);
 
-    /// <summary>Включает первые count устройств и отключает остальные.</summary>
-    private static void SetEnabled(int count)
+    /// <summary>Включает перечисленные устройства и отключает остальные; те, что уже в нужном состоянии, не трогает.</summary>
+    private static void SetEnabled(HashSet<string> wanted)
     {
-        var wanted = Devices().Take(count).Select(d => d.InstanceId).ToHashSet(StringComparer.OrdinalIgnoreCase);
         int changed = 0;
         ForEachDevice((set, data, _, problem) =>
         {
@@ -195,38 +234,34 @@ public static unsafe class VirtualDisplayDriver
         File.Delete(MarkerPath);
         if (Directory.Exists(SettingsFolder) && !Directory.EnumerateFileSystemEntries(SettingsFolder).Any()) Directory.Delete(SettingsFolder);
         if (Directory.Exists(PackageFolder)) Directory.Delete(PackageFolder, true);
+        DesktopPlan.Restore();
         Log.Info("Драйвер виртуальных мониторов удалён.");
     }
 
-    private static List<Placement> Configure(IReadOnlyList<ScreenConfig> screens, List<DisplayInfo> displays, bool arrange)
+    private static List<Placement> Configure(IReadOnlyList<ScreenConfig> screens, Func<IReadOnlyList<DisplayInfo>, List<Placement>> arrange)
     {
-        var others = DisplayManager.GetDisplays().Where(d => !d.IsVirtual).ToList();
-        int x0 = others.Count == 0 ? 0 : others.Max(d => d.X + d.Width);
-        int y0 = others.FirstOrDefault(d => d.X + d.Width == x0)?.Y ?? 0;
-        var places = Layouts.ArrangeDesktop(screens, x0, y0);
-        int count = Math.Min(screens.Count, displays.Count);
-        var wrong = DisplayManager.Arrange(Enumerable.Range(0, count).Select(i =>
+        var places = arrange(DisplayManager.GetDisplays());
+        var wrong = DisplayManager.Arrange(places);
+        var displays = DisplayManager.GetDisplays();
+        foreach (var s in screens)
         {
-            var (x, y) = arrange ? places[i] : (displays[i].X, displays[i].Y);
-            return new Placement(displays[i].DeviceName, screens[i].Width, screens[i].Height, screens[i].Hz, x, y);
-        }).ToList());
-        for (int i = 0; i < count; i++)
-        {
-            int actual = DisplayManager.SetScale(displays[i].DeviceName, screens[i].ScalePercent);
-            if (actual != screens[i].ScalePercent) Log.Warn($"{screens[i].Name}: масштаб {screens[i].ScalePercent}% недоступен, установлен {actual}%.");
+            if (DisplayOf(s, displays) is not { } d) continue;
+            int actual = DisplayManager.SetScale(d.DeviceName, s.ScalePercent);
+            if (actual != s.ScalePercent) Log.Warn($"{s.Name}: масштаб {s.ScalePercent}% недоступен, установлен {actual}%.");
         }
         return wrong;
     }
 
-    private static List<DisplayInfo> WaitForDisplays(int count)
+    private static List<DisplayInfo> WaitForDisplays(List<string> devices)
     {
+        int count = devices.Count;
         var deadline = DateTime.UtcNow.AddSeconds(15);
         bool extended = false;
         while (true)
         {
             var list = VirtualDisplays();
-            if (list.Count == count) return list;
-            if (!extended && DateTime.UtcNow > deadline.AddSeconds(-11))
+            if (list.Count == count && (list.Any(d => d.DevicePath.Length == 0) || devices.All(id => list.Any(d => IsDevice(d, id))))) return list;
+            if (!extended && DateTime.UtcNow > deadline.AddSeconds(-10))
             {
                 // Windows могла запомнить другую топологию для этого набора дисплеев.
                 extended = true;

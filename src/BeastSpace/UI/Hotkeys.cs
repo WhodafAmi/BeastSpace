@@ -47,7 +47,8 @@ public sealed class Hotkeys : IDisposable
         if (modifiers.HasFlag(ModifierKeys.Alt)) parts.Add("Alt");
         if (modifiers.HasFlag(ModifierKeys.Shift)) parts.Add("Shift");
         if (modifiers.HasFlag(ModifierKeys.Windows)) parts.Add("Win");
-        parts.Add(key.ToString());
+        // Цифры верхнего ряда в WPF называются D0…D9.
+        parts.Add(key is >= Key.D0 and <= Key.D9 ? ((int)key - (int)Key.D0).ToString() : key.ToString());
         return string.Join('+', parts);
     }
 
@@ -63,6 +64,7 @@ public sealed class Hotkeys : IDisposable
                 case "Alt": modifiers |= ModifierKeys.Alt; break;
                 case "Shift": modifiers |= ModifierKeys.Shift; break;
                 case "Win": modifiers |= ModifierKeys.Windows; break;
+                case [>= '0' and <= '9']: key = Key.D0 + (part[0] - '0'); break;
                 default: if (!Enum.TryParse(part, true, out key)) return false; break;
             }
         }

@@ -3,16 +3,17 @@ using System.Runtime.InteropServices;
 
 namespace BeastSpace.Platform;
 
-public sealed record DisplayInfo(string DeviceName, string FriendlyName, string AdapterName, int X, int Y, int Width, int Height, int Hz, bool Primary, bool IsVirtual, int CloneCount)
+public sealed record DisplayInfo(string DeviceName, string FriendlyName, string AdapterName, int X, int Y, int Width, int Height, int Hz, bool Primary, bool IsVirtual, int CloneCount, string DevicePath = "")
 {
     public bool IsGlasses => FriendlyName.Contains("VITURE", StringComparison.OrdinalIgnoreCase);
+    public bool IsHost => !IsVirtual && !IsGlasses;
     public int Ordinal => int.TryParse(DeviceName.AsSpan(DeviceName.LastIndexOf('Y') + 1), out int n) ? n : 0;
     public string Title => $"{(FriendlyName.Length > 0 ? FriendlyName : AdapterName)} · {Width}×{Height} · {Hz} Гц ({DeviceName.TrimStart('\\', '.')})";
 }
 
 /// <summary>Перечисление дисплеев Windows, видеорежимы, положение и масштаб.</summary>
 /// <summary>Желаемый режим и место дисплея на рабочем столе.</summary>
-public readonly record struct Placement(string Device, int Width, int Height, int Hz, int X, int Y);
+public readonly record struct Placement(string Device, int Width, int Height, int Hz, int X, int Y, bool KeepMode = false);
 
 public static unsafe class DisplayManager
 {
@@ -33,7 +34,7 @@ public static unsafe class DisplayManager
             bool isVirtual = id.Contains("MttVDD", StringComparison.OrdinalIgnoreCase);
             result.Add(new DisplayInfo(device, info.Name ?? "", adapterName, mode.dmPositionX, mode.dmPositionY,
                 (int)mode.dmPelsWidth, (int)mode.dmPelsHeight, (int)mode.dmDisplayFrequency,
-                (adapter.StateFlags & 4) != 0, isVirtual, Math.Max(1, info.Count)));
+                (adapter.StateFlags & 4) != 0, isVirtual, Math.Max(1, info.Count), info.Path ?? ""));
         }
         return result;
     }
@@ -60,12 +61,20 @@ public static unsafe class DisplayManager
     }
 
     /// <summary>
-    /// Ставит режимы и места всем дисплеям сразу. На части ноутбуков обычный способ отвечает кодом -1,
-    /// поэтому повторяет его, а затем задаёт раскладку через SetDisplayConfig. Возвращает дисплеи, которые режим не приняли.
+    /// Ставит режимы и места всем дисплеям одной сменой раскладки: каждая лишняя смена — это мигание и звук подключения.
+    /// Если SetDisplayConfig не справился, пробует старый способ. Возвращает дисплеи, которые режим не приняли.
     /// </summary>
     public static List<Placement> Arrange(IReadOnlyList<Placement> places)
     {
-        for (int attempt = 0; attempt < 3 && !VirtualDisplayDriver.TestFallbacks; attempt++)
+        if (IsArranged(places)) return [];
+        if (!VirtualDisplayDriver.TestFallbacks)
+        {
+            int r = ApplyConfig(places);
+            var left = WaitForModes(places);
+            Log.Info($"Раскладка: код {r}, не приняли режим: {left.Count} из {places.Count}.");
+            if (r == 0 && left.Count == 0) return left;
+        }
+        for (int attempt = 0; attempt < 2; attempt++)
         {
             if (attempt > 0) Thread.Sleep(400);
             try
@@ -76,10 +85,14 @@ public static unsafe class DisplayManager
             }
             catch (InvalidOperationException e) { Log.Warn($"Режимы мониторов, попытка {attempt + 1}: {e.Message}"); }
         }
-        int r = ApplyConfig(places);
-        var wrong = WaitForModes(places);
-        Log.Info($"Раскладка через SetDisplayConfig: код {r}, не приняли режим: {wrong.Count} из {places.Count}.");
-        return wrong;
+        return WaitForModes(places);
+    }
+
+    /// <summary>Все дисплеи уже стоят как надо: менять раскладку не нужно.</summary>
+    public static bool IsArranged(IReadOnlyList<Placement> places)
+    {
+        var now = GetDisplays().ToDictionary(d => d.DeviceName);
+        return places.All(p => now.TryGetValue(p.Device, out var d) && (d.X, d.Y, d.Width, d.Height) == (p.X, p.Y, p.Width, p.Height) && Math.Abs(d.Hz - p.Hz) <= 1);
     }
 
     private static List<Placement> WaitForModes(IReadOnlyList<Placement> places)
@@ -103,6 +116,8 @@ public static unsafe class DisplayManager
             if (places.FirstOrDefault(p => p.Device == device) is not { Device: not null } place || paths[i].sourceModeIdx >= modes.Length) continue;
             ref var mode = ref modes[paths[i].sourceModeIdx];
             (mode.width, mode.height, mode.x, mode.y) = ((uint)place.Width, (uint)place.Height, place.X, place.Y);
+            // У настоящих дисплеев меняется только место: их точная частота должна остаться прежней.
+            if (place.KeepMode) continue;
             // Подробности сигнала Windows подберёт сама по частоте, но прогрессивную развёртку требует указать, иначе код 87.
             paths[i].targetModeIdx = uint.MaxValue;
             (paths[i].refreshNum, paths[i].refreshDen, paths[i].scanLine) = ((uint)place.Hz, 1, SCANLINE_PROGRESSIVE);
@@ -156,6 +171,18 @@ public static unsafe class DisplayManager
 
     private static readonly int[] ScaleSteps = [100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500];
 
+    /// <summary>Текущий масштаб Windows в процентах.</summary>
+    public static int GetScale(string device)
+    {
+        foreach (var p in QueryPaths())
+        {
+            if (SourceName(p) != device) continue;
+            var get = new DPI_SCALE_GET { header = { type = -3, size = (uint)sizeof(DPI_SCALE_GET), adapterId = p.sourceAdapterId, id = p.sourceId } };
+            return DisplayConfigGetDeviceInfo(&get.header) == 0 ? ScaleSteps[Math.Clamp(get.curScaleRel - get.minScaleRel, 0, ScaleSteps.Length - 1)] : 100;
+        }
+        return 100;
+    }
+
     /// <summary>Масштаб Windows для одного монитора. Возвращает фактически установленный процент.</summary>
     public static int SetScale(string device, int percent)
     {
@@ -179,9 +206,9 @@ public static unsafe class DisplayManager
         return 0;
     }
 
-    private static Dictionary<string, (string Name, int Count)> GetTargetNames()
+    private static Dictionary<string, (string Name, int Count, string Path)> GetTargetNames()
     {
-        var result = new Dictionary<string, (string, int)>();
+        var result = new Dictionary<string, (string, int, string)>();
         foreach (var p in QueryPaths())
         {
             var t = new TARGET_NAME { header = { type = 2, size = (uint)sizeof(TARGET_NAME), adapterId = p.targetAdapterId, id = p.targetId } };
@@ -189,8 +216,8 @@ public static unsafe class DisplayManager
             string source = SourceName(p);
             if (source.Length == 0) continue;
             result[source] = result.TryGetValue(source, out var old)
-                ? (old.Item1.Length == 0 ? name : name.Length == 0 ? old.Item1 : $"{old.Item1} + {name}", old.Item2 + 1)
-                : (name, 1);
+                ? (old.Item1.Length == 0 ? name : name.Length == 0 ? old.Item1 : $"{old.Item1} + {name}", old.Item2 + 1, old.Item3)
+                : (name, 1, AdapterPath(p.targetAdapterId));
         }
         return result;
     }
@@ -199,6 +226,13 @@ public static unsafe class DisplayManager
     {
         var s = new SOURCE_NAME { header = { type = 1, size = (uint)sizeof(SOURCE_NAME), adapterId = p.sourceAdapterId, id = p.sourceId } };
         return DisplayConfigGetDeviceInfo(&s.header) == 0 ? new string(s.viewGdiDeviceName) : "";
+    }
+
+    /// <summary>Путь устройства адаптера: в отличие от \\.\DISPLAYn он не меняется, когда Windows перенумеровывает дисплеи.</summary>
+    private static string AdapterPath(long adapterId)
+    {
+        var a = new ADAPTER_NAME { header = { type = 4, size = (uint)sizeof(ADAPTER_NAME), adapterId = adapterId } };
+        return DisplayConfigGetDeviceInfo(&a.header) == 0 ? new string(a.adapterDevicePath) : "";
     }
 
     private static PATH_INFO[] QueryPaths() => QueryConfig().Paths;
@@ -281,6 +315,9 @@ public static unsafe class DisplayManager
 
     [StructLayout(LayoutKind.Sequential, Pack = 4)]
     private struct SOURCE_NAME { public HEADER header; public fixed char viewGdiDeviceName[32]; }
+
+    [StructLayout(LayoutKind.Sequential, Pack = 4)]
+    private struct ADAPTER_NAME { public HEADER header; public fixed char adapterDevicePath[128]; }
 
     [StructLayout(LayoutKind.Sequential, Pack = 4)]
     private struct TARGET_NAME

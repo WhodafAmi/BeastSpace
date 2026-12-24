@@ -27,6 +27,12 @@ public partial class App : Application
             Shutdown(await Diagnostics.CheckHostAsync(args));
             return;
         }
+        if (args is ["--check-send", var where])
+        {
+            ShutdownMode = ShutdownMode.OnExplicitShutdown;
+            Shutdown(await Diagnostics.CheckSendAsync(where));
+            return;
+        }
         if (args is ["--update", .. var next])
         {
             ShutdownMode = ShutdownMode.OnExplicitShutdown;
@@ -52,6 +58,10 @@ public partial class App : Application
         DispatcherUnhandledException += OnUnhandled;
         AppDomain.CurrentDomain.UnhandledException += (_, a) => { Log.Error("Сбой", a.ExceptionObject as Exception); _session?.Dispose(); };
         _session = new Session(ConfigStore.Load(Session.ConfigPath));
+        if (_session.Config.Version < AppConfig.CurrentVersion && File.Exists(Session.ConfigPath)) File.Copy(Session.ConfigPath, Session.ConfigPath + ".before-0.4", true);
+        if (_session.Config.Upgrade(_session.HostScreens) && File.Exists(Session.ConfigPath)) Log.Info("Экраны приведены к чёткому размеру и ровным рядам. Прежние настройки: config.json.before-0.4.");
+        // Прошлый запуск мог оборваться, не вернув мониторы на места.
+        if (!_session.Config.KeepVirtualMonitors) DesktopPlan.Restore();
         MainWindow = new MainWindow(_session);
         MainWindow.Show();
     }

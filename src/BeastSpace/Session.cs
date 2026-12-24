@@ -13,7 +13,10 @@ public sealed class Session : IDisposable
 {
     public static readonly string ConfigPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "BeastSpace", "config.json");
     private readonly SemaphoreSlim _gate = new(1, 1);
-    private List<DisplayInfo> _virtual = [];
+    private List<DisplayInfo> _displays = [];
+    private bool _monitors;
+    private int _missing;
+    private DateTime _arrangeAt = DateTime.MaxValue;
     private bool _wantGlasses;
     private (int Dof, int Mode)? _saved;
     private POINT _lastCursor;
@@ -36,7 +39,14 @@ public sealed class Session : IDisposable
     public event Action? Changed;
     public event Action<ushort, int>? GlassesReported;
 
-    public Session(AppConfig config) => Config = config;
+    public GazeControl Gaze { get; }
+
+    public Session(AppConfig config)
+    {
+        Config = config;
+        Gaze = new GazeControl(this);
+        GlassesReported += Gaze.OnReport;
+    }
 
     public Workspace Workspace => Config.Active;
     public static List<DisplayInfo> Displays() => DisplayManager.GetDisplays();
@@ -84,12 +94,20 @@ public sealed class Session : IDisposable
     {
         if (!Active) return;
         await _gate.WaitAsync();
-        try { await ApplyMonitorsCoreAsync(); UpdateScene(); }
+        try
+        {
+            SetStatus("Перестраиваю мониторы…");
+            await ApplyMonitorsCoreAsync();
+            if (Engine is { } e) SetStatus(Running(e.Target)); else SetStatus("Мониторы готовы");
+        }
         finally { _gate.Release(); }
     }
 
     /// <summary>Передаёт рендеру новые положения и параметры изображения. Дёшево, можно вызывать на каждое движение ползунка.</summary>
-    public void UpdateScene() => Engine?.SetScene(BuildScene(Engine.Target));
+    public void UpdateScene() => Engine?.SetScene(BuildScene(Engine.Target, _displays));
+
+    /// <summary>Экраны переставили: через секунду покоя рабочий стол Windows повторит новую расстановку.</summary>
+    public void RequestArrange() => _arrangeAt = DateTime.UtcNow.AddSeconds(1);
 
     /// <summary>Раз в секунду: подключение и отключение очков, их дисплея и захватываемых окон.</summary>
     public async Task TickAsync()
@@ -113,11 +131,18 @@ public sealed class Session : IDisposable
                 }
             }
             if (!Active) return;
+            var displays = await Task.Run(Displays);
+            // Windows переименовала, добавила или передвинула дисплеи: сцена не должна ссылаться на старые имена.
+            if (!displays.SequenceEqual(_displays)) { _displays = displays; UpdateScene(); }
             if (_wantGlasses)
             {
-                var display = GlassesDisplay();
+                var display = Config.Bridge.UseRemote ? Bridge?.Display : DisplayManager.FindGlasses(displays, Config.OutputDisplay);
+                // При перестройке раскладки дисплей на мгновение пропадает из списка.
+                if (display is not null) _missing = 0;
+                else if (Engine is not null && Bridge is null && ++_missing < 3) return;
                 var target = Engine?.Target;
-                bool moved = target is not null && display is not null && (display with { FriendlyName = target.FriendlyName }) != target;
+                if (target is not null && display is not null && (target.X, target.Y, target.DeviceName) != (display.X, display.Y, display.DeviceName) && Same(target, display)) Engine!.MoveTo(target = display);
+                bool moved = target is not null && display is not null && !Same(target, display);
                 if (Engine is not null && (display is null || moved))
                 {
                     CloseEngine();
@@ -131,9 +156,37 @@ public sealed class Session : IDisposable
                 }
             }
             if (Workspace.Screens.Any(s => s is { Enabled: true, Source: ScreenSource.Window })) UpdateScene();
+            if (DateTime.UtcNow > _arrangeAt && !Gaze.Grabbing) await ArrangeAsync(displays);
         }
         catch (Exception e) when (e is not OutOfMemoryException) { Log.Error("Проверка состояния", e); }
         finally { _gate.Release(); }
+    }
+
+    private static bool Same(DisplayInfo a, DisplayInfo b) =>
+        // Имя очков может смениться вместе с остальными, когда добавляются мониторы: сами очки те же.
+        (a.DeviceName == b.DeviceName || a.IsGlasses && b.IsGlasses) && (a.Width, a.Height, a.Hz) == (b.Width, b.Height, b.Hz);
+
+    private async Task ArrangeAsync(List<DisplayInfo> displays)
+    {
+        _arrangeAt = DateTime.MaxValue;
+        if (!Config.ArrangeDesktop || !_monitors) return;
+        var places = DesktopPlan.Build(Workspace.Clone(), displays, LocalGlasses(displays), true);
+        // Режимы меняет только кнопка «Применить»: здесь одни места.
+        if (places.Any(p => displays.FirstOrDefault(d => d.DeviceName == p.Device) is not { } d || (d.Width, d.Height) != (p.Width, p.Height)) || DisplayManager.IsArranged(places)) return;
+        Engine?.Hold(true);
+        try { await Task.Run(() => DisplayManager.Arrange(places)); }
+        finally { Engine?.Hold(false); }
+    }
+
+    /// <summary>Имя дисплея очков на этом компьютере, даже если вывод ещё не начат.</summary>
+    private string? LocalGlasses(IEnumerable<DisplayInfo> displays) => DisplayManager.FindGlasses(displays, Config.OutputDisplay)?.DeviceName;
+
+    /// <summary>Настоящие экраны этого компьютера для раскладок.</summary>
+    public IReadOnlyList<ScreenConfig> HostScreens()
+    {
+        if (!Config.ShowHostScreens) return [];
+        var displays = Displays();
+        return DesktopPlan.HostScreens(displays, LocalGlasses(displays));
     }
 
     private async Task ConnectBridgeAsync(bool force)
@@ -243,7 +296,8 @@ public sealed class Session : IDisposable
         }
         else { _lastCursor = p; _hasCursor = true; }
 
-        if (!Config.CursorFollowsGaze) return;
+        Gaze.KeepTouch();
+        if (!Config.CursorFollowsGaze || Gaze.Mode == GazeMode.Cursor) return;
         string? gaze = Engine.Stats?.GazeScreenId;
         if (gaze != _cursorGaze) { _cursorGaze = gaze; _gazeSince = DateTime.UtcNow; return; }
         if (gaze is null || _gazeSince == default || DateTime.UtcNow - _gazeSince < TimeSpan.FromMilliseconds(400) || GetAsyncKeyState(1) < 0) return;
@@ -251,13 +305,12 @@ public sealed class Session : IDisposable
         CursorToGaze(onlyIfElsewhere: true);
     }
 
-    public void CursorToGaze(bool onlyIfElsewhere = false)
+    /// <summary>Ставит курсор в точку взгляда. false — взгляд не на мониторе.</summary>
+    public bool CursorToGaze(bool onlyIfElsewhere = false)
     {
-        if (Engine?.Stats is not { GazeScreenId: { } id } stats) return;
-        if (BuildScene(Engine.Target).Screens.FirstOrDefault(s => s.Config.Id == id) is not { Display: { } device }) return;
-        if (Displays().FirstOrDefault(d => d.DeviceName == device) is not { } d) return;
-        if (onlyIfElsewhere && GetCursorPos(out var p) && p.X >= d.X && p.X < d.X + d.Width && p.Y >= d.Y && p.Y < d.Y + d.Height) return;
-        SetCursorPos(d.X + (int)(stats.GazeUv.X * (d.Width - 1)), d.Y + (int)(stats.GazeUv.Y * (d.Height - 1)));
+        if (Engine?.Gaze is not { Area: { } d } gaze) return false;
+        if (onlyIfElsewhere && GetCursorPos(out var p) && p.X >= d.X && p.X < d.X + d.Width && p.Y >= d.Y && p.Y < d.Y + d.Height) return true;
+        return SetCursorPos(d.X + (int)(gaze.Uv.X * (d.Width - 1)), d.Y + (int)(gaze.Uv.Y * (d.Height - 1)));
     }
 
     /// <summary>Переносит экран, на который указывает курсор, туда, куда сейчас смотрит пользователь.</summary>
@@ -265,12 +318,14 @@ public sealed class Session : IDisposable
     {
         if (Engine?.Stats is not { } stats || !GetCursorPos(out var p)) return null;
         var d = Displays().FirstOrDefault(d => p.X >= d.X && p.X < d.X + d.Width && p.Y >= d.Y && p.Y < d.Y + d.Height);
-        var screen = BuildScene(Engine.Target).Screens.FirstOrDefault(s => s.Display == d?.DeviceName);
+        var screen = BuildScene(Engine.Target, _displays).Screens.FirstOrDefault(s => s.Display == d?.DeviceName);
         if (screen is null) return null;
         var config = Workspace.Screens.First(s => s.Id == screen.Config.Id);
         config.Yaw = Math.Round(Math.IEEERemainder(stats.YawDeg, 360), 1);
-        config.Pitch = Math.Round(Math.Clamp(stats.PitchDeg, -85, 85), 1);
+        config.Pitch = Math.Round(Math.Clamp(stats.PitchDeg, -SpaceLayout.MaxPitch(Workspace.Surface), SpaceLayout.MaxPitch(Workspace.Surface)), 1);
+        SpaceLayout.Resolve(config, Workspace.Screens, Workspace.Surface);
         UpdateScene();
+        RequestArrange();
         return config;
     }
 
@@ -280,31 +335,29 @@ public sealed class Session : IDisposable
         ConfigStore.Save(ConfigPath, Config);
     }
 
-    public Scene BuildScene(DisplayInfo? target)
+    public Scene BuildScene(DisplayInfo? target, IReadOnlyList<DisplayInfo>? displays = null)
     {
         var ws = Workspace.Clone();
-        var displays = Displays();
+        displays ??= Displays();
         var screens = new List<ResolvedScreen>();
-        int virtualIndex = 0;
         foreach (var s in ws.Screens.Where(s => s.Enabled))
         {
             switch (s.Source)
             {
                 case ScreenSource.Virtual:
-                    if (virtualIndex < _virtual.Count)
+                    if (_monitors && VirtualDisplayDriver.DisplayOf(s, displays) is { } v)
                     {
                         // Windows могла дать не то разрешение, что просили: форма экрана должна совпасть с картинкой.
-                        if (displays.FirstOrDefault(d => d.DeviceName == _virtual[virtualIndex].DeviceName) is { } v) (s.Width, s.Height) = (v.Width, v.Height);
-                        screens.Add(new(s, _virtual[virtualIndex].DeviceName, 0));
+                        (s.Width, s.Height) = (v.Width, v.Height);
+                        screens.Add(new(s, v.DeviceName, 0, v));
                     }
-                    virtualIndex++;
                     break;
                 case ScreenSource.Physical:
-                    if (displays.FirstOrDefault(d => d.DeviceName == s.SourceName && d.DeviceName != target?.DeviceName) is { } d)
+                    if (DesktopPlan.HostDisplay(displays, s.SourceName, target?.DeviceName ?? LocalGlasses(displays)) is { } d)
                     {
                         s.Width = d.Width;
                         s.Height = d.Height;
-                        screens.Add(new(s, d.DeviceName, 0));
+                        screens.Add(new(s, d.DeviceName, 0, d));
                     }
                     break;
                 case ScreenSource.Window:
@@ -331,11 +384,29 @@ public sealed class Session : IDisposable
     private async Task ApplyMonitorsCoreAsync()
     {
         var wanted = Workspace.VirtualScreens.Select(s => s.Clone()).ToList();
-        if (wanted.Count == 0 && _virtual.Count == 0 && VirtualDisplayDriver.State != DriverState.Running) return;
+        if (wanted.Count == 0 && !_monitors && VirtualDisplayDriver.State != DriverState.Running) { _displays = await Task.Run(Displays); UpdateScene(); return; }
         var target = _wantGlasses ? GlassesDisplay() : null;
         bool arrange = Config.ArrangeDesktop;
         string gpu = Config.VirtualGpu;
-        _virtual = await Task.Run(() => VirtualDisplayDriver.Apply(wanted, gpu.Length > 0 ? gpu : RenderEngine.AdapterNameFor((Config.Bridge.UseRemote ? null : target?.DeviceName) ?? Displays().FirstOrDefault(d => d.Primary)?.DeviceName), arrange));
+        var space = Workspace.Clone();
+        _arrangeAt = DateTime.MaxValue;
+        // Пока Windows перестраивает дисплеи, захват трогать нельзя: он тормозит и её, и картинку. На экранах остаётся последний кадр.
+        Engine?.Hold(true);
+        var before = await Task.Run(Displays);
+        try
+        {
+            await Task.Run(() => VirtualDisplayDriver.Apply(wanted, gpu.Length > 0 ? gpu : RenderEngine.AdapterNameFor((Config.Bridge.UseRemote ? null : target?.DeviceName) ?? Displays().FirstOrDefault(d => d.Primary)?.DeviceName),
+                now =>
+                {
+                    if (arrange) DesktopPlan.Remember(before);
+                    return DesktopPlan.Build(space, now, LocalGlasses(now), arrange);
+                }));
+            _monitors = wanted.Count > 0;
+            _displays = await Task.Run(Displays);
+            if (GlassesDisplay() is { } d && Engine?.Target is { } shown && Same(shown, d)) Engine.MoveTo(d);
+            UpdateScene();
+        }
+        finally { Engine?.Hold(false); }
     }
 
     private async Task PrepareGlassesAsync()
@@ -375,7 +446,8 @@ public sealed class Session : IDisposable
     private void StartEngine(DisplayInfo? target)
     {
         ScreenCapture.Compatible = Config.CompatibleCapture;
-        var engine = new RenderEngine(target, BuildScene(target), () => Glasses?.Pose ?? default, target is null ? null : Bridge);
+        _displays = Displays();
+        var engine = new RenderEngine(target, BuildScene(target, _displays), () => Glasses?.Pose ?? default, target is null ? null : Bridge);
         engine.Stopped += error =>
         {
             if (!ReferenceEquals(Engine, engine)) return;
@@ -383,13 +455,19 @@ public sealed class Session : IDisposable
             if (target is null) Active = false;
             SetStatus(error is null ? "Предпросмотр закрыт" : $"Ошибка вывода: {error.Message}");
         };
+        engine.GazeMoved = Gaze.OnGaze;
         Engine = engine;
+        _missing = 0;
+        Gaze.Start();
         SetThreadExecutionState(0x80000003);
-        SetStatus(target is null ? "Предпросмотр запущен" : $"Вывод в очки{(Bridge is null ? "" : " через мост")}: {target.Width}×{target.Height} · {target.Hz} Гц");
+        SetStatus(Running(target));
     }
+
+    private string Running(DisplayInfo? target) => target is null ? "Предпросмотр запущен" : $"Вывод в очки{(Bridge is null ? "" : " через мост")}: {target.Width}×{target.Height} · {target.Hz} Гц";
 
     private void CloseEngine()
     {
+        Gaze.Stop();
         var engine = Engine;
         Engine = null;
         engine?.Dispose();
@@ -403,7 +481,7 @@ public sealed class Session : IDisposable
         Active = false;
         if (!keepMonitors)
         {
-            _virtual = [];
+            _monitors = false;
             if (wasActive || VirtualDisplayDriver.State == DriverState.Running) await Task.Run(DisableMonitors);
             if (_saved is { } s && Glasses is { } g && Config.Glasses.RestoreOnStop)
             {
@@ -418,7 +496,13 @@ public sealed class Session : IDisposable
     {
         if (!VirtualDisplayDriver.IsAdministrator) return;
         // Откат не должен заслонять ошибку, из-за которой он начался, и мешать остановке.
-        try { VirtualDisplayDriver.SetEnabled(false); }
+        try
+        {
+            VirtualDisplayDriver.SetEnabled(false);
+            // Дисплеи исчезают из списка не сразу.
+            for (int i = 0; i < 20 && VirtualDisplayDriver.VirtualDisplays().Count > 0; i++) Thread.Sleep(100);
+            DesktopPlan.Restore();
+        }
         catch (Exception e) when (e is InvalidOperationException or System.ComponentModel.Win32Exception) { Log.Error("Отключение виртуальных мониторов", e); }
     }
 

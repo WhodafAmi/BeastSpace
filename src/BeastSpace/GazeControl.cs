@@ -1,0 +1,336 @@
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using BeastSpace.Core;
+using BeastSpace.Platform;
+using BeastSpace.Rendering;
+
+namespace BeastSpace;
+
+/// <summary>
+/// Мышь и расстановка экранов без рук на столе: направление задаёт голова, нажатия — кнопки очков или горячие клавиши.
+/// Режим курсора: L+ — левая кнопка, L− — правая, R+ — зажать и отпустить, R− — палец на экране (прокрутка).
+/// Режим экранов: L+ — взять и поставить, L− — что меняет голова, R+ и R− — размер. R1 переключает режимы, долгое R1 центрирует.
+/// </summary>
+public sealed class GazeControl(Session session)
+{
+    private readonly SynchronizationContext _ui = SynchronizationContext.Current ?? new SynchronizationContext();
+    private readonly Lock _gate = new();
+    private readonly ButtonDecoder _buttons = new();
+    private readonly GazeCursor _cursor = new();
+    private readonly Dictionary<ushort, int> _original = [];
+    private GazePoint? _gaze;
+    private (int X, int Y)? _placed, _manual;
+    private bool _held, _touching, _touchReady;
+    private ScreenGrab? _grab;
+
+    public GazeMode Mode { get; private set; }
+    /// <summary>Экран взят: положение надо обновлять часто.</summary>
+    public bool Grabbing => _grab is not null;
+    /// <summary>Подсказка для показа в очках. Вызывается из потока интерфейса.</summary>
+    public event Action<string>? Hint;
+    /// <summary>Экран поставлен на новое место.</summary>
+    public event Action<ScreenConfig>? Placed;
+
+    private GazeConfig Config => session.Config.Gaze;
+    private static double Now => Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency;
+
+    // ───────────── Кнопки очков ─────────────
+
+    /// <summary>Вызывается при запуске вывода: встроенный 3DoF выключен, его кнопка теперь наша.</summary>
+    public void Start() { lock (_gate) { _buttons.Clear(); _buttons.SetRest(VitureProtocol.ReportDof, 0); } }
+
+    /// <summary>Отпускает всё зажатое и возвращает очкам прежние настройки.</summary>
+    public void Stop() { Release(); SetMode(GazeMode.Off, quiet: true); }
+
+    /// <summary>Сообщение очков, из любого потока.</summary>
+    public void OnReport(ushort id, int value)
+    {
+        if (!Config.Buttons || !session.Active || session.Engine is null) return;
+        ButtonPress? press;
+        lock (_gate)
+        {
+            press = _buttons.Decode(id, value);
+            // Вне наших режимов яркость, звук и затемнение меняет сам пользователь.
+            if (Mode == GazeMode.Off && press is { Button: not (GlassesButton.Mode or GlassesButton.Recenter) }) { _buttons.SetRest(id, value); return; }
+        }
+        if (press is not { } p) return;
+        if (p.RestoreId != 0) _ = session.Glasses?.SetAsync(p.RestoreId, p.RestorePayload);
+        Log.Info($"Кнопка очков: {p.Button}, режим {Mode}.");
+        switch (p.Button)
+        {
+            case GlassesButton.Mode: SetMode((GazeMode)(((int)Mode + 1) % 3)); break;
+            case GlassesButton.Recenter: session.Engine?.Recenter(); break;
+            case GlassesButton.LeftPlus when Mode == GazeMode.Cursor: Click(Config.SwapClicks); break;
+            case GlassesButton.LeftMinus when Mode == GazeMode.Cursor: Click(!Config.SwapClicks); break;
+            case GlassesButton.RightPlus when Mode == GazeMode.Cursor: ToggleHold(); break;
+            case GlassesButton.RightMinus when Mode == GazeMode.Cursor: ToggleTouch(); break;
+            case GlassesButton.LeftPlus: ToggleGrab(); break;
+            case GlassesButton.LeftMinus: NextAction(); break;
+            case GlassesButton.RightPlus: Resize(1.06); break;
+            case GlassesButton.RightMinus: Resize(1 / 1.06); break;
+        }
+    }
+
+    public void Toggle(GazeMode mode) => SetMode(Mode == mode ? GazeMode.Off : mode);
+
+    private void SetMode(GazeMode mode, bool quiet = false)
+    {
+        if (mode == Mode) return;
+        bool wasOff = Mode == GazeMode.Off;
+        Release();
+        _ui.Post(_ => Drop(), null);
+        Mode = mode;
+        lock (_gate) { _cursor.Reset(); (_placed, _manual) = (null, null); }
+        if (session.Engine is { } e) e.Highlight = mode == GazeMode.Move ? ScreenHighlight.Gaze : ScreenHighlight.None;
+        if (session.Glasses is { } g)
+        {
+            if (wasOff) _ = HoldLevelsAsync(g);
+            else if (mode == GazeMode.Off) RestoreLevels(g);
+        }
+        if (quiet) return;
+        Log.Info($"Режим взгляда: {mode}.");
+        Say(mode switch
+        {
+            GazeMode.Cursor => $"Курсор ведёт взгляд\nL+ {(Config.SwapClicks ? "правая" : "левая")} · L− {(Config.SwapClicks ? "левая" : "правая")} · R+ зажать · R− палец",
+            GazeMode.Move => "Расстановка экранов\nL+ взять / поставить · L− наклон, расстояние · R± размер",
+            _ => "Обычный режим",
+        });
+    }
+
+    /// <summary>Отводит яркость, звук и затемнение от краёв шкалы: на краю очки о нажатиях не сообщают.</summary>
+    private async Task HoldLevelsAsync(GlassesLink g)
+    {
+        foreach (var (get, report) in new[] { (VitureProtocol.GetBrightness, VitureProtocol.ReportBrightness), (VitureProtocol.GetVolume, VitureProtocol.ReportVolume), (VitureProtocol.GetFilm, VitureProtocol.ReportFilm) })
+        {
+            int value = await g.GetAsync(get);
+            (ushort Id, byte[] Payload)? step;
+            lock (_gate)
+            {
+                if (value < 0 || Mode == GazeMode.Off) continue;
+                step = _buttons.SetRest(report, value);
+                if (step is not null) _original[report] = value;
+            }
+            if (step is { } s) await g.SetAsync(s.Id, s.Payload);
+        }
+    }
+
+    private void RestoreLevels(GlassesLink g)
+    {
+        List<KeyValuePair<ushort, int>> back;
+        lock (_gate) { back = [.. _original]; _original.Clear(); }
+        foreach (var (report, value) in back)
+        {
+            ushort set = report switch { VitureProtocol.ReportBrightness => VitureProtocol.SetBrightness, VitureProtocol.ReportVolume => VitureProtocol.SetVolume, _ => VitureProtocol.SetFilm };
+            _ = g.SetAsync(set, ButtonDecoder.Payload(set, value));
+        }
+    }
+
+    // ───────────── Курсор ─────────────
+
+    /// <summary>Каждый кадр из потока рендера.</summary>
+    public void OnGaze(GazePoint gaze)
+    {
+        lock (_gate)
+        {
+            _gaze = gaze;
+            if (Mode != GazeMode.Cursor || gaze.Area is not { } d) return;
+            var (x, y) = _cursor.Update(d.X + gaze.Uv.X * (d.Width - 1), d.Y + gaze.Uv.Y * (d.Height - 1), Now, Config.Smoothing / 100);
+            var at = ((int)Math.Round(x), (int)Math.Round(y));
+            if (_touching) { Touch(at, TouchUpdate); return; }
+            if (GetCursorPos(out var real))
+            {
+                // Пользователь взялся за мышь: уступаем, пока он снова не поведёт головой.
+                if (_placed is { } p && Math.Abs(real.X - p.X) + Math.Abs(real.Y - p.Y) > 4) { _manual = at; _placed = null; }
+                if (_manual is { } m) { if (Math.Abs(at.Item1 - m.X) + Math.Abs(at.Item2 - m.Y) < 160) return; _manual = null; }
+                if ((real.X, real.Y) == at) { _placed = at; return; }
+            }
+            SetCursorPos(at.Item1, at.Item2);
+            // Windows не пускает курсор за край рабочего стола, поэтому запоминаем фактическое место.
+            _placed = GetCursorPos(out var set) ? (set.X, set.Y) : at;
+        }
+    }
+
+    /// <summary>Нажатие качает голову, поэтому щёлкаем там, куда взгляд был направлен чуть раньше.</summary>
+    private (int X, int Y) Steady()
+    {
+        var (x, y) = _cursor.Press(Now);
+        var at = ((int)Math.Round(x), (int)Math.Round(y));
+        if (_manual is null && _placed is not null) { SetCursorPos(at.Item1, at.Item2); _placed = GetCursorPos(out var set) ? (set.X, set.Y) : at; }
+        return at;
+    }
+
+    public void Click(bool right)
+    {
+        lock (_gate)
+        {
+            if (Mode == GazeMode.Cursor) Steady();
+            else if (!session.CursorToGaze()) return;
+            if (_held) { _held = false; Mouse(LeftUp); if (!right) return; }
+            Mouse(right ? RightDown : LeftDown, right ? RightUp : LeftUp);
+        }
+    }
+
+    public void ToggleHold()
+    {
+        lock (_gate)
+        {
+            if (!_held && Mode == GazeMode.Off && !session.CursorToGaze()) return;
+            if (!_held && Mode == GazeMode.Cursor) Steady();
+            _held = !_held;
+            Mouse(_held ? LeftDown : LeftUp);
+        }
+        Say(_held ? "Левая кнопка зажата" : "Отпущено");
+    }
+
+    /// <summary>Палец на экране под взглядом: страница прокручивается вслед за головой.</summary>
+    public void ToggleTouch()
+    {
+        lock (_gate)
+        {
+            if (Mode != GazeMode.Cursor || _gaze?.Area is null) return;
+            if (!_touchReady && !(_touchReady = InitializeTouchInjection(1, 1))) { Log.Warn($"Касания недоступны: код {Marshal.GetLastWin32Error()}."); return; }
+            if (_touching) { Touch(_lastTouch, TouchUp); _touching = false; }
+            else _touching = Touch(Steady(), TouchDown);
+        }
+        Say(_touching ? "Палец на экране" : "Палец убран");
+    }
+
+    private void Release()
+    {
+        lock (_gate)
+        {
+            if (_held) { _held = false; Mouse(LeftUp); }
+            if (_touching) { _touching = false; Touch(_lastTouch, TouchUp); }
+        }
+    }
+
+    /// <summary>Windows снимает касание, если его долго не подтверждать, а в покое кадры не рисуются.</summary>
+    public void KeepTouch() { lock (_gate) if (_touching) Touch(_lastTouch, TouchUpdate); }
+
+    // ───────────── Экраны ─────────────
+
+    public void ToggleGrab() => _ui.Post(_ =>
+    {
+        if (_grab is { } done)
+        {
+            Drop();
+            Say($"{done.Screen.Name}: на месте");
+            return;
+        }
+        if (_gaze is not { ScreenId: { } id } g || session.Workspace.Screens.FirstOrDefault(s => s.Id == id) is not { } screen) { Say("Посмотрите на экран"); return; }
+        _grab = new ScreenGrab(screen, g.YawDeg, g.PitchDeg);
+        if (session.Engine is { } e) e.Highlight = new(screen.Id, true);
+        Say($"{screen.Name}: взят, ведите головой");
+    }, null);
+
+    private void Drop()
+    {
+        if (_grab is not { } grab) return;
+        _grab = null;
+        SpaceLayout.Resolve(grab.Screen, session.Workspace.Screens, session.Workspace.Surface);
+        session.UpdateScene();
+        if (session.Engine is { } e) e.Highlight = Mode == GazeMode.Move ? ScreenHighlight.Gaze : ScreenHighlight.None;
+        Placed?.Invoke(grab.Screen);
+    }
+
+    public void NextAction() => _ui.Post(_ =>
+    {
+        if (_grab is { } g && _gaze is { } gaze)
+        {
+            g.Next(gaze.YawDeg, gaze.PitchDeg);
+            Say(g.Action switch { GrabAction.Tilt => "Голова наклоняет экран", GrabAction.Distance => "Вверх — дальше, вниз — ближе", _ => "Голова двигает экран" });
+        }
+        else if (Under() is { } s)
+        {
+            (s.Roll, s.TiltX, s.TiltY) = (0, 0, 0);
+            s.SetPixelPerfect(session.Workspace.FovDiagonal);
+            Finish(s, "ровный, чёткий размер");
+        }
+    }, null);
+
+    private void Resize(double factor) => _ui.Post(_ =>
+    {
+        if ((_grab?.Screen ?? Under()) is not { } s) return;
+        s.DiagonalInches = Math.Round(Math.Clamp(s.DiagonalInches * factor, 5, 600), 1);
+        if (_grab is null) Finish(s, $"{s.DiagonalInches:F0}″"); else session.UpdateScene();
+    }, null);
+
+    private ScreenConfig? Under() => _gaze?.ScreenId is { } id ? session.Workspace.Screens.FirstOrDefault(s => s.Id == id) : null;
+
+    private void Finish(ScreenConfig s, string text)
+    {
+        SpaceLayout.Resolve(s, session.Workspace.Screens, session.Workspace.Surface);
+        session.UpdateScene();
+        Placed?.Invoke(s);
+        Say($"{s.Name}: {text}");
+    }
+
+    /// <summary>Из потока интерфейса, примерно 60 раз в секунду, пока экран взят.</summary>
+    public void TickGrab()
+    {
+        if (_grab is not { } grab || _gaze is not { } g) return;
+        grab.Update(g.YawDeg, g.PitchDeg, session.Workspace.Surface);
+        session.UpdateScene();
+    }
+
+    private void Say(string text) { if (Config.Hints) _ui.Post(_ => Hint?.Invoke(text), null); }
+
+    // ───────────── Ввод Windows ─────────────
+
+    private const uint LeftDown = 2, LeftUp = 4, RightDown = 8, RightUp = 16;
+    private const uint TouchDown = 0x10006, TouchUpdate = 0x20006, TouchUp = 0x40000;
+    private (int X, int Y) _lastTouch;
+
+    private static unsafe void Mouse(params ReadOnlySpan<uint> flags)
+    {
+        var input = new INPUT[9 + flags.Length];
+        int n = 0;
+        // Горячая клавиша ещё нажата: с Ctrl и Alt щелчок значил бы другое. Пустая клавиша не даёт Alt открыть меню.
+        foreach (ushort key in new ushort[] { 0xA2, 0xA3, 0xA4, 0xA5, 0xA0, 0xA1 })
+        {
+            if (GetAsyncKeyState(key) >= 0) continue;
+            if (n == 0) { input[n++] = Key(0xE8, 0); input[n++] = Key(0xE8, 2); }
+            input[n++] = Key(key, 2);
+        }
+        foreach (uint f in flags) input[n++] = new INPUT { type = 0, mouse = new MOUSEINPUT { flags = f } };
+        fixed (INPUT* p = input)
+            if (SendInput((uint)n, p, sizeof(INPUT)) != n) Log.Warn($"Windows не приняла нажатие: код {Marshal.GetLastWin32Error()}.");
+        static INPUT Key(ushort key, uint flags) => new() { type = 1, key = new KEYBDINPUT { vk = key, flags = flags } };
+    }
+
+    private unsafe bool Touch((int X, int Y) at, uint flags)
+    {
+        _lastTouch = at;
+        var t = new TOUCH { pointerType = 2, flags = flags, x = at.X, y = at.Y, touchMask = 1, contact = new RECT { Left = at.X - 2, Top = at.Y - 2, Right = at.X + 2, Bottom = at.Y + 2 } };
+        if (InjectTouchInput(1, &t)) return true;
+        Log.Warn($"Касание не принято: код {Marshal.GetLastWin32Error()}.");
+        _touching = false;
+        return false;
+    }
+
+    private struct POINT { public int X, Y; }
+    private struct RECT { public int Left, Top, Right, Bottom; }
+    [StructLayout(LayoutKind.Sequential)] private struct MOUSEINPUT { public int x, y; public uint data, flags, time; public nint extra; }
+    [StructLayout(LayoutKind.Sequential)] private struct KEYBDINPUT { public ushort vk, scan; public uint flags, time; public nint extra; }
+    [StructLayout(LayoutKind.Explicit, Size = 40)]
+    private struct INPUT { [FieldOffset(0)] public uint type; [FieldOffset(8)] public MOUSEINPUT mouse; [FieldOffset(8)] public KEYBDINPUT key; }
+
+    /// <summary>POINTER_TOUCH_INFO, 144 байта.</summary>
+    [StructLayout(LayoutKind.Explicit, Size = 144)]
+    private struct TOUCH
+    {
+        [FieldOffset(0)] public uint pointerType;
+        [FieldOffset(12)] public uint flags;
+        [FieldOffset(32)] public int x;
+        [FieldOffset(36)] public int y;
+        [FieldOffset(100)] public uint touchMask;
+        [FieldOffset(104)] public RECT contact;
+    }
+
+    [DllImport("user32")] private static extern bool GetCursorPos(out POINT p);
+    [DllImport("user32")] private static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32")] private static extern short GetAsyncKeyState(int key);
+    [DllImport("user32", SetLastError = true)] private static extern unsafe uint SendInput(uint count, INPUT* inputs, int size);
+    [DllImport("user32", SetLastError = true)] private static extern bool InitializeTouchInjection(uint contacts, uint mode);
+    [DllImport("user32", SetLastError = true)] private static extern unsafe bool InjectTouchInput(uint count, TOUCH* contacts);
+}
