@@ -27,6 +27,12 @@ public partial class App : Application
             Shutdown(await Diagnostics.GlassesAsync(report, tryModes));
             return;
         }
+        if (args is ["--check-look", var lookFolder])
+        {
+            ShutdownMode = ShutdownMode.OnExplicitShutdown;
+            Shutdown(await Diagnostics.CheckLookAsync(lookFolder));
+            return;
+        }
         if (args is ["--check-render", var renderReport])
         {
             ShutdownMode = ShutdownMode.OnExplicitShutdown;

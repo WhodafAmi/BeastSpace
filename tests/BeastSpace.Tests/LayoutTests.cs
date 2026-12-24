@@ -329,6 +329,7 @@ public class GazeInputTests
     public void Only_virtual_monitors_become_dense()
     {
         var w = new Workspace { Screens = [new ScreenConfig(), new ScreenConfig { Source = ScreenSource.Physical }] };
+        w.Screens[0].SetPixelPerfect(w.FovDiagonal);
         Assert.Equal([3840, 1920], w.Dense(2).Screens.Select(s => s.Width));
         Assert.Equal([1920, 1920], w.Screens.Select(s => s.Width));
     }
@@ -402,6 +403,23 @@ public class LoadAndScaleTests
         Assert.Equal(LoadPreset.Game, w.Clone().Preset);
         w.UnfocusedFps = 15;
         Assert.Null(w.Preset);
+    }
+
+    [Theory]
+    [InlineData(2.0, 2, 2)]
+    [InlineData(3.0, 2, 1.5)]
+    [InlineData(4.0, 2, 1)]
+    [InlineData(2.0, 1.5, 1.5)]
+    [InlineData(1.0, 2, 2)]
+    public void Density_follows_distance_and_never_exceeds_the_limit(double distance, double cap, double expected)
+    {
+        var w = new Workspace();
+        var s = new ScreenConfig { Distance = 2 };
+        s.SetPixelPerfect(w.FovDiagonal);
+        s.Distance = distance;
+        w.Screens.Add(s);
+        Assert.Equal(expected, w.FitDensity(s, cap));
+        Assert.Equal((int)(1920 * expected), w.Dense(w.Densities(cap)).Screens[0].Width);
     }
 
     [Fact]

@@ -112,6 +112,7 @@ public sealed unsafe class StillImage : ScreenCapture
 /// <summary>DXGI Desktop Duplication: минимальная задержка, курсор рисуется отдельно.</summary>
 public sealed class DuplicationCapture : ScreenCapture
 {
+    private static long _reported;
     private readonly CursorPainter _painter;
     private readonly IDXGIOutput5 _output;
     private IDXGIOutputDuplication? _duplication;
@@ -152,7 +153,12 @@ public sealed class DuplicationCapture : ScreenCapture
         if (result == Vortice.DXGI.ResultCode.WaitTimeout) return;
         if (result.Failure)
         {
-            Log.Info($"Захват экрана сбросился ({result.Code:X8}), открываю заново.");
+            // При перестройке мониторов это повторяется сотнями и вытесняет из отчёта всё полезное.
+            if (Stopwatch.GetElapsedTime(_reported).TotalSeconds > 10)
+            {
+                _reported = Stopwatch.GetTimestamp();
+                Log.Info($"Захват экрана сбросился ({result.Code:X8}), открываю заново.");
+            }
             // Смена режима, UAC или полноэкранная игра: захват надо открыть заново.
             _duplication.Dispose();
             _duplication = null;

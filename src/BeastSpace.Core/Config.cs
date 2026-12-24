@@ -159,11 +159,30 @@ public sealed class Workspace
 
     public Workspace Clone() => JsonSerializer.Deserialize<Workspace>(JsonSerializer.Serialize(this, ConfigStore.Json), ConfigStore.Json)!;
 
+    /// <summary>
+    /// Плотность для одного монитора, не выше cap: двух точек на пиксель очков хватает. Экрану, отодвинутому вдвое,
+    /// они достаются и без уплотнения, а лишние пиксели только грузили бы видеокарту.
+    /// </summary>
+    public double FitDensity(ScreenConfig s, double cap)
+    {
+        double want = 2 / Math.Max(1, s.TexelsPerPixel(FovDiagonal, Zoom));
+        return Math.Clamp(Math.Round(want * 2, MidpointRounding.AwayFromZero) / 2, 1, Math.Max(1, cap));
+    }
+
+    public Workspace Dense(double cap) => Dense(Densities(cap));
+
+    public Dictionary<string, double> Densities(double cap)
+    {
+        var result = new Dictionary<string, double>();
+        foreach (var s in Screens) result[s.Id] = FitDensity(s, cap);
+        return result;
+    }
+
     /// <summary>Пространство с настоящими разрешениями мониторов: для драйвера и рабочего стола Windows.</summary>
-    public Workspace Dense(double density)
+    public Workspace Dense(IReadOnlyDictionary<string, double> densities)
     {
         var w = Clone();
-        w.Screens = [.. w.Screens.Select(s => s.Dense(density))];
+        w.Screens = [.. w.Screens.Select(s => s.Dense(densities.GetValueOrDefault(s.Id, 1)))];
         return w;
     }
 

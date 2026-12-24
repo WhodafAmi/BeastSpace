@@ -376,12 +376,13 @@ public sealed class MainWindow : Window
             Ui.Row("Нагрузка", Ui.Combo(PresetNames.Select((n, i) => (i, n)).Prepend((-1, "Своя (настроено вручную)")), Ws.Preset is { } now ? (int)now : -1, v => { if (v >= 0) SetPreset((LoadPreset)v); })),
             Ui.Row("Экраны без взгляда", Ui.Combo([(0, "Обновлять каждый кадр"), (30, "30 раз в секунду"), (15, "15 раз в секунду"), (10, "10 раз в секунду"), (5, "5 раз в секунду")], Ws.UnfocusedFps, v => { Ws.UnfocusedFps = v; SceneChanged(); Dispatcher.BeginInvoke(ShowPage); })),
             new NumberRow("Все экраны: расстояние", SpaceLayout.MinDistance, 8, 0.05, SpaceLayout.MeanDistance(Ws.Screens), "м", v => ScaleScreens(v / SpaceLayout.MeanDistance(Ws.Screens))),
-            Ui.Row("Чёткость текста", Ui.Combo([(0d, $"Авто — по видеокарте{(_session is { Active: true } && Ws.Density == 0 ? $" (сейчас ×{_session.Density:0.#})" : "")}"), (1d, "Обычная ×1 — для слабой видеокарты"), (1.5, "Высокая ×1,5"), (2d, "Максимальная ×2 — без лесенки на буквах")], Ws.Density, SetDensity)),
+            Ui.Row("Чёткость текста", Ui.Combo([(0d, $"Авто — по видеокарте и расстоянию{(_session is { Active: true } && Ws.Density == 0 ? $" (не выше ×{_session.Density:0.#})" : "")}"), (1d, "Обычная ×1 — для слабой видеокарты"), (1.5, "Высокая, до ×1,5"), (2d, "Максимальная, до ×2 — без лесенки на буквах")], Ws.Density, SetDensity)),
             Ui.Check("Показывать и настоящие экраны этого компьютера", config.ShowHostScreens, ShowHost)));
         page.Children.Add(_map);
         page.Children.Add(Ui.Wrap(
             Ui.Button("Расставить ровно", () => { SpaceLayout.Tidy(Ws.Screens, Ws.Surface); SceneMoved(); ShowPage(); }, true),
             Ui.Button("Сделать все чёткими", MakeSharp),
+            Ui.Button("Крупнее буквы, экраны на месте", EnlargeText),
             Ui.Label("Перетаскивайте экраны мышью: они прилипают краями. Alt — ставить свободно.", 12, color: Ui.Muted)));
         page.Children.Add(Ui.Wrap(
             Ui.Button("+ Монитор", () => AddScreen(new ScreenConfig { Source = ScreenSource.Virtual })),
@@ -508,6 +509,29 @@ public sealed class MainWindow : Window
         Ws.Density = density;
         _saveNeeded = true;
         if (_session.Active) Run(async () => { await _session.ApplyMonitorsAsync(); ShowPage(); });
+    }
+
+    /// <summary>Экраны отодвинули, и буквы стали мелкими: поднимает масштаб Windows виртуальных мониторов под расстояние.</summary>
+    private void EnlargeText()
+    {
+        int[] steps = [100, 125, 150, 175, 200, 225, 250, 300];
+        int changed = 0;
+        foreach (var s in Ws.VirtualScreens)
+        {
+            double want = 100 * Math.Max(1, s.TexelsPerPixel(Ws.FovDiagonal, Ws.Zoom));
+            int scale = steps.MinBy(p => Math.Abs(p - want));
+            if (scale <= s.ScalePercent) continue;
+            s.ScalePercent = scale;
+            changed++;
+        }
+        if (changed == 0)
+        {
+            MessageBox.Show(this, "Буквы на виртуальных мониторах уже не мельче обычных. Масштаб настоящих экранов меняется в параметрах Windows.", Title);
+            return;
+        }
+        _saveNeeded = true;
+        if (_session.Active) Run(async () => { await _session.ApplyMonitorsAsync(); ShowPage(); });
+        else ShowPage();
     }
 
     private void MakeSharp()

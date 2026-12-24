@@ -460,6 +460,44 @@ public static class Diagnostics
         return 0;
     }
 
+    /// <summary>
+    /// --check-look ПАПКА: кадры «как видно в очках» по настройкам пользователя, прямо и с поворотом к каждому экрану.
+    /// Рисует в окно за краем стола, мониторы и настройки не трогает. Виртуальные мониторы берёт уже созданные, слева направо по курсу.
+    /// </summary>
+    public static async Task<int> CheckLookAsync(string folder)
+    {
+        Directory.CreateDirectory(folder);
+        var config = ConfigStore.Load(Session.ConfigPath);
+        var ws = config.Active;
+        var displays = Session.Displays();
+        var virtuals = new Queue<DisplayInfo>(displays.Where(d => d.IsVirtual).OrderBy(d => d.X));
+        var screens = new List<ResolvedScreen>();
+        foreach (var s in ws.Screens.Where(s => s.Enabled).OrderBy(s => s.Yaw))
+        {
+            var d = s.Source == ScreenSource.Virtual ? (virtuals.Count > 0 ? virtuals.Dequeue() : null) : s.Source == ScreenSource.Physical ? DesktopPlan.HostDisplay(displays, s.SourceName, null) : null;
+            if (d is null) continue;
+            (s.Width, s.Height) = (d.Width, d.Height);
+            screens.Add(new(s, d.DeviceName, 0, d));
+        }
+        var pose = new HeadPose(System.Numerics.Quaternion.Identity, default, Stopwatch.GetTimestamp(), true);
+        var target = new DisplayInfo("CHECK", "", "", -30000, 100, 1920, 1080, 120, false, false, 1);
+        ws.HalfRate = false;
+        ws.UnfocusedFps = 0;
+        using var engine = new RenderEngine(target, new Scene(ws, screens, false), () => pose);
+        var t = new StringBuilder();
+        foreach (var (name, yaw, pitch) in screens.Select((s, i) => ($"screen{i + 1}", s.Config.Yaw, s.Config.Pitch)).Prepend(("front", 0.0, 0.0)))
+        {
+            pose = new HeadPose(System.Numerics.Quaternion.CreateFromYawPitchRoll((float)(-yaw * Math.PI / 180), (float)(pitch * Math.PI / 180), 0), default, Stopwatch.GetTimestamp(), true);
+            await Task.Delay(900);
+            SavePng(await engine.SnapshotAsync().WaitAsync(TimeSpan.FromSeconds(5)), Path.Combine(folder, $"{name}.png"));
+            t.AppendLine($"{name}: курс {yaw}, высота {pitch}");
+        }
+        foreach (var s in screens)
+            t.AppendLine($"{s.Config.Name}: {s.Area!.Width}×{s.Area.Height}, на {s.Config.Distance} м занимает {s.Config.AngularWidth:F0}° — это {s.Config.Width / s.Config.TexelsPerPixel(ws.FovDiagonal):F0} пикселей очков по ширине");
+        await File.WriteAllTextAsync(Path.Combine(folder, "look.txt"), t.ToString());
+        return 0;
+    }
+
     /// <summary>--update [аргументы]: обновляется без интерфейса и, если задано, запускает новую версию с этими аргументами.</summary>
     public static async Task<int> UpdateAsync(string[] next)
     {

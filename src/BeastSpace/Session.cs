@@ -191,6 +191,7 @@ public sealed class Session : IDisposable, IBridgeOwner
     }
 
     private DateTime _rateAt;
+    private Dictionary<string, double> _densities = [];
 
     /// <summary>Раз в полминуты: по этим строкам видно, где теряются кадры, если картинка дёргается.</summary>
     private void LogFrameRate()
@@ -209,7 +210,8 @@ public sealed class Session : IDisposable, IBridgeOwner
     {
         _arrangeAt = DateTime.MaxValue;
         if (!Config.ArrangeDesktop || !_monitors) return;
-        var places = DesktopPlan.Build(Workspace.Dense(Density), displays, LocalGlasses(displays), true);
+        // Разрешения берутся те, что стоят сейчас: экран могли отодвинуть, а мониторы перестраиваются только кнопкой.
+        var places = DesktopPlan.Build(Workspace.Dense(_densities), displays, LocalGlasses(displays), true);
         // Режимы меняет только кнопка «Применить»: здесь одни места.
         if (places.Any(p => displays.FirstOrDefault(d => d.DeviceName == p.Device) is not { } d || (d.Width, d.Height) != (p.Width, p.Height)) || DisplayManager.IsArranged(places)) return;
         Engine?.Hold(true);
@@ -668,7 +670,8 @@ public sealed class Session : IDisposable, IBridgeOwner
         string gpu = Config.VirtualGpu;
         string? card = (Config.Bridge.UseRemote ? null : target?.DeviceName) ?? (await Task.Run(Displays)).FirstOrDefault(d => d.Primary)?.DeviceName;
         Density = Workspace.Density > 0 ? Workspace.Density : await Task.Run(() => RenderEngine.AutoDensity(card));
-        var space = Workspace.Dense(Density);
+        _densities = Workspace.Densities(Density);
+        var space = Workspace.Dense(_densities);
         var wanted = space.VirtualScreens.ToList();
         _arrangeAt = DateTime.MaxValue;
         // Пока Windows перестраивает дисплеи, захват трогать нельзя: он тормозит и её, и картинку. На экранах остаётся последний кадр.
