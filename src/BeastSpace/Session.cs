@@ -9,7 +9,7 @@ using BeastSpace.Rendering;
 namespace BeastSpace;
 
 /// <summary>Связывает настройки, драйвер мониторов, очки и рендер. Публичные методы вызываются из потока интерфейса.</summary>
-public sealed class Session : IDisposable
+public sealed class Session : IDisposable, IBridgeOwner
 {
     public static readonly string ConfigPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "BeastSpace", "config.json");
     private readonly SemaphoreSlim _gate = new(1, 1);
@@ -28,8 +28,14 @@ public sealed class Session : IDisposable
     public GlassesLink? Glasses { get; private set; }
     /// <summary>Связь с компьютером, к которому подключены очки.</summary>
     public BridgeClient? Bridge { get; private set; }
-    /// <summary>Раздача очков этого компьютера.</summary>
+    /// <summary>Приём просьб от других компьютеров; null, если этот компьютер скрыт.</summary>
     public BridgeHost? Host { get; private set; }
+    /// <summary>Другие компьютеры сети, где запущен BeastSpace.</summary>
+    public Discovery? Network { get; private set; }
+    /// <summary>Спрашивает человека, отдать ли очки незнакомому компьютеру.</summary>
+    public Func<PairRequest, CancellationToken, Task<bool>>? Confirm { get; set; }
+    /// <summary>Настройки изменились не из окна: их пора сохранить. Вызывается из любого потока.</summary>
+    public event Action? SettingsChanged;
     public string BridgeError { get; private set; } = "";
     private DateTime _bridgeRetry;
     public RenderEngine? Engine { get; private set; }
@@ -58,7 +64,7 @@ public sealed class Session : IDisposable
         await _gate.WaitAsync();
         try
         {
-            if (Host is not null) throw new InvalidOperationException("Очки отданы другому компьютеру. Чтобы работать здесь, выключите раздачу на странице «Мост».");
+            if (Host?.Client is not null) throw new InvalidOperationException("Очками сейчас пользуется другой компьютер. Чтобы работать здесь, нажмите «Забрать очки» на странице «Мост».");
             await StopCoreAsync(keepMonitors: true);
             if (!preview && Config.Bridge.UseRemote) await ConnectBridgeAsync(force: true);
             _wantGlasses = !preview;
@@ -127,6 +133,7 @@ public sealed class Session : IDisposable
                     opened.Disconnected += () => { if (ReferenceEquals(Glasses, opened)) { Glasses = null; opened.Dispose(); } Changed?.Invoke(); };
                     opened.Reported += (id, value) => GlassesReported?.Invoke(id, value);
                     await opened.StartImuAsync(Config.Glasses.ImuRateCode);
+                    Network?.Announce();
                     Changed?.Invoke();
                 }
             }
@@ -195,9 +202,9 @@ public sealed class Session : IDisposable
         if (Bridge is null)
         {
             if (!force && DateTime.UtcNow < _bridgeRetry) return;
-            if (BridgeCode.Parse(Config.Bridge.Code) is not { } code)
+            if (Config.Bridge.Current is not { } peer)
             {
-                BridgeError = "Введите код моста с компьютера, к которому подключены очки.";
+                BridgeError = "Выберите компьютер с очками на странице «Мост».";
                 if (force) throw new InvalidOperationException(BridgeError);
                 return;
             }
@@ -205,15 +212,21 @@ public sealed class Session : IDisposable
             if (Glasses is GlassesDevice local) { Glasses = null; local.Dispose(); }
             try
             {
-                Bridge = await BridgeClient.ConnectAsync(code, Config.Bridge.BitrateMbps, TimeSpan.FromSeconds(4));
+                // Виден в сети — берём свежий адрес: после перезагрузки роутер мог выдать другой.
+                var device = Network?.Devices.FirstOrDefault(d => peer.Id.Length > 0 && d.Id == peer.Id);
+                IReadOnlyList<string> addresses = device is null ? [peer.Address] : [.. device.Addresses.Append(peer.Address).Distinct().Take(4)];
+                var before = (peer.Id, peer.Name, peer.Address, peer.Port);
+                Bridge = await BridgeClient.ConnectAsync(peer, addresses, device?.Port ?? peer.Port, Me(force ? BridgeRequest.Take : BridgeRequest.Connect), Config.Bridge.BitrateMbps);
                 Bridge.Changed += () => Changed?.Invoke();
+                if (before != (peer.Id, peer.Name, peer.Address, peer.Port)) SettingsChanged?.Invoke();
                 BridgeError = "";
             }
             catch (Exception e) when (BridgeConnection.IsLinkError(e))
             {
                 if (BridgeError != e.Message) Log.Warn($"Мост: {e.Message}");
                 BridgeError = e.Message;
-                _bridgeRetry = DateTime.UtcNow.AddSeconds(5);
+                // Незнакомых и занятых без человека не переубедить: спрашиваем реже.
+                _bridgeRetry = DateTime.UtcNow.AddSeconds(e is BridgeRefusedException { Answer: BridgeAnswer.Unknown } ? 60 : 5);
                 Changed?.Invoke();
                 if (force) throw new InvalidOperationException(e.Message, e);
                 return;
@@ -243,7 +256,60 @@ public sealed class Session : IDisposable
         Changed?.Invoke();
     }
 
-    /// <summary>Переключает источник очков: этот компьютер или другой.</summary>
+    /// <summary>Включает поиск компьютеров и, если этот не скрыт, приём просьб от них.</summary>
+    public async Task StartNetworkAsync()
+    {
+        await _gate.WaitAsync();
+        try
+        {
+            await Task.Run(() =>
+            {
+                Firewall.Allow();
+                Network ??= new Discovery(Beacon);
+                if (Config.Bridge.Visible) OpenHost();
+            });
+            Network!.Changed += () => Changed?.Invoke();
+        }
+        finally { _gate.Release(); Changed?.Invoke(); }
+        SettingsChanged?.Invoke();
+    }
+
+    private BridgeHello Me(BridgeRequest request) => new(request, Config.Bridge.Id, BridgeHost.DisplayName(Config.Bridge));
+
+    private BridgeBeacon Beacon() => new(BridgeBeacon.AppName, BridgeConfig.Protocol, Config.Bridge.Id, BridgeHost.DisplayName(Config.Bridge), Updater.Current.ToString(3), Host?.Port ?? 0,
+        Glasses is GlassesDevice, Active && _wantGlasses || Config.Bridge.UseRemote || Host?.Client is not null, IsLaptop, false);
+
+    private static readonly bool IsLaptop = GetSystemPowerStatus(out var power) && (power.BatteryFlag & 128) == 0;
+
+    /// <summary>Берёт очки у компьютера из списка. С незнакомым сначала знакомится: там появится вопрос.</summary>
+    /// <param name="digits">Цифры, которые человек сверяет на двух экранах.</param>
+    public async Task ConnectToAsync(BridgeDevice device, Action<string> digits, CancellationToken cancel)
+    {
+        var c = Config.Bridge;
+        var peer = c.Known.FirstOrDefault(p => p.Id == device.Id) ?? c.Known.FirstOrDefault(p => p.Id.Length == 0 && device.Addresses.Contains(p.Address));
+        if (peer is not null)
+        {
+            c.Select(peer);
+            try { await UseRemoteAsync(true); return; }
+            // Там нас забыли: знакомимся заново.
+            catch (InvalidOperationException e) when (e.InnerException is BridgeRefusedException { Answer: BridgeAnswer.Unknown }) { await UseRemoteAsync(false); }
+        }
+        try { peer = await BridgeConnection.PairAsync(device.Addresses, device.Port, Me(BridgeRequest.Pair), digits, cancel); }
+        catch (System.Net.Sockets.SocketException e) { throw new InvalidOperationException(await Task.Run(() => BridgeClient.Explain(device.Addresses, e)), e); }
+        catch (OperationCanceledException e) when (!cancel.IsCancellationRequested) { throw new InvalidOperationException(await Task.Run(() => BridgeClient.Explain(device.Addresses, e)), e); }
+        c.Select(peer);
+        SettingsChanged?.Invoke();
+        await UseRemoteAsync(true);
+    }
+
+    /// <summary>Подключение по коду, если компьютеры не видят друг друга.</summary>
+    public Task ConnectToAsync(BridgeCode code)
+    {
+        Config.Bridge.Select(code.ToPeer());
+        return UseRemoteAsync(true);
+    }
+
+    /// <summary>Переключает источник очков: этот компьютер или выбранный другой.</summary>
     public async Task UseRemoteAsync(bool remote)
     {
         await StopAsync();
@@ -253,36 +319,56 @@ public sealed class Session : IDisposable
             Config.Bridge.UseRemote = remote;
             BridgeError = "";
             DropBridge();
-            if (remote) { SetHost(false); await ConnectBridgeAsync(force: true); }
+            if (remote) { Host?.Release(); await ConnectBridgeAsync(force: true); }
         }
         finally { _gate.Release(); Changed?.Invoke(); }
     }
 
-    /// <summary>Включает или выключает раздачу очков этого компьютера.</summary>
-    public async Task ShareAsync(bool share)
+    /// <summary>Показывает этот компьютер другим или прячет его.</summary>
+    public async Task SetVisibleAsync(bool visible)
     {
-        if (share) await StopAsync();
         await _gate.WaitAsync();
         try
         {
-            if (share) { Config.Bridge.UseRemote = false; DropBridge(); }
-            await Task.Run(() => SetHost(share));
+            Config.Bridge.Visible = visible;
+            await Task.Run(() => { if (visible) OpenHost(); else { var h = Host; Host = null; h?.Dispose(); } });
         }
-        finally { _gate.Release(); Changed?.Invoke(); }
+        finally { _gate.Release(); Network?.Announce(); Changed?.Invoke(); }
     }
 
-    private void SetHost(bool share)
+    private void OpenHost()
     {
-        Config.Bridge.Share = share;
-        if (!share) { var h = Host; Host = null; h?.Dispose(); return; }
         if (Host is not null) return;
-        Host = new BridgeHost(Config.Bridge, () => Glasses, () =>
+        Host = new BridgeHost(Config.Bridge, this, () => Glasses as GlassesDevice, () =>
         {
             if (DisplayManager.FindGlasses(Displays(), Config.OutputDisplay) is not { } d) return null;
             if (d.CloneCount > 1) { DisplayManager.ExtendDesktop(); return null; }
             return DisplayManager.UseBestMode(d) ? null : d;
         });
-        Host.Changed += () => Changed?.Invoke();
+        Host.Changed += () => { Network?.Announce(); Changed?.Invoke(); };
+        Network?.Announce();
+    }
+
+    Task<bool> IBridgeOwner.ConfirmAsync(PairRequest request, CancellationToken cancel) => Confirm?.Invoke(request, cancel) ?? Task.FromResult(false);
+
+    void IBridgeOwner.SettingsChanged() => SettingsChanged?.Invoke();
+
+    // Просьба приходит из сетевого потока, а состоянием программы распоряжается поток интерфейса.
+    Task<bool> IBridgeOwner.GiveGlassesAsync(bool insist) => System.Windows.Application.Current.Dispatcher.InvokeAsync(() => GiveGlassesAsync(insist)).Task.Unwrap();
+
+    private async Task<bool> GiveGlassesAsync(bool insist)
+    {
+        if (!Active && !Config.Bridge.UseRemote) return true;
+        if (!insist) return false;
+        // Пользователь за другим компьютером выбрал этот: свой вывод в очки уступает.
+        Log.Info("Мост: очки забирает другой компьютер, здесь вывод остановлен.");
+        await StopAsync();
+        await _gate.WaitAsync();
+        try { Config.Bridge.UseRemote = false; DropBridge(); }
+        finally { _gate.Release(); }
+        SettingsChanged?.Invoke();
+        Changed?.Invoke();
+        return true;
     }
 
     /// <summary>Каждые 50 мс: держит курсор вне экрана очков и при желании ведёт его за взглядом.</summary>
@@ -521,7 +607,9 @@ public sealed class Session : IDisposable
         {
             if (!Config.KeepVirtualMonitors && Active) DisableMonitors();
             Active = false;
+            Network?.Dispose();
             Host?.Dispose();
+            Firewall.Remove();
             Glasses?.Dispose();
             Bridge?.Dispose();
         }
@@ -529,6 +617,8 @@ public sealed class Session : IDisposable
     }
 
     private struct POINT { public int X, Y; }
+    private struct POWER { public byte AcLine, BatteryFlag, BatteryPercent, Saver; public uint Life, FullLife; }
+    [DllImport("kernel32")] private static extern bool GetSystemPowerStatus(out POWER power);
     [DllImport("user32")] private static extern bool GetCursorPos(out POINT p);
     [DllImport("user32")] private static extern bool SetCursorPos(int x, int y);
     [DllImport("user32")] private static extern short GetAsyncKeyState(int key);

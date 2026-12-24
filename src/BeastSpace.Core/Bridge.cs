@@ -7,19 +7,90 @@ using System.Text;
 
 namespace BeastSpace.Core;
 
+/// <summary>Компьютер, с которым уже знакомы, и общий с ним секрет.</summary>
+public sealed class BridgePeer
+{
+    /// <summary>Пусто, пока известны только адрес и код: узнаётся при первом подключении.</summary>
+    public string Id { get; set; } = "";
+    public string Name { get; set; } = "";
+    /// <summary>Последний адрес. Если компьютер виден в сети, берётся свежий.</summary>
+    public string Address { get; set; } = "";
+    public int Port { get; set; } = BridgeConfig.DefaultPort;
+    public string Secret { get; set; } = "";
+}
+
 /// <summary>Мост: очки подключены к одному компьютеру (хозяин), картинку рисует другой.</summary>
 public sealed class BridgeConfig
 {
-    public const int DefaultPort = 47800;
-    /// <summary>Очки берём у другого компьютера.</summary>
+    public const int DefaultPort = 47800, Protocol = 2;
+    private const int MaxPeers = 32;
+    /// <summary>Постоянный номер этой копии программы: адрес и имя компьютера могут смениться.</summary>
+    public string Id { get; set; } = "";
+    /// <summary>Имя в списках других компьютеров; пусто — имя компьютера.</summary>
+    public string Name { get; set; } = "";
+    /// <summary>Другие компьютеры видят этот и могут попросить его очки.</summary>
+    public bool Visible { get; set; } = true;
+    /// <summary>О запрете брандмауэра уже спрашивали при запуске.</summary>
+    public bool FirewallAsked { get; set; }
+    /// <summary>Очки берём у другого компьютера — первого из Known.</summary>
     public bool UseRemote { get; set; }
-    public string Code { get; set; } = "";
+    /// <summary>Чьи очки можно брать. Первый — выбранный.</summary>
+    public List<BridgePeer> Known { get; set; } = [];
+    /// <summary>Кому разрешено брать наши очки.</summary>
+    public List<BridgePeer> Trusted { get; set; } = [];
     public int BitrateMbps { get; set; } = 120;
-    /// <summary>Отдаём свои очки другому компьютеру.</summary>
-    public bool Share { get; set; }
+    /// <summary>Секрет для подключения по коду вручную.</summary>
     public string ShareSecret { get; set; } = "";
     public int Port { get; set; } = DefaultPort;
+    /// <summary>Код из версий до 0.5; переносится в Known.</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public string? Code { get; set; }
+
+    [System.Text.Json.Serialization.JsonIgnore]
+    public BridgePeer? Current => Known.Count > 0 ? Known[0] : null;
+
+    /// <summary>Делает компьютер выбранным. Список заменяется целиком: его читают и другие потоки.</summary>
+    public void Select(BridgePeer peer) => Known = [peer, .. Known.Where(p => !ReferenceEquals(p, peer) && !(peer.Id.Length > 0 && p.Id == peer.Id) && !(p.Id.Length == 0 && p.Address == peer.Address)).Take(MaxPeers - 1)];
+
+    public void Trust(BridgePeer peer) => Trusted = [peer, .. Trusted.Where(p => p.Id != peer.Id).Take(MaxPeers - 1)];
+
+    public void Normalize()
+    {
+        if (!BridgeBeacon.IsId(Id)) Id = BridgeBeacon.NewId();
+        Name = BridgeBeacon.CleanName(Name);
+        BitrateMbps = Math.Clamp(BitrateMbps, 20, 400);
+        if (Port is < 1024 or > 65535) Port = DefaultPort;
+        if (!BridgeCode.IsSecret(ShareSecret ?? "")) ShareSecret = "";
+        Known = Valid(Known, p => p.Id.Length == 0 || BridgeBeacon.IsId(p.Id));
+        Trusted = Valid(Trusted, p => BridgeBeacon.IsId(p.Id));
+        if (BridgeCode.Parse(Code) is { } old && Known.Count == 0) Known = [old.ToPeer()];
+        Code = null;
+        if (Known.Count == 0) UseRemote = false;
+
+        static List<BridgePeer> Valid(List<BridgePeer>? list, Func<BridgePeer, bool> ok)
+        {
+            var result = (list ?? []).Where(p => p is { Id: not null, Address: not null } && BridgeCode.IsSecret(p.Secret ?? "") && p.Port is > 0 and < 65536 && ok(p)).Take(MaxPeers).ToList();
+            foreach (var p in result) p.Name = BridgeBeacon.CleanName(p.Name);
+            return result;
+        }
+    }
 }
+
+public enum BridgeRequest
+{
+    /// <summary>Связь восстанавливается сама: занятые очки не отбираем.</summary>
+    Connect,
+    /// <summary>Пользователь выбрал компьютер: очки нужны здесь.</summary>
+    Take,
+    /// <summary>Знакомство: спросить человека за тем компьютером.</summary>
+    Pair,
+}
+
+public sealed record BridgeHello(BridgeRequest Request, string Id, string Name);
+
+public enum BridgeAnswer { Ok, Unknown, Busy, Asking, Declined }
+
+public sealed record BridgeWelcome(BridgeAnswer Answer, string Id, string Name, string Secret = "");
 
 public enum BridgeMessage : byte { Hello = 1, State, Pose, HidRequest, HidReply, HidReport, VideoStart, VideoFrame, VideoAck, VideoStop, Hidden, Ping }
 
@@ -55,6 +126,8 @@ public struct FrameMeta
 /// <summary>Адрес хозяина и 80-битный секрет одной строкой: 192.168.1.20/ABCD-EFGH-JKMN-PQRS.</summary>
 public sealed record BridgeCode(string Host, int Port, string Secret)
 {
+    public BridgePeer ToPeer() => new() { Address = Host, Port = Port, Secret = Secret };
+
     private const string Alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
     public const int SecretLength = 16;
 

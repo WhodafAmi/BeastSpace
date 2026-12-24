@@ -11,16 +11,35 @@ using BeastSpace.Platform;
 
 namespace BeastSpace.Bridge;
 
-/// <summary>Компьютер, к которому подключены очки: отдаёт датчики и команды, принимает и показывает картинку. Клиент один.</summary>
+/// <summary>Кто просит очки в первый раз и какие цифры должны быть у него на экране.</summary>
+public sealed record PairRequest(string Name, string Address, string Digits);
+
+/// <summary>Решения, которые хозяин очков принимает не сам.</summary>
+public interface IBridgeOwner
+{
+    /// <summary>Спросить человека. При отмене токена вопрос пора убрать, ответ — нет.</summary>
+    Task<bool> ConfirmAsync(PairRequest request, CancellationToken cancel);
+    /// <summary>Освободить очки. false — ими пользуются здесь, а просьба не настойчивая.</summary>
+    Task<bool> GiveGlassesAsync(bool insist);
+    /// <summary>Изменился список доверенных: пора сохранить настройки.</summary>
+    void SettingsChanged();
+}
+
+/// <summary>
+/// Компьютер, к которому подключены очки: отдаёт датчики и команды, принимает и показывает картинку. Клиент один.
+/// Ждёт подключений всё время работы программы и без клиента ничего не расходует.
+/// </summary>
 public sealed class BridgeHost : IDisposable
 {
     public const ushort Recalibrate = 0xFFFF;
     private readonly Func<GlassesLink?> _glasses;
     private readonly Func<DisplayInfo?> _findDisplay;
     private readonly bool _windowed;
-    private readonly string _secret;
-    private readonly int _port;
+    private readonly BridgeConfig _config;
+    private readonly IBridgeOwner _owner;
     private readonly TcpListener _listener;
+    private readonly AutoResetEvent _wake = new(false);
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, DateTime> _declined = new();
     private readonly X509Certificate2 _certificate;
     private readonly CancellationTokenSource _cancel = new();
     private readonly PoseTracker _tracker;
@@ -32,31 +51,48 @@ public sealed class BridgeHost : IDisposable
     private GlassesLink? _subscribed;
     private volatile DisplayInfo? _display;
     private volatile string _error = "";
-    private int _generation;
+    private int _generation, _asking;
+    private string _clientId = "";
+    private volatile bool _kept;
 
     public event Action? Changed;
     public BridgeViewer? Viewer => _viewer;
+    /// <summary>Адрес подключённого компьютера.</summary>
     public string? Client => _client?.Remote;
-    public string Status { get; private set; } = "Жду подключения";
+    public string ClientName { get; private set; } = "";
+    public string Status { get; private set; } = Waiting;
+    private const string Waiting = "Жду подключения";
+    public int Port { get; }
 
-    /// <param name="findDisplay">Дисплей очков; вызывается раз в секунду из фонового потока.</param>
-    public BridgeHost(BridgeConfig config, Func<GlassesLink?> glasses, Func<DisplayInfo?> findDisplay, bool windowed = false)
+    /// <param name="findDisplay">Дисплей очков; вызывается раз в секунду из фонового потока, пока есть клиент.</param>
+    public BridgeHost(BridgeConfig config, IBridgeOwner owner, Func<GlassesLink?> glasses, Func<DisplayInfo?> findDisplay, bool windowed = false)
     {
-        (_glasses, _findDisplay, _windowed, _port) = (glasses, findDisplay, windowed, config.Port);
+        (_config, _owner, _glasses, _findDisplay, _windowed) = (config, owner, glasses, findDisplay, windowed);
         if (!BridgeCode.IsSecret(config.ShareSecret)) config.ShareSecret = BridgeCode.NewSecret();
-        _secret = config.ShareSecret;
         _tracker = new PoseTracker(glasses);
+        // Правило только для своей сети и только пока программа работает; порядок важен, см. Firewall.Allow.
+        Firewall.Allow();
+        _listener = Listen(config.Port);
+        Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
         _certificate = CreateCertificate();
-        _listener = new TcpListener(IPAddress.Any, _port);
-        // Правило только для своей сети и только пока мост включён; порядок важен, см. Firewall.Allow.
-        Firewall.Allow(_port);
-        try { _listener.Start(4); }
-        catch (SocketException e) { Firewall.Remove(); _certificate.Dispose(); throw new InvalidOperationException($"Порт {_port} занят другой программой ({e.SocketErrorCode})."); }
         _ = AcceptLoop();
         _pump = new Thread(PumpLoop) { IsBackground = true, Name = "Мост: датчики", Priority = ThreadPriority.Highest };
         _pump.Start();
-        Log.Info($"Мост открыт на порту {_port}, адрес {LocalAddress()}.");
+        Log.Info($"Мост ждёт подключений на порту {Port}, адрес {LocalAddress()}.");
         CheckFirewall();
+    }
+
+    /// <summary>Порт могла занять другая программа или Windows: другие компьютеры узнают новый из визитки.</summary>
+    private static TcpListener Listen(int port)
+    {
+        foreach (int p in new[] { port, port + 1, port + 2, 0 })
+        {
+            if (p > 65535) continue;
+            var listener = new TcpListener(IPAddress.Any, p);
+            try { listener.Start(4); return listener; }
+            catch (SocketException e) { listener.Dispose(); Log.Warn($"Мост: порт {p} недоступен ({e.SocketErrorCode})."); }
+        }
+        throw new InvalidOperationException("Нет свободного порта: другие компьютеры не смогут подключиться к этому.");
     }
 
     /// <summary>Что в брандмауэре помешает подключиться; пусто, если помех не видно.</summary>
@@ -68,7 +104,15 @@ public sealed class BridgeHost : IDisposable
         if (Obstacle.Length > 0) Log.Warn($"Мост: {Obstacle}");
     }
 
-    public string Code => new BridgeCode(LocalAddress(), _port, _secret).ToString();
+    /// <summary>Для подключения вручную, когда компьютеры не видят друг друга в списке.</summary>
+    public string Code => new BridgeCode(LocalAddress(), Port, _config.ShareSecret).ToString();
+
+    /// <summary>Забирает очки обратно. Сам тот компьютер их больше не вернёт, пока там не нажмут «Подключиться».</summary>
+    public void Release()
+    {
+        _kept = true;
+        _client?.Dispose();
+    }
 
     /// <summary>Адрес в домашней сети: у интерфейса с шлюзом, а не у виртуальных адаптеров.</summary>
     private static string LocalAddress() => NetworkInterface.GetAllNetworkInterfaces()
@@ -103,29 +147,89 @@ public sealed class BridgeHost : IDisposable
 
     private async Task HandshakeAsync(TcpClient tcp)
     {
-        string from = tcp.Client.RemoteEndPoint?.ToString() ?? "?";
-        BridgeConnection? connection = null;
+        string from = (tcp.Client.RemoteEndPoint as IPEndPoint)?.Address.ToString() ?? "?";
+        bool waiting = true;
+        void Free() { if (waiting) { waiting = false; _pending.Release(); } }
         try
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(_cancel.Token);
             timeout.CancelAfter(5000);
-            connection = await BridgeConnection.AcceptAsync(tcp, _certificate, _secret, timeout.Token);
-            if (connection is null) Log.Warn($"Мост: {from} не знает кода, отказано.");
+            using var door = await BridgeDoor.AcceptAsync(tcp, _certificate, timeout.Token);
+            var (block, hello) = await door.ReceiveAsync<BridgeHello>(timeout.Token);
+            if (hello.Request == BridgeRequest.Pair) await PairAsync(door, block, hello, from, Free, timeout);
+            else await ConnectAsync(door, block, hello, from, timeout);
         }
-        catch (Exception e) when (BridgeConnection.IsLinkError(e)) { Log.Warn($"Мост: {from} не подключился: {e.Message}"); }
-        finally { _pending.Release(); }
-        if (connection is null) return;
+        catch (Exception e) when (BridgeConnection.IsLinkError(e)) { if (!_cancel.IsCancellationRequested) Log.Warn($"Мост: {from} не подключился: {e.Message}"); }
+        catch (Exception e) when (e is not OutOfMemoryException) { Log.Error($"Мост: {from}", e); }
+        finally { Free(); }
+    }
+
+    private BridgeWelcome Welcome(BridgeAnswer answer, string secret = "") => new(answer, _config.Id, DisplayName(_config), secret);
+    public static string DisplayName(BridgeConfig config) => config.Name.Length > 0 ? config.Name : Environment.MachineName;
+
+    private async Task ConnectAsync(BridgeDoor door, byte[] proof, BridgeHello hello, string from, CancellationTokenSource timeout)
+    {
+        Task Refuse(BridgeAnswer answer) => door.SendAsync(new byte[BridgeDoor.BlockSize], Welcome(answer), timeout.Token);
+        // Свой секрет у каждого знакомого компьютера, общий — для подключения по коду.
+        string? secret = _config.Trusted.Where(p => p.Id == hello.Id).Select(p => p.Secret).Append(_config.ShareSecret)
+            .FirstOrDefault(s => CryptographicOperations.FixedTimeEquals(proof, BridgeCode.Proof(s, "client", door.CertificateHash)));
+        if (secret is null) { Log.Warn($"Мост: {from} незнаком, отказано."); await Refuse(BridgeAnswer.Unknown); return; }
+        bool insist = hello.Request == BridgeRequest.Take;
+        timeout.CancelAfter(20_000);
+        if (!insist && (_kept || _client is not null && _clientId != hello.Id) || !await _owner.GiveGlassesAsync(insist)) { await Refuse(BridgeAnswer.Busy); return; }
+        await door.SendAsync(BridgeCode.Proof(secret, "host", door.CertificateHash), Welcome(BridgeAnswer.Ok), timeout.Token);
+        var connection = door.ToConnection();
         BridgeConnection? old;
         lock (_gate)
         {
             if (_cancel.IsCancellationRequested) { connection.Dispose(); return; }
             old = _client;
-            _client = connection;
+            (_client, _clientId, ClientName, _kept) = (connection, hello.Id, BridgeBeacon.CleanName(hello.Name), false);
         }
         old?.Dispose();
         CloseViewer();
+        _wake.Set();
         SetStatus($"Подключён компьютер {connection.Remote}");
         new Thread(() => ReceiveLoop(connection)) { IsBackground = true, Name = "Мост: приём", Priority = ThreadPriority.AboveNormal }.Start();
+    }
+
+    private async Task PairAsync(BridgeDoor door, byte[] commit, BridgeHello hello, string from, Action free, CancellationTokenSource timeout)
+    {
+        Task Refuse(BridgeAnswer answer) => door.SendAsync(new byte[BridgeDoor.BlockSize], Welcome(answer), timeout.Token);
+        if (!BridgeBeacon.IsId(hello.Id)) { await Refuse(BridgeAnswer.Declined); return; }
+        // Отказ действует полминуты: иначе окно можно было бы показывать без конца.
+        if (_declined.TryGetValue(from, out var until) && DateTime.UtcNow < until) { await Refuse(BridgeAnswer.Declined); return; }
+        if (Interlocked.Exchange(ref _asking, 1) == 1) { await Refuse(BridgeAnswer.Busy); return; }
+        try
+        {
+            byte[] nonce = RandomNumberGenerator.GetBytes(BridgeDoor.BlockSize);
+            await door.SendAsync(nonce, Welcome(BridgeAnswer.Asking), timeout.Token);
+            var (clientNonce, _) = await door.ReceiveAsync<BridgeHello>(timeout.Token);
+            if (!Pairing.Matches(commit, clientNonce)) throw new IOException("Знакомство нарушено: число не совпало с обещанным.");
+            // Человек думает долго, а места для проверки незнакомцев всего четыре.
+            free();
+            timeout.CancelAfter(90_000);
+            Log.Info($"Мост: {from} просит очки, жду решения.");
+            using var asking = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token);
+            var gone = door.WaitForCloseAsync(asking.Token);
+            var answer = _owner.ConfirmAsync(new PairRequest(BridgeBeacon.CleanName(hello.Name), from, Pairing.Digits(clientNonce, nonce, door.CertificateHash)), asking.Token);
+            if (await Task.WhenAny(gone, answer) == gone && !answer.IsCompleted) { asking.Cancel(); await answer; Log.Info($"Мост: {from} отменил просьбу или время вышло."); return; }
+            if (!await answer)
+            {
+                _declined[from] = DateTime.UtcNow.AddSeconds(30);
+                Log.Info($"Мост: {from} отказано.");
+                await Refuse(BridgeAnswer.Declined);
+                return;
+            }
+            string secret = BridgeCode.NewSecret();
+            _config.Trust(new BridgePeer { Id = hello.Id, Name = BridgeBeacon.CleanName(hello.Name), Address = from, Secret = secret });
+            _owner.SettingsChanged();
+            await door.SendAsync(new byte[BridgeDoor.BlockSize], Welcome(BridgeAnswer.Ok, secret), timeout.Token);
+            Log.Info($"Мост: {from} разрешено.");
+            // Закрывает подключившийся: иначе ответ мог бы потеряться вместе с соединением.
+            await Task.WhenAny(gone, Task.Delay(3000));
+        }
+        finally { Volatile.Write(ref _asking, 0); }
     }
 
     private void ReceiveLoop(BridgeConnection c)
@@ -153,7 +257,7 @@ public sealed class BridgeHost : IDisposable
         c.Dispose();
         lock (_gate) { if (!ReferenceEquals(_client, c)) return; _client = null; }
         CloseViewer();
-        SetStatus("Жду подключения");
+        SetStatus(Waiting);
     }
 
     private async Task AnswerAsync(BridgeConnection c, ushort sequence, ushort id, byte[] payload)
@@ -205,6 +309,15 @@ public sealed class BridgeHost : IDisposable
         using var timer = new PreciseTimer(250);
         for (int tick = 0; !_cancel.IsCancellationRequested; tick++)
         {
+            if (_client is null)
+            {
+                // Без клиента поток спит: частый такт грел бы ноутбук впустую.
+                SetThreadExecutionState(0x80000000);
+                _ = Task.Run(FindDisplay);
+                _wake.WaitOne();
+                tick = 0;
+                if (_cancel.IsCancellationRequested) break;
+            }
             timer.Wait();
             if (tick % 250 == 0) _ = Task.Run(FindDisplay);
             var g = _glasses();
@@ -215,8 +328,8 @@ public sealed class BridgeHost : IDisposable
                 _subscribed = g;
             }
             var c = _client;
-            if (tick % 250 == 0) SetThreadExecutionState(c is null ? 0x80000000 : 0x80000003);
             if (c is null) continue;
+            if (tick % 250 == 0) SetThreadExecutionState(0x80000003);
             var pose = _tracker.Update();
             TrySend(c, () =>
             {
@@ -261,9 +374,9 @@ public sealed class BridgeHost : IDisposable
         _listener.Stop();
         Interlocked.Exchange(ref _client, null)?.Dispose();
         CloseViewer();
+        _wake.Set();
         _pump.Join(2000);
         if (_subscribed is not null) _subscribed.Reported -= OnReported;
-        Firewall.Remove();
         _certificate.Dispose();
         Log.Info("Мост закрыт.");
     }

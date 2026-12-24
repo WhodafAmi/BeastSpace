@@ -12,7 +12,7 @@
     <NoWarn>$(NoWarn);WPF0001</NoWarn>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <AssemblyName>BeastSpace</AssemblyName>
-    <Version>0.4.0</Version>
+    <Version>0.5.0</Version>
     <SatelliteResourceLanguages>ru</SatelliteResourceLanguages>
     <SelfContained>true</SelfContained>
     <PublishSingleFile>true</PublishSingleFile>

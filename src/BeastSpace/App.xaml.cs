@@ -42,7 +42,7 @@ public partial class App : Application
         if (args is ["--shots", var folder])
         {
             ShutdownMode = ShutdownMode.OnExplicitShutdown;
-            var window = new MainWindow(new Session(AppConfig.CreateDefault())) { ShowActivated = false, WindowStartupLocation = WindowStartupLocation.Manual, Left = -20000, Height = 1500 };
+            var window = new MainWindow(new Session(AppConfig.CreateDefault()), shots: true) { ShowActivated = false, WindowStartupLocation = WindowStartupLocation.Manual, Left = -20000, Height = 1500 };
             window.Show();
             await window.SaveShotsAsync(folder);
             Shutdown();

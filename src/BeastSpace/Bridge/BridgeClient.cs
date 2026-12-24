@@ -36,27 +36,36 @@ public sealed class BridgeClient : IDisposable
         Log.Info($"Мост: подключён к {link.Remote}.");
     }
 
-    public static async Task<BridgeClient> ConnectAsync(BridgeCode code, int bitrate, TimeSpan timeout)
+    /// <param name="peer">После успешного подключения в нём обновляются номер, имя и адрес.</param>
+    public static async Task<BridgeClient> ConnectAsync(BridgePeer peer, IReadOnlyList<string> addresses, int port, BridgeHello me, int bitrate)
     {
-        using var cancel = new CancellationTokenSource(timeout);
-        try { return new BridgeClient(await BridgeConnection.ConnectAsync(code, cancel.Token), bitrate); }
+        // Тот компьютер перед ответом может останавливать свой вывод в очки.
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(me.Request == BridgeRequest.Take ? 25 : 10));
+        try
+        {
+            var (link, host) = await BridgeConnection.ConnectAsync(addresses, port, peer.Secret, me, cancel.Token);
+            if (BridgeBeacon.IsId(host.Id)) peer.Id = host.Id;
+            (peer.Name, peer.Port, peer.Address) = (BridgeBeacon.CleanName(host.Name), port, link.Remote[..link.Remote.LastIndexOf(':')]);
+            return new BridgeClient(link, bitrate);
+        }
         catch (Exception e) when (e is OperationCanceledException or System.Net.Sockets.SocketException)
         {
-            throw new IOException(await Task.Run(() => Explain(code.Host, e)));
+            throw new IOException(await Task.Run(() => Explain(addresses, e)));
         }
     }
 
-    private static string Explain(string host, Exception e)
+    internal static string Explain(IReadOnlyList<string> addresses, Exception e)
     {
+        string host = addresses.Count > 0 ? addresses[0] : "";
         if (e is System.Net.Sockets.SocketException { SocketErrorCode: System.Net.Sockets.SocketError.ConnectionRefused })
-            return $"Компьютер {host} в сети, но раздача очков на нём выключена. Включите её там на странице «Мост».";
+            return $"Компьютер {host} в сети, но BeastSpace на нём не запущен или скрыт от других компьютеров.";
         // На запрос адреса компьютер отвечает, даже когда брандмауэр отбрасывает всё остальное.
         var mac = new byte[8];
         int length = mac.Length;
         bool present = System.Net.IPAddress.TryParse(host, out var ip) && SendARP(BitConverter.ToUInt32(ip.GetAddressBytes()), 0, mac, ref length) == 0 && length > 0;
         return present
-            ? $"Компьютер с очками {host} в сети, но не принимает подключение: его блокирует брандмауэр или антивирус на том компьютере, либо раздача там выключена. Обновите там BeastSpace, включите раздачу заново и согласитесь разрешить подключения."
-            : $"Компьютера с очками {host} нет в этой сети. Проверьте, что он включён, подключён к той же сети и код свежий: адрес мог смениться.";
+            ? $"Компьютер {host} в сети, но не принимает подключение: BeastSpace там не запущен или его блокирует брандмауэр или антивирус. Откройте там страницу «Мост»: если мешает брандмауэр, на ней будет кнопка «Снять запрет»."
+            : $"Компьютера {host} нет в этой сети. Проверьте, что он включён и подключён к той же сети.";
     }
 
     [DllImport("iphlpapi")] private static extern int SendARP(uint destination, uint source, byte[] mac, ref int length);

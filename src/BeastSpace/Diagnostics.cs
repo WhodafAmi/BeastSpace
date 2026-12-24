@@ -24,7 +24,9 @@ public static class Diagnostics
         var hid = GlassesDevice.EnumerateHid();
         t.AppendLine($"USB VITURE: {(hid.Count == 0 ? "не найдено" : string.Join(", ", hid.Select(h => $"35CA:{h.ProductId:X4}")))}");
         if (session.Bridge is { } b) t.AppendLine($"Мост: {b.Remote}, {(b.Display is { } bd ? $"{bd.Width}×{bd.Height}@{bd.Hz}" : "дисплея нет")}, показ {b.State?.Fps:F0} кадр/с");
-        if (session.Host is { } host) t.AppendLine($"Раздача очков: {host.Status}{(host.Viewer?.Stats is { } v ? $", показ {v.Fps:F0} кадр/с, приходит {v.DecodedFps:F0}" : "")}");
+        // Имена компьютеров сюда не попадают: отчёт публикуется.
+        if (session.Network is { } network) t.AppendLine($"В сети: {(network.Devices.Count == 0 ? "никого" : string.Join("; ", network.Devices.Select(d => $"{string.Join(", ", d.Addresses)} версия {d.Version}{(d.Laptop ? ", ноутбук" : "")}{(d.Glasses ? ", очки" : "")}{(d.Busy ? ", занят" : "")}")))}");
+        if (session.Host is { } host) t.AppendLine($"Приём подключений: порт {host.Port}, {host.Status}{(host.Obstacle.Length > 0 ? $", помеха: {host.Obstacle}" : "")}{(host.Viewer?.Stats is { } v ? $", показ {v.Fps:F0} кадр/с, приходит {v.DecodedFps:F0}" : "")}");
         if (session.Glasses is { } g)
             t.AppendLine($"Датчики: {(g.ImuRunning ? $"{g.ImuRate:F0} Гц" : "остановлены")}, {g.Temperature:F1} °C, калибровка {(g.BiasReady ? "готова" : "идёт — положите очки неподвижно")}");
         if (session.Engine?.Stats is { } s)
@@ -91,11 +93,13 @@ public static class Diagnostics
         config.VirtualGpu = Option("--gpu") ?? "";
         if (args.Contains("--fake-glasses")) ws.Screens.Add(new ScreenConfig { Name = "Очки", Width = args.Contains("--stereo") ? 3840 : 1920, Height = 1200, Hz = 120, Yaw = 90, HeadLocked = true });
         if (Option("--window") is { } title) ws.Screens = [new ScreenConfig { Source = ScreenSource.Window, SourceName = title }];
-        if (Option("--bridge") is { } code) { config.Bridge.UseRemote = true; config.Bridge.Code = code; config.Bridge.BitrateMbps = int.Parse(Option("--mbps") ?? "120"); }
+        if (Option("--bridge") is { } code) { config.Bridge.UseRemote = true; config.Bridge.Select(BridgeCode.Parse(code)!.ToPeer()); config.Bridge.BitrateMbps = int.Parse(Option("--mbps") ?? "120"); }
         if (args.Contains("--stereo")) ws.Stereo = StereoMode.SideBySide;
         using var session = new Session(config);
         try
         {
+            if (Option("--find") is { } name) await FindAsync(session, name, folder);
+            if (args.Contains("--only-find")) { await WatchAsync(session, "ищущий", 9); return 0; }
             await session.StartAsync(preview: !config.Bridge.UseRemote);
             if (args.Contains("--text")) ShowText(VirtualDisplayDriver.DisplayOf(ws.VirtualScreens.First(), Session.Displays())!);
             if (args.Contains("--animate")) Animate(Session.Displays().First(d => d.IsVirtual));
@@ -112,6 +116,7 @@ public static class Diagnostics
                 if (config.Bridge.UseRemote || args.Contains("--change")) await session.TickAsync();
                 Log.Info($"Проверка {i + 1} с: {session.Engine?.Stats}");
             }
+            if (Option("--shared") is { } shared) { await SharedAsync(session, shared); return 0; }
             if (args.Contains("--change")) await CheckChangeAsync(session);
             if (args.Contains("--gaze")) await CheckGazeAsync(session);
             if (args.Contains("--hint")) { session.Engine!.ShowHint(UI.HintImage.Draw("Курсор ведёт взгляд\nL+ левая · L− правая · R+ зажать · R− палец"), 10); await Task.Delay(300); }
@@ -244,7 +249,10 @@ public static class Diagnostics
         using var glasses = new FakeGlasses(args.Contains("--still"));
         string primary = Session.Displays().First(d => d.Primary).DeviceName;
         var display = new DisplayInfo(primary, "Поддельные очки", "", 0, 0, size[0], size[1], 120, false, false, 1);
-        using var host = new BridgeHost(new BridgeConfig { Port = 47811, ShareSecret = Option("--secret") ?? "" }, () => glasses, () => display, windowed: true);
+        var bridge = new BridgeConfig { Port = 47811, ShareSecret = Option("--secret") ?? "", Name = Option("--name") ?? "Проверка" };
+        bridge.Normalize();
+        using var host = new BridgeHost(bridge, new CheckOwner(folder, args.Contains("--refuse")), () => glasses, () => display, windowed: true);
+        using var network = new Discovery(() => new BridgeBeacon(BridgeBeacon.AppName, BridgeConfig.Protocol, bridge.Id, BridgeHost.DisplayName(bridge), Updater.Current.ToString(3), host.Port, true, host.Client is not null, true, false));
         if (args.Contains("--unblock")) { Firewall.Unblock(); host.CheckFirewall(); }
         await File.WriteAllTextAsync(Path.Combine(folder, "code.txt"), host.Code);
         var report = new StringBuilder();
@@ -264,7 +272,63 @@ public static class Diagnostics
             catch (Exception e) when (e is TimeoutException or OperationCanceledException) { report.AppendLine($"снимок: {e.Message}"); }
         }
         await File.WriteAllTextAsync(Path.Combine(folder, "report.txt"), report.ToString());
+        Firewall.Remove();
         return 0;
+    }
+
+    /// <summary>Отвечает на просьбы вместо человека и записывает цифры, чтобы их можно было сравнить с другой стороной.</summary>
+    private sealed class CheckOwner(string folder, bool refuse) : IBridgeOwner
+    {
+        public async Task<bool> ConfirmAsync(PairRequest request, CancellationToken cancel)
+        {
+            await File.WriteAllTextAsync(Path.Combine(folder, "digits.txt"), request.Digits, cancel);
+            return !refuse;
+        }
+        public Task<bool> GiveGlassesAsync(bool insist) => Task.FromResult(true);
+        public void SettingsChanged() { }
+    }
+
+    /// <summary>--shared ИМЯ: программа, у которой просят очки, пока она сама ими занята. Через три секунды после передачи забирает их обратно.</summary>
+    private static async Task SharedAsync(Session session, string name)
+    {
+        session.Config.Bridge.Name = name;
+        session.Confirm = (_, _) => Task.FromResult(true);
+        await session.StartNetworkAsync();
+        Log.Info($"Проверка: отдающий готов, вывод идёт {session.Active}.");
+        for (int i = 0; i < 150 && session.Host!.Client is null; i++) await Task.Delay(100);
+        Log.Info($"Проверка: очки просит {session.Host!.Client}, вывод идёт {session.Active}.");
+        await Task.Delay(3000);
+        session.Host.Release();
+        await WatchAsync(session, "отдающий", 9);
+    }
+
+    private static async Task WatchAsync(Session session, string who, int seconds)
+    {
+        for (int i = 0; i < seconds; i++)
+        {
+            await session.TickAsync();
+            Log.Info($"Проверка, {who}: связь {session.Bridge is not null}, клиент {session.Host?.Client ?? "нет"}. {session.BridgeError}");
+            await Task.Delay(1000);
+        }
+    }
+
+    /// <summary>--find ИМЯ: ждёт компьютер в списке, знакомится и подключается, как по кнопке. Потом то же второй раз — уже без вопроса.</summary>
+    private static async Task FindAsync(Session session, string name, string folder)
+    {
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        await session.StartNetworkAsync();
+        Log.Info($"Проверка: сеть готова за {clock.ElapsedMilliseconds} мс.");
+        BridgeDevice? device = null;
+        while ((device = session.Network!.Devices.FirstOrDefault(d => d.Name == name)) is null && clock.Elapsed < TimeSpan.FromSeconds(12)) await Task.Delay(50);
+        if (device is null) throw new InvalidOperationException("Компьютер в сети не найден.");
+        Log.Info($"Проверка: найден за {clock.ElapsedMilliseconds} мс, адресов {device.Addresses.Count}, порт {device.Port}, ноутбук {device.Laptop}, очки {device.Glasses}.");
+        int asked = 0;
+        for (int i = 0; i < 2; i++)
+        {
+            clock.Restart();
+            await session.ConnectToAsync(device, digits => { asked++; File.WriteAllText(Path.Combine(folder, "digits.txt"), digits); }, CancellationToken.None);
+            Log.Info($"Проверка: подключение {i + 1} за {clock.ElapsedMilliseconds} мс, вопросов {asked}, связь {session.Bridge is { Closed: false }}.");
+        }
     }
 
     /// <summary>--check-send папка: доходит ли длинная ссылка до программы, запущенной через рабочий стол, и лишена ли та прав администратора. Браузер не открывается.</summary>

@@ -191,6 +191,7 @@ public sealed class AppConfig
         var c = new AppConfig();
         c.Workspaces.Add(new Workspace { Name = "Основное", Screens = Layouts.Build("three", 0) });
         c.Hotkeys = DefaultHotkeys();
+        c.Bridge.Normalize();
         return c;
     }
 
@@ -229,10 +230,7 @@ public sealed class AppConfig
         Gaze ??= new();
         Gaze.Smoothing = Clamp(Gaze.Smoothing, 0, 100, 50);
         Bridge ??= new();
-        Bridge.Code ??= "";
-        Bridge.BitrateMbps = Math.Clamp(Bridge.BitrateMbps, 20, 400);
-        if (Bridge.Port is < 1024 or > 65535) Bridge.Port = BridgeConfig.DefaultPort;
-        if (!BridgeCode.IsSecret(Bridge.ShareSecret ?? "")) Bridge.ShareSecret = "";
+        Bridge.Normalize();
         Hotkeys ??= [];
         foreach (var d in DefaultHotkeys())
             if (Hotkeys.All(h => h.Action != d.Action)) Hotkeys.Add(d);

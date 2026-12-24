@@ -19,7 +19,7 @@ public sealed class MainWindow : Window
     private readonly Session _session;
     private readonly ContentControl _page = new();
     private readonly TextBlock _status = Ui.Label("", 13), _stats = Ui.Label("", 12, color: Ui.Muted);
-    private readonly Button _start, _preview, _stop, _apply, _update;
+    private readonly Button _start, _preview, _stop, _apply, _update, _take;
     private readonly ListBox _nav = new() { BorderThickness = new Thickness(0), Background = System.Windows.Media.Brushes.Transparent };
     private readonly SpaceMap _map = new() { Height = 300, Margin = new Thickness(0, 0, 0, 12) };
     private readonly DispatcherTimer _second = new() { Interval = TimeSpan.FromSeconds(1) }, _fast = new() { Interval = TimeSpan.FromMilliseconds(50) };
@@ -28,6 +28,9 @@ public sealed class MainWindow : Window
     private Hotkeys? _hotkeys;
     private ScreenConfig? _selected;
     private TextBlock? _report, _bridgeStatus;
+    private StackPanel? _devices;
+    private string _devicesShown = "", _bridgeButtons = "";
+    private BridgeDevice? _offered;
     private bool _busy, _closing, _glassesSeen, _saveNeeded;
     private int _fastTicks;
     private UpdateManifest? _newVersion;
@@ -35,8 +38,12 @@ public sealed class MainWindow : Window
 
     private Workspace Ws => _session.Workspace;
 
-    public MainWindow(Session session)
+    private readonly bool _shots;
+
+    /// <param name="shots">Окно только для снимков: сеть запускают они сами.</param>
+    public MainWindow(Session session, bool shots = false)
     {
+        _shots = shots;
         _session = session;
         Title = "BeastSpace — мониторы для VITURE Beast";
         Width = 1180;
@@ -54,7 +61,9 @@ public sealed class MainWindow : Window
         _apply.Visibility = Visibility.Collapsed;
         _update = Ui.Button("", () => Run(InstallUpdateAsync), true);
         _update.Visibility = Visibility.Collapsed;
-        var buttons = Ui.Wrap(_start, _preview, _stop, Ui.Button("Центр", () => _session.Engine?.Recenter()), Ui.Button("Отправить логи", SendLogs), _apply, _update);
+        _take = Ui.Button("", () => { if (_offered is { } d) ConnectTo(d); }, true);
+        _take.Visibility = Visibility.Collapsed;
+        var buttons = Ui.Wrap(_take, _start, _preview, _stop, Ui.Button("Центр", () => _session.Engine?.Recenter()), Ui.Button("Отправить логи", SendLogs), _apply, _update);
         var info = new StackPanel { Margin = new Thickness(0, 6, 0, 0) };
         info.Children.Add(_status);
         info.Children.Add(_stats);
@@ -83,6 +92,8 @@ public sealed class MainWindow : Window
         _session.Gaze.Hint += text => { if (_session.Engine is { } e) e.ShowHint(HintImage.Draw(text), 3.5); };
         _session.Gaze.Placed += s => { _selected = s; SceneMoved(); if (_nav.SelectedIndex == 0) ShowPage(); };
         _session.Changed += () => Dispatcher.BeginInvoke(Refresh);
+        _session.SettingsChanged += () => _saveNeeded = true;
+        _session.Confirm = (request, cancel) => Dispatcher.InvokeAsync(() => PairWindow.AskAsync(this, request, cancel)).Task.Unwrap();
         _session.GlassesReported += (id, value) => Dispatcher.BeginInvoke(() => { if (_glassesRows.TryGetValue(id, out var row)) row.Show(value); });
         _second.Tick += async (_, _) => { if (_busy) return; await _session.TickAsync(); Refresh(); if (_saveNeeded) Save(); if (_session.Config.CheckUpdates && DateTime.UtcNow > _nextUpdateCheck) await CheckUpdatesAsync(); };
         _fast.Tick += (_, _) => FastTick();
@@ -97,8 +108,7 @@ public sealed class MainWindow : Window
         RegisterHotkeys();
         _second.Start();
         _fast.Start();
-        // Раздача пережила перезапуск: ноутбук достаточно включить.
-        if (_session.Config.Bridge.Share) Run(() => ShareAsync(true));
+        if (!_shots) StartNetwork();
     }
 
     protected override async void OnClosing(CancelEventArgs e)
@@ -123,6 +133,7 @@ public sealed class MainWindow : Window
     {
         _glassesRows.Clear();
         _report = _bridgeStatus = null;
+        _devices = null;
         if (_map.Parent is Panel p) p.Children.Remove(_map);
         if (_nav.SelectedIndex >= 0) _page.Content = _pages[_nav.SelectedIndex].Build();
     }
@@ -133,22 +144,35 @@ public sealed class MainWindow : Window
         _second.Stop();
         _closing = true;
         Directory.CreateDirectory(folder);
+        // Список компьютеров наполняется сам, если рядом запущена проверка --check-host.
+        await _session.StartNetworkAsync();
+        await Task.Delay(3500);
         for (int i = 0; i < _pages.Length; i++)
         {
             _nav.SelectedIndex = i;
             await Task.Delay(300);
-            var root = (FrameworkElement)Content;
-            var bitmap = new System.Windows.Media.Imaging.RenderTargetBitmap((int)ActualWidth, (int)ActualHeight, 96, 96, System.Windows.Media.PixelFormats.Pbgra32);
+            Shot(this, $"{i + 1}.png");
+        }
+        var pair = PairWindow.ShowWaiting(this, "Ноутбук", "123 456", () => { });
+        await Task.Delay(300);
+        Shot(pair, "pair.png");
+        pair.Close();
+        _session.Dispose();
+
+        void Shot(Window window, string name)
+        {
+            var root = (FrameworkElement)window.Content;
+            var bitmap = new System.Windows.Media.Imaging.RenderTargetBitmap((int)window.ActualWidth, (int)window.ActualHeight, 96, 96, System.Windows.Media.PixelFormats.Pbgra32);
             var visual = new System.Windows.Media.DrawingVisual();
             using (var dc = visual.RenderOpen())
             {
-                dc.DrawRectangle(Ui.Back, null, new Rect(0, 0, ActualWidth, ActualHeight));
+                dc.DrawRectangle(Ui.Back, null, new Rect(0, 0, window.ActualWidth, window.ActualHeight));
                 dc.DrawRectangle(new System.Windows.Media.VisualBrush(root) { Stretch = System.Windows.Media.Stretch.None, AlignmentX = System.Windows.Media.AlignmentX.Left, AlignmentY = System.Windows.Media.AlignmentY.Top }, null, new Rect(0, 0, root.ActualWidth, root.ActualHeight));
             }
             bitmap.Render(visual);
             var encoder = new System.Windows.Media.Imaging.PngBitmapEncoder();
             encoder.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(bitmap));
-            using var file = File.Create(Path.Combine(folder, $"{i + 1}.png"));
+            using var file = File.Create(Path.Combine(folder, name));
             encoder.Save(file);
         }
     }
@@ -236,7 +260,10 @@ public sealed class MainWindow : Window
         if (!_session.Active) _apply.Visibility = Visibility.Collapsed;
         bool glasses = _session.Glasses is not null;
         if (glasses != _glassesSeen) { _glassesSeen = glasses; if (_nav.SelectedIndex == 3) ShowPage(); }
+        // Кто-то взял или вернул очки, появилась помеха: на странице другие кнопки.
+        if (_bridgeStatus is not null && BridgeButtons() != _bridgeButtons) ShowPage();
         if (_bridgeStatus is not null) _bridgeStatus.Text = BridgeStatus();
+        RefreshDevices();
         if (_report is not null) _report.Text = Diagnostics.Report(_session);
     }
 
@@ -718,63 +745,161 @@ public sealed class MainWindow : Window
 
     private string BridgeStatus()
     {
-        if (_session.Host is { } h) return h.Status + (h.Client is null && h.Obstacle.Length > 0 ? $". {h.Obstacle}" : "") + (h.Viewer?.Stats is { } v ? $" · показ {v.Fps:F0} кадр/с, приходит {v.DecodedFps:F0}" : "");
-        if (!_session.Config.Bridge.UseRemote) return "Мост выключен, очки подключаются к этому компьютеру.";
+        var c = _session.Config.Bridge;
+        if (_session.Host is { Client: not null } h) return $"Очками этого компьютера пользуется «{h.ClientName}»{(h.Viewer?.Stats is { } v ? $" · показ {v.Fps:F0} кадр/с, приходит {v.DecodedFps:F0}" : "")}. Не закрывайте программу и не давайте компьютеру уснуть.";
+        if (!c.UseRemote) return _session.Glasses is null ? "Очков здесь нет. Выберите в списке компьютер, к которому они подключены." : "Очки подключены к этому компьютеру. Чтобы работать с ними на другом, выберите этот компьютер в списке там.";
         if (_session.Bridge is not { } b) return _session.BridgeError.Length > 0 ? _session.BridgeError : "Подключаюсь…";
         string display = b.Display is { } d ? $"дисплей {d.Width}×{d.Height} · {d.Hz} Гц" : "дисплей очков там не найден";
-        return $"Связь с {b.Remote}: {(b.Glasses is null ? "очки там не подключены" : "очки на связи")}, {display}{(b.State is { Error.Length: > 0 } s ? $". Ошибка: {s.Error}" : "")}";
+        return $"Подключено к «{PeerTitle(c.Current)}»: {(b.Glasses is null ? "очки туда не подключены" : _session.Active ? "очки на связи" : "очки на связи, нажмите «▶ В очки»")}, {display}{(b.State is { Error.Length: > 0 } s ? $". Ошибка: {s.Error}" : "")}";
     }
 
-    /// <summary>Включает раздачу и, если Windows запретила программе принимать подключения, предлагает снять запрет.</summary>
-    private async Task ShareAsync(bool share)
+    private string BridgeButtons() => $"{_session.Host is null}|{_session.Host?.Client is null}|{_session.Host?.Obstacle}|{string.Join(',', _session.Config.Bridge.Trusted.Select(p => p.Id))}";
+
+    private static string PeerTitle(BridgePeer? p) => p is null ? "" : p.Name.Length > 0 ? p.Name : p.Address;
+
+    /// <summary>Поиск компьютеров идёт сам по себе и не мешает работать с окном.</summary>
+    private async void StartNetwork()
     {
-        await _session.ShareAsync(share);
-        if (_session.Host is not { } host || !await Task.Run(() => Firewall.IsBlocked)) return;
-        if (MessageBox.Show(this, "Брандмауэр Windows запрещает BeastSpace принимать подключения, поэтому другой компьютер не сможет подключиться к очкам.\n\nСнять запрет? Подключаться смогут только компьютеры из вашей сети и только пока включена раздача.",
-            Title, MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes) return;
-        await Task.Run(() => { Firewall.Unblock(); host.CheckFirewall(); });
+        try
+        {
+            await _session.StartNetworkAsync();
+            var c = _session.Config.Bridge;
+            if (c.FirewallAsked || _session.Host is null || !await Task.Run(() => Firewall.IsBlocked)) return;
+            c.FirewallAsked = _saveNeeded = true;
+            if (MessageBox.Show(this, "Брандмауэр Windows запрещает BeastSpace принимать подключения, поэтому другие компьютеры не смогут взять очки, подключённые сюда.\n\nСнять запрет? Подключаться смогут только компьютеры из вашей сети и только пока программа работает.",
+                Title, MessageBoxButton.YesNo, MessageBoxImage.Question) == MessageBoxResult.Yes) await UnblockAsync();
+        }
+        catch (Exception e) { Log.Error("Поиск компьютеров", e); }
+    }
+
+    private async Task UnblockAsync()
+    {
+        await Task.Run(() => { Firewall.Unblock(); _session.Host?.CheckFirewall(); });
+        Refresh();
+    }
+
+    private void Switch(Func<Task> action) => Run(async () => { try { await action(); } finally { _saveNeeded = true; if (_nav.SelectedIndex == BridgeIndex) ShowPage(); } });
+    private int BridgeIndex => Array.FindIndex(_pages, p => p.Title == "Мост");
+
+    private void ConnectTo(BridgeDevice device) => Switch(async () =>
+    {
+        using var cancel = new CancellationTokenSource();
+        Window? waiting = null;
+        bool done = false;
+        try
+        {
+            await _session.ConnectToAsync(device, digits => Dispatcher.Invoke(() => waiting = PairWindow.ShowWaiting(this, device.Name, digits, () => { if (!done) cancel.Cancel(); })), cancel.Token);
+        }
+        // Пользователь сам закрыл окно с цифрами: сообщать не о чем.
+        catch (Exception e) when (cancel.IsCancellationRequested && BridgeConnection.IsLinkError(e)) { }
+        finally { done = true; waiting?.Close(); }
+    });
+
+    /// <summary>Обновляет список, только когда в нём что-то изменилось: иначе кнопка пропадала бы из-под курсора.</summary>
+    private void RefreshDevices()
+    {
+        var c = _session.Config.Bridge;
+        var devices = _session.Network?.Devices ?? [];
+        // Очков здесь нет, а у кого-то в сети они свободны: предлагаем сразу, без похода в настройки.
+        _offered = c.UseRemote || _session.Glasses is not null || _session.Host?.Client is not null ? null : devices.FirstOrDefault(d => d is { Glasses: true, Busy: false, Protocol: BridgeConfig.Protocol });
+        _take.Visibility = _offered is null ? Visibility.Collapsed : Visibility.Visible;
+        _take.Content = $"Взять очки с «{_offered?.Name}»";
+        _take.IsEnabled = !_busy;
+
+        if (_devices is null) return;
+        string? current = c.UseRemote ? c.Current?.Id : null;
+        string shown = $"{current}|{_session.Bridge is null}|{_busy}|{_session.Host?.Client}|{_session.Host?.Obstacle}|{string.Join('\n', devices.Select(d => d.Key))}";
+        if (shown == _devicesShown && _devices.Children.Count > 0) return;
+        _devicesShown = shown;
+        _devices.Children.Clear();
+        foreach (var d in devices) _devices.Children.Add(DeviceRow(d.Name, DeviceState(d), d.Id == current, d.Protocol == BridgeConfig.Protocol ? () => ConnectTo(d) : null));
+        // Выбранный компьютер может быть выключен или не виден: отключиться от него всё равно надо уметь.
+        if (c.UseRemote && c.Current is { } peer && devices.All(d => d.Id != peer.Id)) _devices.Children.Add(DeviceRow(PeerTitle(peer), $"{peer.Address} · {(_session.Bridge is null ? "сейчас не отвечает" : "на связи")}", true, null));
+        if (_devices.Children.Count == 0) _devices.Children.Add(Ui.Label("Пока никого. Запустите BeastSpace на другом компьютере в этой же сети: он появится здесь сам через несколько секунд.", 13, color: Ui.Muted));
+    }
+
+    private static string DeviceState(BridgeDevice d) => string.Join(" · ", new[]
+    {
+        d.Laptop ? "ноутбук" : "компьютер",
+        !d.Glasses ? "очки не подключены" : d.Busy ? "очки подключены, сейчас заняты" : "очки подключены, свободны",
+        d.Addresses.FirstOrDefault() ?? "",
+        d.Protocol == BridgeConfig.Protocol ? $"версия {d.Version}" : $"версия {d.Version} не подходит, обновите BeastSpace на обоих",
+    }.Where(t => t.Length > 0));
+
+    private Border DeviceRow(string name, string state, bool current, Action? connect)
+    {
+        var button = current ? Ui.Button("Отключиться", () => Switch(() => _session.UseRemoteAsync(false))) : Ui.Button("Подключиться", () => connect?.Invoke(), true);
+        button.IsEnabled = !_busy && (current || connect is not null);
+        button.Margin = new Thickness(12, 0, 0, 0);
+        button.VerticalAlignment = VerticalAlignment.Center;
+        var row = new DockPanel();
+        DockPanel.SetDock(button, Dock.Right);
+        row.Children.Add(button);
+        row.Children.Add(new StackPanel { Children = { Ui.Label(name, 15, true), Ui.Label(state, 12, color: Ui.Muted) } });
+        return new Border { Background = Ui.Back, BorderBrush = current ? Ui.Accent : Ui.Line, BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(8), Padding = new Thickness(12, 9, 12, 9), Margin = new Thickness(0, 0, 0, 8), Child = row };
     }
 
     private UIElement BridgePage()
     {
         var c = _session.Config.Bridge;
         var page = new StackPanel();
+        _bridgeButtons = BridgeButtons();
         _bridgeStatus = Ui.Label(BridgeStatus());
-        page.Children.Add(Ui.Section("Состояние", _bridgeStatus));
+        var state = new List<UIElement> { _bridgeStatus };
+        if (_session.Host is { Client: not null }) state.Add(Ui.Wrap(Ui.Button("Забрать очки", () => Switch(() => { _session.Host?.Release(); return Task.CompletedTask; }))));
+        page.Children.Add(Ui.Section("Состояние", [.. state]));
 
-        void Switch(Func<Task> action) => Run(async () => { try { await action(); } finally { _saveNeeded = true; ShowPage(); } });
-        var code = new TextBox { Text = c.Code, MinHeight = 32, VerticalContentAlignment = VerticalAlignment.Center };
-        var connect = c.UseRemote
-            ? Ui.Button("Отключиться", () => Switch(() => _session.UseRemoteAsync(false)))
-            : Ui.Button("Подключиться", () =>
-            {
-                if (BridgeCode.Parse(code.Text) is not { } parsed) { MessageBox.Show(this, "Код выглядит так: 192.168.1.20/ABCD-EFGH-JKMN-PQRS. Скопируйте его целиком.", Title); return; }
-                c.Code = parsed.ToString();
-                Switch(() => _session.UseRemoteAsync(true));
-            }, true);
-        code.IsEnabled = !c.UseRemote;
-        page.Children.Add(Ui.Section("Очки подключены к другому компьютеру",
-            Ui.Label("Мониторы и программы работают здесь, а очки воткнуты, например, в ноутбук в той же сети. Запустите там BeastSpace, включите раздачу и введите сюда код.", 12, color: Ui.Muted),
-            Ui.Row("Код моста", code),
+        _devices = new StackPanel();
+        page.Children.Add(Ui.Section("Компьютеры в сети",
+            Ui.Label("Все, где сейчас запущен BeastSpace. Очки могут быть подключены к одному компьютеру, а мониторы и программы — работать на другом: выберите здесь тот, где очки.", 12, color: Ui.Muted),
+            new Border { Height = 10 }, _devices,
+            Ui.Wrap(Ui.Button("Искать ещё раз", () => _session.Network?.Search())),
             new NumberRow("Качество, Мбит/с", 20, 400, 10, c.BitrateMbps, "", v => { c.BitrateMbps = (int)v; _saveNeeded = true; }),
-            Ui.Label("Для провода 120–250, для Wi-Fi 50–100. Действует со следующего подключения.", 12, color: Ui.Muted),
-            Ui.Wrap(connect)));
+            Ui.Label("Для провода 120–250, для Wi-Fi 50–100. Действует со следующего подключения.", 12, color: Ui.Muted)));
+        if (_session.Network is { Devices.Count: 0 } network) network.Search();
 
-        var share = new List<UIElement> { Ui.Label("Для компьютера, в который воткнуты очки. Датчики и картинка пойдут на другой компьютер.", 12, color: Ui.Muted),
-            Ui.Check("Раздавать очки другому компьютеру", _session.Host is not null, v => Switch(() => ShareAsync(v))) };
+        var own = new List<UIElement>
+        {
+            Ui.Check("Показывать этот компьютер другим и принимать от них просьбы", c.Visible, v => Switch(() => _session.SetVisibleAsync(v))),
+            Ui.Row("Имя в сети", Ui.Input(BridgeHost.DisplayName(c), v =>
+            {
+                string name = BridgeBeacon.CleanName(v);
+                c.Name = name == Environment.MachineName ? "" : name;
+                _saveNeeded = true;
+                _session.Network?.Announce();
+            })),
+            Ui.Label("Незнакомый компьютер получит очки, только если вы разрешите это здесь. Соединение зашифровано и работает только внутри вашей сети.", 12, color: Ui.Muted),
+        };
+        if (_session.Host is { Obstacle.Length: > 0 } blocked)
+        {
+            own.Add(Ui.Label(blocked.Obstacle, 13, color: Ui.Warn));
+            own.Add(Ui.Wrap(Ui.Button("Снять запрет", () => Switch(UnblockAsync))));
+        }
+        foreach (var peer in c.Trusted)
+        {
+            var forget = Ui.Button("Забыть", () => { c.Trusted = [.. c.Trusted.Where(p => p != peer)]; _saveNeeded = true; ShowPage(); });
+            forget.HorizontalAlignment = HorizontalAlignment.Left;
+            own.Add(Ui.Row($"Разрешено: {PeerTitle(peer)}", forget));
+        }
+        page.Children.Add(Ui.Section("Этот компьютер", [.. own]));
+
+        var code = new TextBox { MinHeight = 32, VerticalContentAlignment = VerticalAlignment.Center };
+        var manual = new StackPanel { Margin = new Thickness(0, 10, 0, 0) };
+        manual.Children.Add(Ui.Label("Если роутер не даёт компьютерам видеть друг друга, введите код со страницы «Мост» того компьютера, где очки.", 12, color: Ui.Muted));
+        manual.Children.Add(Ui.Row("Код того компьютера", code));
+        manual.Children.Add(Ui.Wrap(Ui.Button("Подключиться по коду", () =>
+        {
+            if (BridgeCode.Parse(code.Text) is not { } parsed) { MessageBox.Show(this, "Код выглядит так: 192.168.1.20/ABCD-EFGH-JKMN-PQRS. Скопируйте его целиком.", Title); return; }
+            Switch(() => _session.ConnectToAsync(parsed));
+        })));
         if (_session.Host is { } host)
         {
             string text = host.Code;
-            share.Add(Ui.Row("Код для другого компьютера", new TextBox { Text = text, IsReadOnly = true, MinHeight = 32, FontSize = 16, VerticalContentAlignment = VerticalAlignment.Center }));
-            share.Add(Ui.Wrap(Ui.Button("Скопировать", () => Clipboard.SetText(text)), Ui.Button("Новый код", () => Switch(async () =>
-            {
-                await _session.ShareAsync(false);
-                c.ShareSecret = "";
-                await ShareAsync(true);
-            }))));
-            share.Add(Ui.Label("Кто знает код и находится в вашей сети, может показывать картинку в очках и менять их настройки. Соединение зашифровано. Не закрывайте программу и не давайте компьютеру уснуть.", 12, color: Ui.Muted));
+            manual.Children.Add(Ui.Row("Код этого компьютера", new TextBox { Text = text, IsReadOnly = true, MinHeight = 32, FontSize = 16, VerticalContentAlignment = VerticalAlignment.Center }));
+            manual.Children.Add(Ui.Wrap(Ui.Button("Скопировать", () => Clipboard.SetText(text)), Ui.Button("Новый код", () => { c.ShareSecret = BridgeCode.NewSecret(); _saveNeeded = true; ShowPage(); })));
         }
-        page.Children.Add(Ui.Section("Отдать очки этого компьютера", [.. share]));
+        page.Children.Add(Ui.Section("Нужного компьютера нет в списке?", new Expander { Header = Ui.Label("Подключиться по коду"), Content = manual }));
+        Dispatcher.BeginInvoke(RefreshDevices);
         return page;
     }
 

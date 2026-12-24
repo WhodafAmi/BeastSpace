@@ -9,21 +9,37 @@ public static class Firewall
     private const string RuleName = "BeastSpace: мост";
     private const int Inbound = 1, Block = 0;
 
+    private static readonly Lock Gate = new();
+    private static bool _allowed;
+
     /// <summary>
-    /// Разрешает входящие на порт только из своей сети. Вызывать до открытия порта: иначе Windows покажет свой вопрос
-    /// и сама создаст для программы запрещающее правило, а запрет сильнее любого разрешения.
+    /// Разрешает входящие только этой программе и только из своей сети: TCP для моста, UDP для списка компьютеров.
+    /// Вызывать до открытия портов: иначе Windows покажет свой вопрос и сама создаст для программы запрещающее правило,
+    /// а запрет сильнее любого разрешения.
     /// </summary>
-    public static void Allow(int port)
+    public static void Allow()
     {
-        if (!VirtualDisplayDriver.IsAdministrator) { Log.Warn("Брандмауэр: нет прав администратора, правило для моста не добавлено."); return; }
-        Netsh($"delete rule name=\"{RuleName}\"");
-        if (Netsh($"add rule name=\"{RuleName}\" dir=in action=allow protocol=TCP localport={port} remoteip=localsubnet program=\"{Environment.ProcessPath}\"") is var code and not 0)
-            Log.Warn($"Правило брандмауэра не добавлено: код {code}.");
+        lock (Gate)
+        {
+            if (_allowed) return;
+            _allowed = true;
+            if (!VirtualDisplayDriver.IsAdministrator) { Log.Warn("Брандмауэр: нет прав администратора, правила для моста не добавлены."); return; }
+            Netsh($"delete rule name=\"{RuleName}\"");
+            foreach (string protocol in new[] { "TCP", "UDP" })
+                if (Netsh($"add rule name=\"{RuleName}\" dir=in action=allow protocol={protocol} remoteip=localsubnet program=\"{Environment.ProcessPath}\"") is var code and not 0)
+                    Log.Warn($"Правило брандмауэра {protocol} не добавлено: код {code}.");
+        }
     }
 
+    /// <summary>Убирает разрешения при выходе из программы.</summary>
     public static void Remove()
     {
-        if (VirtualDisplayDriver.IsAdministrator) Netsh($"delete rule name=\"{RuleName}\"");
+        lock (Gate)
+        {
+            if (!_allowed) return;
+            _allowed = false;
+            if (VirtualDisplayDriver.IsAdministrator) Netsh($"delete rule name=\"{RuleName}\"");
+        }
     }
 
     /// <summary>Есть ли включённые правила, которые запрещают входящие именно этой программе в текущих сетях.</summary>
