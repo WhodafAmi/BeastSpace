@@ -1,0 +1,92 @@
+using System.Numerics;
+using System.Runtime.InteropServices;
+
+namespace BeastSpace.Core;
+
+[StructLayout(LayoutKind.Sequential)]
+public readonly record struct ScreenVertex(Vector3 Position, Vector2 Uv);
+
+/// <summary>Геометрия экранов и камеры. Правая система: X вправо, Y вверх, взгляд вдоль −Z, единицы — метры.</summary>
+public static class ScreenGeometry
+{
+    public const int Columns = 64;
+
+    /// <summary>Полоса треугольников панели в её собственных координатах, центр в нуле, лицом к +Z.</summary>
+    public static ScreenVertex[] BuildMesh(ScreenConfig s)
+    {
+        float w = (float)s.WidthMeters, h = (float)s.HeightMeters;
+        float curve = (float)Math.Clamp(s.Curvature / 100, 0, 1);
+        var v = new ScreenVertex[(Columns + 1) * 2];
+        for (int i = 0; i <= Columns; i++)
+        {
+            float u = i / (float)Columns;
+            float arc = (u - 0.5f) * w, x = arc, z = 0;
+            if (curve > 0.001f)
+            {
+                float r = MathF.Max((float)s.Distance / curve, w / (2 * MathF.PI));
+                x = r * MathF.Sin(arc / r);
+                z = r * (1 - MathF.Cos(arc / r));
+            }
+            v[i * 2] = new(new Vector3(x, h / 2, z), new Vector2(u, 0));
+            v[i * 2 + 1] = new(new Vector3(x, -h / 2, z), new Vector2(u, 1));
+        }
+        return v;
+    }
+
+    public static Matrix4x4 World(ScreenConfig s) =>
+        Matrix4x4.CreateFromYawPitchRoll(-Rad(s.TiltY), Rad(s.TiltX), -Rad(s.Roll))
+        * Matrix4x4.CreateTranslation(0, 0, -(float)s.Distance)
+        * Matrix4x4.CreateFromYawPitchRoll(-Rad(s.Yaw), Rad(s.Pitch), 0);
+
+    /// <summary>Вид для глаза, смещённого по горизонтали на eyeOffset метров.</summary>
+    public static Matrix4x4 View(Quaternion head, float eyeOffset) =>
+        Matrix4x4.CreateFromQuaternion(Quaternion.Conjugate(head)) * Matrix4x4.CreateTranslation(-eyeOffset, 0, 0);
+
+    /// <summary>Горизонтальный тангенс половины поля зрения из паспортной диагонали панели 16:10.</summary>
+    public static float TanHalfHorizontal(double fovDiagonal) =>
+        (float)(Math.Tan(fovDiagonal * Math.PI / 360) * 16 / Math.Sqrt(16 * 16 + 10 * 10));
+
+    public static Matrix4x4 Projection(double fovDiagonal, double zoomPercent, float eyeWidth, float eyeHeight, double offsetXDeg = 0, double offsetYDeg = 0)
+    {
+        const float near = 0.05f, far = 100f;
+        float tx = TanHalfHorizontal(fovDiagonal) / (float)(zoomPercent / 100);
+        float ty = tx * eyeHeight / eyeWidth;
+        float ox = MathF.Tan(Rad(offsetXDeg)), oy = MathF.Tan(Rad(offsetYDeg));
+        return Matrix4x4.CreatePerspectiveOffCenter((-tx - ox) * near, (tx - ox) * near, (-ty - oy) * near, (ty - oy) * near, near, far);
+    }
+
+    /// <summary>Пересечение взгляда с экраном: координаты 0..1 или null.</summary>
+    public static Vector2? HitTest(ScreenConfig s, Quaternion head)
+    {
+        Matrix4x4.Invert(World(s), out var inv);
+        var origin = Vector3.Transform(Vector3.Zero, inv);
+        var dir = Vector3.TransformNormal(Vector3.Transform(-Vector3.UnitZ, head), inv);
+        float w = (float)s.WidthMeters, h = (float)s.HeightMeters;
+        float curve = (float)Math.Clamp(s.Curvature / 100, 0, 1);
+        float t, arc;
+        if (curve > 0.001f)
+        {
+            float r = MathF.Max((float)s.Distance / curve, w / (2 * MathF.PI));
+            // Цилиндр x² + (z − r)² = r², ось вертикальна.
+            float ox = origin.X, oz = origin.Z - r;
+            float a = dir.X * dir.X + dir.Z * dir.Z, b = ox * dir.X + oz * dir.Z, c = ox * ox + oz * oz - r * r;
+            float d = b * b - a * c;
+            if (a < 1e-9f || d < 0) return null;
+            t = (-b + MathF.Sqrt(d)) / a;
+            var p = origin + dir * t;
+            arc = MathF.Atan2(p.X, r - p.Z) * r;
+        }
+        else
+        {
+            if (MathF.Abs(dir.Z) < 1e-6f) return null;
+            t = -origin.Z / dir.Z;
+            arc = origin.X + dir.X * t;
+        }
+        if (t <= 0) return null;
+        float y = origin.Y + dir.Y * t;
+        var uv = new Vector2(arc / w + 0.5f, 0.5f - y / h);
+        return uv.X is >= 0 and <= 1 && uv.Y is >= 0 and <= 1 ? uv : null;
+    }
+
+    private static float Rad(double deg) => (float)(deg * Math.PI / 180);
+}

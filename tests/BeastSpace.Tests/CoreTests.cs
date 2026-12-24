@@ -1,0 +1,341 @@
+using System.Buffers.Binary;
+using System.Numerics;
+using System.Xml.Linq;
+using BeastSpace.Core;
+using Xunit;
+
+namespace BeastSpace.Tests;
+
+public class ProtocolTests
+{
+    [Fact]
+    public void Commands_match_frames_captured_from_real_glasses()
+    {
+        // Эталон из открытых захватов: включение потока «поза, 120 Гц» и чтение яркости.
+        Assert.Equal("1000010302000300" + "0102", Convert.ToHexString(VitureProtocol.Build(VitureProtocol.ImuControl, 1, 2))[..20]);
+        Assert.Equal("1000223100000000", Convert.ToHexString(VitureProtocol.Build(VitureProtocol.GetBrightness))[..16]);
+        Assert.Equal(64, VitureProtocol.Build(VitureProtocol.GetBrightness).Length);
+    }
+
+    [Fact]
+    public void Reply_is_parsed_and_corruption_rejected()
+    {
+        var report = new byte[64];
+        Convert.FromHexString("10002251020003000003").CopyTo(report, 0);
+        Assert.True(VitureProtocol.TryParse(report, out var f));
+        Assert.Equal(VitureProtocol.GetBrightness + VitureProtocol.ReplyOffset, f.MessageId);
+        Assert.Equal(0, f.Status);
+        Assert.Equal(3, f.Value);
+        report[9] = 7;
+        Assert.False(VitureProtocol.TryParse(report, out _));
+        report[4] = 60;
+        Assert.False(VitureProtocol.TryParse(report, out _));
+        Assert.False(VitureProtocol.TryParse(new byte[64], out _));
+    }
+
+    [Fact]
+    public void Firmware_text_is_read()
+    {
+        byte[] text = [0, .. "20.0.01.027_20260825"u8];
+        Assert.True(VitureProtocol.TryParse(VitureProtocol.Build(0x5003, text), out var f));
+        Assert.Equal("20.0.01.027_20260825", VitureProtocol.ReadText(f));
+    }
+
+    [Fact]
+    public void Imu_sample_is_converted_to_head_axes()
+    {
+        // Очки надеты ровно: у датчика Y смотрит вниз, поэтому покой — это −1 g по Y.
+        Assert.True(VitureProtocol.TryParse(VitureProtocol.Build(VitureProtocol.ReportImuRaw, ImuPayload(1000, 500, 100, new(0.1f, 0.2f, 0.3f), new(0, -1, 0))), out var f));
+        Assert.True(VitureProtocol.TryParseImu(f, out var s));
+        Assert.Equal(new Vector3(0.1f, -0.2f, -0.3f), s.Gyro);
+        Assert.Equal(1f, s.Accel.Y);
+        Assert.Equal(1000 * 1_000_000L + (500 - 100) * 1000L, s.TimestampNs);
+        Assert.Equal(30f, s.TemperatureC, 3);
+    }
+
+    [Fact]
+    public void Non_finite_imu_is_dropped()
+    {
+        VitureProtocol.TryParse(VitureProtocol.Build(VitureProtocol.ReportImuRaw, ImuPayload(1, 0, 0, new(float.NaN, 0, 0), new(0, -1, 0))), out var f);
+        Assert.False(VitureProtocol.TryParseImu(f, out _));
+    }
+
+    private static byte[] ImuPayload(uint ms, uint us, int age, Vector3 g, Vector3 a)
+    {
+        var p = new byte[56];
+        BinaryPrimitives.WriteUInt32LittleEndian(p, us);
+        BinaryPrimitives.WriteUInt32LittleEndian(p.AsSpan(4), ms);
+        BinaryPrimitives.WriteUInt16LittleEndian(p.AsSpan(8), 150);
+        float[] v = [g.X, g.Y, g.Z, a.X, a.Y, a.Z];
+        for (int i = 0; i < 6; i++) BinaryPrimitives.WriteSingleLittleEndian(p.AsSpan(10 + i * 4), v[i]);
+        p[46] = (byte)age; p[47] = (byte)(age >> 8);
+        return p;
+    }
+}
+
+public class FusionTests
+{
+    private const float Dt = 1f / 500;
+    private static float Deg(float rad) => rad * 180 / MathF.PI;
+
+    /// <summary>Моделирует идеальный датчик: истинная поза интегрируется, показания считаются из неё.</summary>
+    private static Quaternion Run(HeadFusion fusion, Quaternion truth, Func<float, Vector3> rate, float seconds, Vector3 bias, ref long ns)
+    {
+        for (int i = 0; i < seconds / Dt; i++)
+        {
+            var w = rate(i * Dt);
+            truth = Quaternion.Normalize(truth * HeadFusion.FromRotationVector(w * Dt));
+            ns += (long)(Dt * 1e9);
+            fusion.Update(new ImuSample(ns, w + bias, Vector3.Transform(Vector3.UnitY, Quaternion.Conjugate(truth)), 30), Dt);
+        }
+        return truth;
+    }
+
+    [Fact]
+    public void Ninety_degree_turn_left_gives_ninety_degrees_of_yaw()
+    {
+        var f = new HeadFusion();
+        long ns = 0;
+        var q = Run(f, Quaternion.Identity, _ => Vector3.Zero, 1.5f, Vector3.Zero, ref ns);
+        Run(f, q, _ => new Vector3(0, MathF.PI / 2, 0), 1, Vector3.Zero, ref ns);
+        var (yaw, pitch) = ViewController.YawPitch(f.Orientation);
+        Assert.Equal(90, Deg(yaw), 0.5f);
+        Assert.Equal(0, Deg(pitch), 0.5f);
+    }
+
+    [Fact]
+    public void Tilt_is_found_from_gravity()
+    {
+        var f = new HeadFusion();
+        long ns = 0;
+        Run(f, Quaternion.CreateFromYawPitchRoll(0, 0.4f, 0), _ => Vector3.Zero, 0.2f, Vector3.Zero, ref ns);
+        Assert.Equal(0.4f, ViewController.YawPitch(f.Orientation).Pitch, 0.01f);
+    }
+
+    [Fact]
+    public void Wrong_tilt_converges_to_truth()
+    {
+        var f = new HeadFusion();
+        long ns = 0;
+        Run(f, Quaternion.Identity, _ => Vector3.Zero, 0.1f, Vector3.Zero, ref ns);
+        // Акселерометр говорит о другом наклоне, чем накоплено: фильтр обязан прийти к нему, а не разойтись.
+        Run(f, Quaternion.CreateFromYawPitchRoll(0, 0.3f, 0.1f), _ => Vector3.Zero, 12, Vector3.Zero, ref ns);
+        Assert.Equal(0.3f, ViewController.YawPitch(f.Orientation).Pitch, 0.01f);
+    }
+
+    [Fact]
+    public void Gyro_bias_is_learned_and_yaw_does_not_drift()
+    {
+        var f = new HeadFusion();
+        var bias = new Vector3(-0.0042f, 0.0062f, -0.0099f);
+        long ns = 0;
+        var q = Run(f, Quaternion.Identity, _ => Vector3.Zero, 2, bias, ref ns);
+        Assert.True(f.BiasReady);
+        Assert.True((f.GyroBias - bias).Length() < 1e-4f);
+        float before = ViewController.YawPitch(f.Orientation).Yaw;
+        Run(f, q, _ => Vector3.Zero, 60, bias, ref ns);
+        Assert.True(MathF.Abs(Deg(ViewController.YawPitch(f.Orientation).Yaw - before)) < 0.1f);
+    }
+
+    [Fact]
+    public void Slow_head_turn_is_not_mistaken_for_bias()
+    {
+        var f = new HeadFusion();
+        long ns = 0;
+        var q = Run(f, Quaternion.Identity, _ => Vector3.Zero, 1.5f, Vector3.Zero, ref ns);
+        Run(f, q, _ => new Vector3(0, 0.05f, 0), 5, Vector3.Zero, ref ns);
+        Assert.Equal(0.25f, ViewController.YawPitch(f.Orientation).Yaw, 0.005f);
+    }
+
+    [Fact]
+    public void Recenter_puts_current_direction_ahead()
+    {
+        var v = new ViewController { Smoothing = 0 };
+        var head = Quaternion.CreateFromYawPitchRoll(1.2f, -0.3f, 0);
+        v.Recenter(head, true);
+        var (yaw, pitch) = ViewController.YawPitch(v.Update(head, 0, 0.01f));
+        Assert.Equal(0, yaw, 0.001f);
+        Assert.Equal(0, pitch, 0.001f);
+    }
+
+    [Fact]
+    public void Smooth_follow_waits_for_threshold_then_catches_up()
+    {
+        var v = new ViewController { Mode = FollowMode.SmoothFollow, FollowThresholdDeg = 18, Smoothing = 0 };
+        var small = Quaternion.CreateFromYawPitchRoll(0.2f, 0, 0);
+        for (int i = 0; i < 500; i++) v.Update(small, 0, 0.01f);
+        Assert.Equal(0.2f, ViewController.YawPitch(v.Update(small, 0, 0.01f)).Yaw, 0.001f);
+        var big = Quaternion.CreateFromYawPitchRoll(1f, 0, 0);
+        for (int i = 0; i < 500; i++) v.Update(big, 0, 0.01f);
+        Assert.True(MathF.Abs(ViewController.YawPitch(v.Update(big, 0, 0.01f)).Yaw) < 0.02f);
+    }
+}
+
+public class GeometryTests
+{
+    private static Vector2 Project(ScreenConfig s, Quaternion head, Vector3 local, float eye = 0)
+    {
+        var m = ScreenGeometry.World(s) * ScreenGeometry.View(head, eye) * ScreenGeometry.Projection(58, 100, 1920, 1200);
+        var p = Vector4.Transform(local, m);
+        Assert.True(p.W > 0);
+        return new(p.X / p.W, p.Y / p.W);
+    }
+
+    [Fact]
+    public void Beast_diagonal_gives_measured_horizontal_field() =>
+        Assert.Equal(50, Math.Atan(ScreenGeometry.TanHalfHorizontal(58)) * 360 / Math.PI, 1.0);
+
+    [Theory]
+    [InlineData(20, 0, 1, 0)]
+    [InlineData(-20, 0, -1, 0)]
+    [InlineData(0, 12, 0, 1)]
+    public void Positive_yaw_is_right_and_positive_pitch_is_up(double yaw, double pitch, int signX, int signY)
+    {
+        var p = Project(new ScreenConfig { Yaw = yaw, Pitch = pitch }, Quaternion.Identity, Vector3.Zero);
+        Assert.Equal(signX, MathF.Abs(p.X) < 1e-4f ? 0 : MathF.Sign(p.X));
+        Assert.Equal(signY, MathF.Abs(p.Y) < 1e-4f ? 0 : MathF.Sign(p.Y));
+    }
+
+    [Fact]
+    public void Turning_head_left_moves_screen_right() =>
+        Assert.True(Project(new ScreenConfig(), Quaternion.CreateFromYawPitchRoll(0.2f, 0, 0), Vector3.Zero).X > 0.1f);
+
+    [Fact]
+    public void Left_eye_sees_near_screen_shifted_right() =>
+        Assert.True(Project(new ScreenConfig(), Quaternion.Identity, Vector3.Zero, -0.0325f).X > Project(new ScreenConfig(), Quaternion.Identity, Vector3.Zero, 0.0325f).X);
+
+    [Fact]
+    public void Texture_is_not_mirrored()
+    {
+        var mesh = ScreenGeometry.BuildMesh(new ScreenConfig());
+        Assert.Equal(new Vector2(0, 0), mesh[0].Uv);
+        Assert.True(mesh[0].Position.X < 0 && mesh[0].Position.Y > 0);
+        Assert.Equal(new Vector2(1, 1), mesh[^1].Uv);
+        Assert.True(mesh[^1].Position.X > 0 && mesh[^1].Position.Y < 0);
+    }
+
+    [Fact]
+    public void Fully_curved_screen_is_equidistant()
+    {
+        var s = new ScreenConfig { Curvature = 100, Width = 5120, Height = 1440, DiagonalInches = 120, Distance = 1.5 };
+        foreach (var v in ScreenGeometry.BuildMesh(s))
+        {
+            var p = Vector3.Transform(v.Position with { Y = 0 }, ScreenGeometry.World(s));
+            Assert.Equal(1.5f, p.Length(), 0.001f);
+        }
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(50)]
+    [InlineData(100)]
+    public void Gaze_hit_matches_rendered_position(double curvature)
+    {
+        var s = new ScreenConfig { Yaw = 30, Pitch = 10, Curvature = curvature, Distance = 1.7, DiagonalInches = 70 };
+        var mesh = ScreenGeometry.BuildMesh(s);
+        int column = ScreenGeometry.Columns / 4;
+        var top = mesh[column * 2];
+        var target = Vector3.Transform(top.Position with { Y = top.Position.Y * 0.5f }, ScreenGeometry.World(s));
+        var d = Vector3.Normalize(target);
+        var head = Quaternion.CreateFromYawPitchRoll(MathF.Atan2(-d.X, -d.Z), MathF.Asin(d.Y), 0);
+        var uv = ScreenGeometry.HitTest(s, head);
+        Assert.NotNull(uv);
+        Assert.Equal(top.Uv.X, uv.Value.X, 0.005f);
+        Assert.Equal(0.25f, uv.Value.Y, 0.005f);
+        Assert.Null(ScreenGeometry.HitTest(s, Quaternion.CreateFromYawPitchRoll(MathF.PI - 0.5f, 0, 0)));
+    }
+}
+
+public class ConfigTests
+{
+    [Fact]
+    public void Every_layout_is_valid_and_its_flat_screens_do_not_overlap()
+    {
+        foreach (var (id, _) in Layouts.All)
+        {
+            var list = Layouts.Build(id, 60);
+            Assert.InRange(list.Count, 1, VddSettings.MaxMonitors);
+            for (int i = 0; i < list.Count; i++)
+            for (int j = i + 1; j < list.Count; j++)
+            {
+                double dx = Math.Abs(Math.IEEERemainder(list[i].Yaw - list[j].Yaw, 360)), dy = Math.Abs(list[i].Pitch - list[j].Pitch);
+                bool apart = dx >= (list[i].AngularWidth + list[j].AngularWidth) / 2 - 0.5 || dy >= (list[i].AngularHeight + list[j].AngularHeight) / 2 - 0.5;
+                Assert.True(apart, $"{id}: экраны {i + 1} и {j + 1} перекрываются");
+            }
+        }
+    }
+
+    [Fact]
+    public void Config_survives_round_trip()
+    {
+        string path = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"), "config.json");
+        try
+        {
+            var c = AppConfig.CreateDefault();
+            c.Active.Screens[1].Yaw = -37.5;
+            c.Active.Screens[1].Source = ScreenSource.Window;
+            c.Glasses.GyroBias = [0.01f, -0.02f, 0.03f];
+            ConfigStore.Save(path, c);
+            var r = ConfigStore.Load(path);
+            Assert.Equal(-37.5, r.Active.Screens[1].Yaw);
+            Assert.Equal(ScreenSource.Window, r.Active.Screens[1].Source);
+            Assert.Equal(c.Glasses.GyroBias, r.Glasses.GyroBias);
+            Assert.Equal(c.Hotkeys.Count, r.Hotkeys.Count);
+        }
+        finally { Directory.Delete(Path.GetDirectoryName(path)!, true); }
+    }
+
+    [Fact]
+    public void Broken_file_is_kept_aside_and_defaults_load()
+    {
+        string path = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N") + ".json");
+        try
+        {
+            File.WriteAllText(path, "{ не json");
+            Assert.Equal(3, ConfigStore.Load(path).Active.Screens.Count);
+            Assert.True(File.Exists(path + ".broken"));
+        }
+        finally { File.Delete(path); File.Delete(path + ".broken"); }
+    }
+
+    [Fact]
+    public void Out_of_range_values_are_repaired()
+    {
+        var c = new AppConfig { ActiveWorkspace = "нет такого", Workspaces = [new Workspace { Name = "А", FovDiagonal = 900, Screens = [new ScreenConfig { Width = 3, Height = 99999, Hz = 0, Distance = 0 }] }, new Workspace { Name = "А" }] };
+        c.Glasses.GyroBias = [9];
+        c.Normalize();
+        Assert.Equal("А", c.Active.Name);
+        Assert.Equal("А 2", c.Workspaces[1].Name);
+        var s = c.Active.Screens[0];
+        Assert.Equal((640, 7680, 24), (s.Width, s.Height, s.Hz));
+        Assert.Equal(120, c.Active.FovDiagonal);
+        Assert.Equal(3, c.Glasses.GyroBias.Length);
+        Assert.Equal(12, c.Hotkeys.Count);
+    }
+
+    [Fact]
+    public void Driver_settings_contain_requested_modes()
+    {
+        var screens = new List<ScreenConfig> { new() { Width = 5120, Height = 1440, Hz = 144 }, new() { Width = 1080, Height = 1920, Hz = 75 } };
+        var x = XDocument.Parse(VddSettings.Build(screens, "AMD & Radeon"));
+        Assert.Equal("1", x.Descendants("count").Single().Value);
+        Assert.Equal("AMD & Radeon", x.Descendants("friendlyname").Single().Value);
+        var modes = x.Descendants("resolution").Select(r => (r.Element("width")!.Value, r.Element("height")!.Value, r.Element("refresh_rate")!.Value)).ToList();
+        Assert.Contains(("5120", "1440", "144"), modes);
+        Assert.Contains(("1080", "1920", "75"), modes);
+        Assert.True(modes.Count <= VddSettings.MaxModes);
+    }
+
+    [Fact]
+    public void Desktop_rows_follow_space_layout()
+    {
+        var list = Layouts.Build("five", 60);
+        var p = Layouts.ArrangeDesktop(list, 1920, 0);
+        Assert.Equal((1920, 0), p[3]);
+        Assert.Equal((3840, 0), p[4]);
+        Assert.Equal((1920, 1080), p[1]);
+        Assert.Equal((3840, 1080), p[0]);
+        Assert.Equal((5760, 1080), p[2]);
+        Assert.Equal(5, p.Distinct().Count());
+    }
+}

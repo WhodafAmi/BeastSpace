@@ -1,0 +1,117 @@
+using System.Text;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using BeastSpace.Core;
+using BeastSpace.Platform;
+using BeastSpace.Rendering;
+
+namespace BeastSpace;
+
+/// <summary>Отчёт о системе и проверка всей цепочки без интерфейса (ключ --check).</summary>
+public static class Diagnostics
+{
+    public static string Report(Session session)
+    {
+        var t = new StringBuilder();
+        t.AppendLine($"BeastSpace {typeof(Diagnostics).Assembly.GetName().Version?.ToString(3)} · {Environment.OSVersion.VersionString} · администратор: {(VirtualDisplayDriver.IsAdministrator ? "да" : "нет")}");
+        t.AppendLine($"Драйвер мониторов: {VirtualDisplayDriver.State}");
+        t.AppendLine("Дисплеи:");
+        foreach (var d in Session.Displays())
+            t.AppendLine($"  {d.Title} · позиция {d.X},{d.Y} · {d.AdapterName}{(d.Primary ? " · основной" : "")}{(d.IsVirtual ? " · виртуальный" : "")}{(d.IsGlasses ? " · ОЧКИ" : "")}{(d.CloneCount > 1 ? " · дублируется" : "")}");
+        var hid = GlassesDevice.EnumerateHid();
+        t.AppendLine($"USB VITURE: {(hid.Count == 0 ? "не найдено" : string.Join(", ", hid.Select(h => $"35CA:{h.ProductId:X4}")))}");
+        if (session.Glasses is { } g)
+            t.AppendLine($"Датчики: {(g.ImuRunning ? $"{g.ImuRate:F0} Гц" : "остановлены")}, {g.Temperature:F1} °C, калибровка {(g.BiasReady ? "готова" : "идёт — положите очки неподвижно")}");
+        if (session.Engine?.Stats is { } s)
+            t.AppendLine($"Рендер: {s.Width}×{s.Height}{(s.Stereo ? " стерео" : "")}, {s.Fps:F0} кадр/с, {s.CpuMs:F2} мс на кадр\nЗахват: {s.Captures}");
+        return t.ToString();
+    }
+
+    public static void SavePng(FrameImage image, string path)
+    {
+        var bitmap = BitmapSource.Create(image.Width, image.Height, 96, 96, PixelFormats.Bgr32, null, image.Pixels, image.Width * 4);
+        var encoder = new PngBitmapEncoder();
+        encoder.Frames.Add(BitmapFrame.Create(bitmap));
+        using var file = File.Create(path);
+        encoder.Save(file);
+    }
+
+    /// <summary>Непрерывно меняющаяся картинка на мониторе: нагрузка для измерения частоты кадров.</summary>
+    private static void Animate(DisplayInfo display)
+    {
+        var bar = new System.Windows.Shapes.Rectangle { Width = 200, Height = 600, Fill = Brushes.OrangeRed };
+        var canvas = new System.Windows.Controls.Canvas { Background = Brushes.DarkSlateBlue, Children = { bar } };
+        var window = new System.Windows.Window { WindowStyle = System.Windows.WindowStyle.None, ShowActivated = false, Width = 1000, Height = 700, Content = canvas, Left = 0, Top = 0 };
+        window.SourceInitialized += (_, _) => SetWindowPos(new System.Windows.Interop.WindowInteropHelper(window).Handle, 0, display.X + 200, display.Y + 100, 1000, 700, 0x14);
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        CompositionTarget.Rendering += (_, _) => System.Windows.Controls.Canvas.SetLeft(bar, clock.ElapsedMilliseconds / 2 % 800);
+        window.Show();
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32")] private static extern bool SetWindowPos(nint hwnd, nint after, int x, int y, int w, int h, uint flags);
+
+    /// <summary>
+    /// --check папка [--layout id] [--physical] [--uninstall]: запускает предпросмотр, сохраняет кадр и отчёт.
+    /// С --physical показывает настоящие мониторы, драйвер не нужен.
+    /// </summary>
+    public static async Task<int> CheckAsync(string[] args)
+    {
+        string folder = Path.GetFullPath(args[1]);
+        Directory.CreateDirectory(folder);
+        string? Option(string name) => Array.IndexOf(args, name) is var i and >= 0 && i + 1 < args.Length ? args[i + 1] : null;
+        var config = AppConfig.CreateDefault();
+        var ws = config.Active;
+        ws.Screens = Layouts.Build(Option("--layout") ?? "three", 60);
+        if (Option("--zoom") is { } zoom) ws.Zoom = double.Parse(zoom, System.Globalization.CultureInfo.InvariantCulture);
+        if (args.Contains("--physical"))
+        {
+            var displays = Session.Displays().Where(d => !d.IsVirtual).ToList();
+            ws.Screens = ws.Screens.Take(displays.Count).ToList();
+            for (int i = 0; i < ws.Screens.Count; i++) { ws.Screens[i].Source = ScreenSource.Physical; ws.Screens[i].SourceName = displays[i].DeviceName; }
+        }
+        config.CompatibleCapture = args.Contains("--wgc");
+        config.VirtualGpu = Option("--gpu") ?? "";
+        if (args.Contains("--fake-glasses")) ws.Screens.Add(new ScreenConfig { Name = "Очки", Width = 3840, Height = 1200, Yaw = 90 });
+        if (Option("--window") is { } title) ws.Screens = [new ScreenConfig { Source = ScreenSource.Window, SourceName = title }];
+        using var session = new Session(config);
+        try
+        {
+            await session.StartAsync(preview: true);
+            if (args.Contains("--animate")) Animate(Session.Displays().First(d => d.IsVirtual));
+            if (args.Contains("--no-virtual-capture"))
+            {
+                var scene = session.BuildScene(null);
+                var physical = Session.Displays().First(d => d.Primary);
+                session.Engine!.SetScene(scene with { Screens = [new(new ScreenConfig { Width = physical.Width, Height = physical.Height }, physical.DeviceName, 0)] });
+            }
+            int seconds = int.Parse(Option("--seconds") ?? "3");
+            for (int i = 0; i < seconds; i++)
+            {
+                await Task.Delay(1000);
+                Log.Info($"Проверка {i + 1} с: {session.Engine?.Stats}");
+            }
+            if (session.Engine is null) throw new InvalidOperationException(session.Status);
+            SavePng(await session.Engine.SnapshotAsync().WaitAsync(TimeSpan.FromSeconds(5)), Path.Combine(folder, "frame.png"));
+            await File.WriteAllTextAsync(Path.Combine(folder, "report.txt"), Report(session));
+            if (args.Contains("--fake-glasses"))
+            {
+                // Роль очков играет последний виртуальный монитор: проверяем полноэкранное стерео без железа.
+                var glasses = Session.Displays().Last(d => d is { IsVirtual: true, Width: 3840, Height: 1200 });
+                var scene = session.BuildScene(null);
+                using var engine = new RenderEngine(glasses, scene with { Stereo = true, Screens = scene.Screens.Where(s => s.Display != glasses.DeviceName).ToList() }, () => default);
+                await Task.Delay(2500);
+                Log.Info($"Проверка стерео: {engine.Stats}");
+                SavePng(await engine.SnapshotAsync().WaitAsync(TimeSpan.FromSeconds(5)), Path.Combine(folder, "stereo.png"));
+            }
+            await session.StopAsync();
+            return 0;
+        }
+        catch (Exception e)
+        {
+            Log.Error("Проверка", e);
+            await File.WriteAllTextAsync(Path.Combine(folder, "report.txt"), $"ОШИБКА: {e}\n\n{Report(session)}");
+            return 1;
+        }
+        finally { if (args.Contains("--uninstall")) VirtualDisplayDriver.Uninstall(); }
+    }
+}

@@ -1,0 +1,279 @@
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
+using System.Text;
+using BeastSpace.Core;
+
+namespace BeastSpace.Platform;
+
+public enum DriverState { NotInstalled, Disabled, Running, Problem }
+
+/// <summary>
+/// Установка и управление подписанным драйвером Virtual Display Driver (MIT), который встроен в exe.
+/// Каждому монитору соответствует своё устройство: в подписанной сборке 24.12.24 один поток обработки на устройство,
+/// и второй монитор на нём останавливает композитор Windows.
+/// </summary>
+public static unsafe class VirtualDisplayDriver
+{
+    private const string HardwareId = @"Root\MttVDD";
+    private const string SettingsFolder = @"C:\VirtualDisplayDriver";
+    private static readonly string SettingsPath = Path.Combine(SettingsFolder, "vdd_settings.xml");
+    private static readonly string PackageFolder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "BeastSpace");
+    private static readonly string BackupPath = SettingsPath + ".before-beastspace";
+    private static readonly string MarkerPath = Path.Combine(SettingsFolder, "beastspace.marker");
+    private static Guid _displayClass = new("4D36E968-E325-11CE-BFC1-08002BE10318");
+
+    public static bool IsAdministrator => new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator);
+
+    public static DriverState State
+    {
+        get
+        {
+            var devices = Devices();
+            if (devices.Count == 0) return DriverState.NotInstalled;
+            if (devices.Any(d => d.Started)) return DriverState.Running;
+            return devices.All(d => d.Disabled) ? DriverState.Disabled : DriverState.Problem;
+        }
+    }
+
+    private readonly record struct Device(string InstanceId, bool Started, bool Disabled);
+
+    private static List<Device> Devices()
+    {
+        var list = new List<Device>();
+        ForEachDevice((set, data, status, problem) => list.Add(new(InstanceId(set, data), (status & DN_STARTED) != 0, problem == CM_PROB_DISABLED)));
+        return list.OrderBy(d => d.InstanceId, StringComparer.OrdinalIgnoreCase).ToList();
+    }
+
+    public static void Install()
+    {
+        RequireAdministrator();
+        if (Devices().Count > 0) return;
+        if (!File.Exists(SettingsPath)) WriteSettings([new ScreenConfig()], "");
+        AddDevice(ExtractPackage());
+        File.WriteAllText(MarkerPath, "BeastSpace");
+        Log.Info("Драйвер виртуальных мониторов установлен.");
+    }
+
+    private static void AddDevice(string folder)
+    {
+        string inf = Path.Combine(folder, "MttVDD.inf");
+        nint set = SetupDiCreateDeviceInfoList(ref _displayClass, 0);
+        if (set == -1) throw new Win32Exception();
+        try
+        {
+            var data = new SP_DEVINFO_DATA { cbSize = (uint)sizeof(SP_DEVINFO_DATA) };
+            if (!SetupDiCreateDeviceInfoW(set, "MttVDD", ref _displayClass, null, 0, DICD_GENERATE_ID, &data)) throw new Win32Exception();
+            byte[] ids = Encoding.Unicode.GetBytes(HardwareId + "\0\0");
+            if (!SetupDiSetDeviceRegistryPropertyW(set, &data, SPDRP_HARDWAREID, ids, (uint)ids.Length)) throw new Win32Exception();
+            if (!SetupDiCallClassInstaller(DIF_REGISTERDEVICE, set, &data)) throw new Win32Exception();
+            int reboot = 0;
+            if (UpdateDriverForPlugAndPlayDevicesW(0, HardwareId, inf, 0, &reboot)) return;
+            int error = Marshal.GetLastWin32Error();
+            // Драйвер уже стоит и не новее: новое устройство получило его само.
+            if (error == ERROR_NO_MORE_ITEMS) return;
+            SetupDiCallClassInstaller(DIF_REMOVE, set, &data);
+            throw error is ERROR_CANCELLED or unchecked((int)0xE000024B)
+                ? new OperationCanceledException("Установка драйвера отменена в окне Windows.")
+                : new Win32Exception(error);
+        }
+        finally { SetupDiDestroyDeviceInfoList(set); }
+    }
+
+    /// <summary>Создаёт ровно столько виртуальных мониторов, сколько экранов в списке, и задаёт им режимы и места.</summary>
+    public static List<DisplayInfo> Apply(IReadOnlyList<ScreenConfig> screens, string gpuName, bool arrange)
+    {
+        if (screens.Count == 0) { SetEnabled(false); return []; }
+        if (screens.Count > VddSettings.MaxMonitors) throw new InvalidOperationException($"Поддерживается не больше {VddSettings.MaxMonitors} виртуальных мониторов.");
+        RequireAdministrator();
+        Install();
+
+        string xml = VddSettings.Build(screens, gpuName);
+        if (!File.Exists(SettingsPath) || File.ReadAllText(SettingsPath) != xml)
+        {
+            // Список режимов драйвер читает только при запуске устройства.
+            SetEnabled(false);
+            WriteSettings(screens, gpuName);
+        }
+        for (int missing = screens.Count - Devices().Count; missing > 0; missing--) AddDevice(ExtractPackage());
+        SetEnabled(screens.Count);
+        var current = WaitForDisplays(screens.Count);
+        Configure(screens, current, arrange);
+        return VirtualDisplays();
+    }
+
+    public static List<DisplayInfo> VirtualDisplays() =>
+        DisplayManager.GetDisplays().Where(d => d.IsVirtual).OrderBy(d => d.Ordinal).ToList();
+
+    public static void SetEnabled(bool enabled) => SetEnabled(enabled ? int.MaxValue : 0);
+
+    /// <summary>Включает первые count устройств и отключает остальные.</summary>
+    private static void SetEnabled(int count)
+    {
+        var wanted = Devices().Take(count).Select(d => d.InstanceId).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        int changed = 0;
+        ForEachDevice((set, data, _, problem) =>
+        {
+            bool enabled = wanted.Contains(InstanceId(set, data));
+            if (enabled == (problem != CM_PROB_DISABLED)) return;
+            RequireAdministrator();
+            var p = new SP_PROPCHANGE_PARAMS
+            {
+                cbSize = (uint)sizeof(SP_CLASSINSTALL_HEADER), installFunction = DIF_PROPERTYCHANGE,
+                stateChange = enabled ? DICS_ENABLE : DICS_DISABLE, scope = DICS_FLAG_GLOBAL,
+            };
+            if (!SetupDiSetClassInstallParamsW(set, data, &p, (uint)sizeof(SP_PROPCHANGE_PARAMS))
+                || !SetupDiCallClassInstaller(DIF_PROPERTYCHANGE, set, data)) throw new Win32Exception();
+            changed++;
+        });
+        if (changed > 0) Log.Info($"Виртуальных мониторов включено: {wanted.Count}.");
+    }
+
+    /// <summary>Полностью убирает устройство и пакет драйвера, возвращает чужие настройки, если они были.</summary>
+    public static void Uninstall()
+    {
+        RequireAdministrator();
+        var infs = new List<string>();
+        ForEachDevice((set, data, _, _) =>
+        {
+            if (InfName(set, data) is { } inf) infs.Add(inf);
+            if (!SetupDiCallClassInstaller(DIF_REMOVE, set, data)) throw new Win32Exception();
+        });
+        foreach (string inf in infs.Distinct())
+            if (!SetupUninstallOEMInfW(inf, SUOI_FORCEDELETE, 0)) Log.Warn($"Пакет {inf} не удалён: код {Marshal.GetLastWin32Error()}.");
+        if (File.Exists(BackupPath)) File.Move(BackupPath, SettingsPath, true);
+        else if (File.Exists(MarkerPath)) File.Delete(SettingsPath);
+        File.Delete(MarkerPath);
+        if (Directory.Exists(SettingsFolder) && !Directory.EnumerateFileSystemEntries(SettingsFolder).Any()) Directory.Delete(SettingsFolder);
+        if (Directory.Exists(PackageFolder)) Directory.Delete(PackageFolder, true);
+        Log.Info("Драйвер виртуальных мониторов удалён.");
+    }
+
+    private static void Configure(IReadOnlyList<ScreenConfig> screens, List<DisplayInfo> displays, bool arrange)
+    {
+        var others = DisplayManager.GetDisplays().Where(d => !d.IsVirtual).ToList();
+        int x0 = others.Count == 0 ? 0 : others.Max(d => d.X + d.Width);
+        int y0 = others.FirstOrDefault(d => d.X + d.Width == x0)?.Y ?? 0;
+        var places = Layouts.ArrangeDesktop(screens, x0, y0);
+        for (int i = 0; i < screens.Count; i++)
+        {
+            var (x, y) = arrange ? places[i] : (displays[i].X, displays[i].Y);
+            DisplayManager.Stage(displays[i].DeviceName, screens[i].Width, screens[i].Height, screens[i].Hz, x, y);
+        }
+        DisplayManager.Commit();
+        for (int i = 0; i < screens.Count; i++)
+        {
+            int actual = DisplayManager.SetScale(displays[i].DeviceName, screens[i].ScalePercent);
+            if (actual != screens[i].ScalePercent) Log.Warn($"{screens[i].Name}: масштаб {screens[i].ScalePercent}% недоступен, установлен {actual}%.");
+        }
+    }
+
+    private static List<DisplayInfo> WaitForDisplays(int count)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(15);
+        bool extended = false;
+        while (true)
+        {
+            var list = VirtualDisplays();
+            if (list.Count == count) return list;
+            if (!extended && DateTime.UtcNow > deadline.AddSeconds(-11))
+            {
+                // Windows могла запомнить другую топологию для этого набора дисплеев.
+                extended = true;
+                DisplayManager.ExtendDesktop();
+            }
+            if (DateTime.UtcNow > deadline)
+                throw new TimeoutException($"Windows подключила {list.Count} из {count} виртуальных мониторов. Состояние драйвера: {State}.");
+            Thread.Sleep(150);
+        }
+    }
+
+    private static void WriteSettings(IReadOnlyList<ScreenConfig> screens, string gpuName)
+    {
+        Directory.CreateDirectory(SettingsFolder);
+        if (File.Exists(SettingsPath) && !File.Exists(MarkerPath) && !File.Exists(BackupPath)) File.Copy(SettingsPath, BackupPath);
+        File.WriteAllText(SettingsPath, VddSettings.Build(screens, gpuName));
+    }
+
+    private static string ExtractPackage()
+    {
+        // Папка доступна на запись только администраторам: файлы драйвера не должны подменяться.
+        string folder = Path.Combine(PackageFolder, "driver");
+        Directory.CreateDirectory(folder);
+        foreach (string name in new[] { "MttVDD.inf", "MttVDD.cat", "MttVDD.dll" })
+        {
+            using var source = typeof(VirtualDisplayDriver).Assembly.GetManifestResourceStream("driver/" + name)
+                ?? throw new InvalidOperationException($"В exe нет файла {name}.");
+            using var target = File.Create(Path.Combine(folder, name));
+            source.CopyTo(target);
+        }
+        return folder;
+    }
+
+    private static void RequireAdministrator()
+    {
+        if (!IsAdministrator) throw new UnauthorizedAccessException("Для виртуальных мониторов запустите BeastSpace от имени администратора.");
+    }
+
+    private delegate void DeviceVisitor(nint set, SP_DEVINFO_DATA* data, uint status, uint problem);
+
+    private static void ForEachDevice(DeviceVisitor visit)
+    {
+        nint set = SetupDiGetClassDevsW(ref _displayClass, null, 0, 0);
+        if (set == -1) throw new Win32Exception();
+        try
+        {
+            var data = new SP_DEVINFO_DATA { cbSize = (uint)sizeof(SP_DEVINFO_DATA) };
+            var buffer = new byte[2048];
+            for (uint i = 0; SetupDiEnumDeviceInfo(set, i, &data); i++)
+            {
+                if (!SetupDiGetDeviceRegistryPropertyW(set, &data, SPDRP_HARDWAREID, null, buffer, (uint)buffer.Length, null)) continue;
+                if (!Encoding.Unicode.GetString(buffer).Split('\0').Contains(HardwareId, StringComparer.OrdinalIgnoreCase)) continue;
+                uint status = 0, problem = 0;
+                CM_Get_DevNode_Status(&status, &problem, data.DevInst, 0);
+                visit(set, &data, status, problem);
+            }
+        }
+        finally { SetupDiDestroyDeviceInfoList(set); }
+    }
+
+    private static string InstanceId(nint set, SP_DEVINFO_DATA* data)
+    {
+        char* id = stackalloc char[200];
+        return SetupDiGetDeviceInstanceIdW(set, data, id, 200, null) ? new string(id) : throw new Win32Exception();
+    }
+
+    private static string? InfName(nint set, SP_DEVINFO_DATA* data)
+    {
+        var key = new DEVPROPKEY { fmtid = new Guid("a8b865dd-2e3d-4094-ad97-e593a70c75d6"), pid = 5 };
+        var buffer = new byte[512];
+        uint type;
+        return SetupDiGetDevicePropertyW(set, data, &key, &type, buffer, (uint)buffer.Length, null, 0)
+            ? Encoding.Unicode.GetString(buffer).Split('\0')[0] : null;
+    }
+
+    private const uint DN_STARTED = 8, CM_PROB_DISABLED = 22, DICD_GENERATE_ID = 1, SPDRP_HARDWAREID = 1;
+    private const uint DIF_REMOVE = 5, DIF_PROPERTYCHANGE = 0x12, DIF_REGISTERDEVICE = 0x19;
+    private const uint DICS_ENABLE = 1, DICS_DISABLE = 2, DICS_FLAG_GLOBAL = 1, SUOI_FORCEDELETE = 1;
+    private const int ERROR_CANCELLED = 1223, ERROR_NO_MORE_ITEMS = 259;
+
+    [StructLayout(LayoutKind.Sequential)] private struct SP_DEVINFO_DATA { public uint cbSize; public Guid ClassGuid; public uint DevInst; public nint Reserved; }
+    [StructLayout(LayoutKind.Sequential)] private struct SP_CLASSINSTALL_HEADER { public uint cbSize, installFunction; }
+    [StructLayout(LayoutKind.Sequential)] private struct SP_PROPCHANGE_PARAMS { public uint cbSize, installFunction, stateChange, scope, hwProfile; }
+    [StructLayout(LayoutKind.Sequential)] private struct DEVPROPKEY { public Guid fmtid; public uint pid; }
+
+    [DllImport("setupapi", SetLastError = true)] private static extern nint SetupDiCreateDeviceInfoList(ref Guid cls, nint hwnd);
+    [DllImport("setupapi", SetLastError = true)] private static extern bool SetupDiDestroyDeviceInfoList(nint set);
+    [DllImport("setupapi", SetLastError = true, CharSet = CharSet.Unicode)] private static extern bool SetupDiCreateDeviceInfoW(nint set, string name, ref Guid cls, string? description, nint hwnd, uint flags, SP_DEVINFO_DATA* data);
+    [DllImport("setupapi", SetLastError = true, CharSet = CharSet.Unicode)] private static extern bool SetupDiSetDeviceRegistryPropertyW(nint set, SP_DEVINFO_DATA* data, uint property, byte[] buffer, uint size);
+    [DllImport("setupapi", SetLastError = true, CharSet = CharSet.Unicode)] private static extern bool SetupDiGetDeviceRegistryPropertyW(nint set, SP_DEVINFO_DATA* data, uint property, uint* type, byte[] buffer, uint size, uint* required);
+    [DllImport("setupapi", SetLastError = true, CharSet = CharSet.Unicode)] private static extern bool SetupDiGetDevicePropertyW(nint set, SP_DEVINFO_DATA* data, DEVPROPKEY* key, uint* type, byte[] buffer, uint size, uint* required, uint flags);
+    [DllImport("setupapi", SetLastError = true)] private static extern bool SetupDiCallClassInstaller(uint function, nint set, SP_DEVINFO_DATA* data);
+    [DllImport("setupapi", SetLastError = true)] private static extern bool SetupDiSetClassInstallParamsW(nint set, SP_DEVINFO_DATA* data, SP_PROPCHANGE_PARAMS* p, uint size);
+    [DllImport("setupapi", SetLastError = true, CharSet = CharSet.Unicode)] private static extern nint SetupDiGetClassDevsW(ref Guid cls, string? enumerator, nint hwnd, uint flags);
+    [DllImport("setupapi", SetLastError = true)] private static extern bool SetupDiEnumDeviceInfo(nint set, uint index, SP_DEVINFO_DATA* data);
+    [DllImport("setupapi", SetLastError = true, CharSet = CharSet.Unicode)] private static extern bool SetupUninstallOEMInfW(string inf, uint flags, nint reserved);
+    [DllImport("setupapi", SetLastError = true, CharSet = CharSet.Unicode)] private static extern bool SetupDiGetDeviceInstanceIdW(nint set, SP_DEVINFO_DATA* data, char* id, uint size, uint* required);
+    [DllImport("newdev", SetLastError = true, CharSet = CharSet.Unicode)] private static extern bool UpdateDriverForPlugAndPlayDevicesW(nint hwnd, string hardwareId, string inf, uint flags, int* reboot);
+    [DllImport("cfgmgr32")] private static extern int CM_Get_DevNode_Status(uint* status, uint* problem, uint devInst, uint flags);
+}

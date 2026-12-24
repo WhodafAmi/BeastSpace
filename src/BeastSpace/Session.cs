@@ -1,0 +1,370 @@
+using System.Numerics;
+using System.Runtime.InteropServices;
+using System.Text;
+using BeastSpace.Core;
+using BeastSpace.Platform;
+using BeastSpace.Rendering;
+
+namespace BeastSpace;
+
+/// <summary>Связывает настройки, драйвер мониторов, очки и рендер. Публичные методы вызываются из потока интерфейса.</summary>
+public sealed class Session : IDisposable
+{
+    public static readonly string ConfigPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "BeastSpace", "config.json");
+    private readonly SemaphoreSlim _gate = new(1, 1);
+    private List<DisplayInfo> _virtual = [];
+    private bool _wantGlasses;
+    private (int Dof, int Mode)? _saved;
+    private POINT _lastCursor;
+    private bool _hasCursor;
+    private string? _cursorGaze;
+    private DateTime _gazeSince;
+
+    public AppConfig Config { get; }
+    public GlassesDevice? Glasses { get; private set; }
+    public RenderEngine? Engine { get; private set; }
+    public bool Active { get; private set; }
+    public string Status { get; private set; } = "Готово к запуску";
+    /// <summary>Вызывается из любого потока.</summary>
+    public event Action? Changed;
+    public event Action<ushort, int>? GlassesReported;
+
+    public Session(AppConfig config) => Config = config;
+
+    public Workspace Workspace => Config.Active;
+    public static List<DisplayInfo> Displays() => DisplayManager.GetDisplays();
+    public DisplayInfo? GlassesDisplay() => DisplayManager.FindGlasses(Displays(), Config.OutputDisplay);
+
+    /// <summary>Создаёт виртуальные мониторы и открывает вывод: в очки или в окно предпросмотра.</summary>
+    public async Task StartAsync(bool preview)
+    {
+        await _gate.WaitAsync();
+        try
+        {
+            await StopCoreAsync(keepMonitors: true);
+            _wantGlasses = !preview;
+            Active = true;
+            if (!preview)
+            {
+                SetStatus("Подключаю очки…");
+                await PrepareGlassesAsync();
+            }
+            SetStatus("Создаю виртуальные мониторы…");
+            await ApplyMonitorsCoreAsync();
+            if (preview) StartEngine(null);
+            else if (await WaitForGlassesDisplayAsync() is { } display) StartEngine(display);
+            else SetStatus("Дисплей очков не найден. Подключите очки: вывод начнётся сам.");
+        }
+        catch
+        {
+            await StopCoreAsync(keepMonitors: false);
+            throw;
+        }
+        finally { _gate.Release(); }
+    }
+
+    public async Task StopAsync()
+    {
+        await _gate.WaitAsync();
+        try { await StopCoreAsync(Config.KeepVirtualMonitors); SetStatus("Остановлено"); }
+        finally { _gate.Release(); }
+    }
+
+    /// <summary>Пересоздаёт мониторы после смены разрешения, частоты или их числа.</summary>
+    public async Task ApplyMonitorsAsync()
+    {
+        if (!Active) return;
+        await _gate.WaitAsync();
+        try { await ApplyMonitorsCoreAsync(); UpdateScene(); }
+        finally { _gate.Release(); }
+    }
+
+    /// <summary>Передаёт рендеру новые положения и параметры изображения. Дёшево, можно вызывать на каждое движение ползунка.</summary>
+    public void UpdateScene() => Engine?.SetScene(BuildScene(Engine.Target));
+
+    /// <summary>Раз в секунду: подключение и отключение очков, их дисплея и захватываемых окон.</summary>
+    public async Task TickAsync()
+    {
+        if (!await _gate.WaitAsync(0)) return;
+        try
+        {
+            if (Glasses is null)
+            {
+                var b = Config.Glasses.GyroBias;
+                Glasses = await Task.Run(() => GlassesDevice.TryOpen(new Vector3(b[0], b[1], b[2])));
+                if (Glasses is not null)
+                {
+                    var opened = Glasses;
+                    opened.Disconnected += () => { if (ReferenceEquals(Glasses, opened)) { Glasses = null; opened.Dispose(); } Changed?.Invoke(); };
+                    opened.Reported += (id, value) => GlassesReported?.Invoke(id, value);
+                    await opened.StartImuAsync(Config.Glasses.ImuRateCode);
+                    Changed?.Invoke();
+                }
+            }
+            if (!Active) return;
+            if (_wantGlasses)
+            {
+                var display = GlassesDisplay();
+                var target = Engine?.Target;
+                bool moved = target is not null && display is not null && (display with { FriendlyName = target.FriendlyName }) != target;
+                if (Engine is not null && (display is null || moved))
+                {
+                    CloseEngine();
+                    if (display is null) SetStatus("Очки отключены. Жду подключения…");
+                }
+                if (Engine is null && display is not null) StartEngine(display);
+            }
+            if (Workspace.Screens.Any(s => s is { Enabled: true, Source: ScreenSource.Window })) UpdateScene();
+        }
+        catch (Exception e) when (e is not OutOfMemoryException) { Log.Error("Проверка состояния", e); }
+        finally { _gate.Release(); }
+    }
+
+    /// <summary>Каждые 50 мс: держит курсор вне экрана очков и при желании ведёт его за взглядом.</summary>
+    public void TickCursor()
+    {
+        if (Engine is null || !GetCursorPos(out var p)) return;
+        if (Config.KeepCursorOffGlasses && Engine.Target is { } g && p.X >= g.X && p.X < g.X + g.Width && p.Y >= g.Y && p.Y < g.Y + g.Height)
+        {
+            if (_hasCursor) SetCursorPos(_lastCursor.X, _lastCursor.Y);
+            else if (Displays().FirstOrDefault(d => d.DeviceName != g.DeviceName) is { } d) SetCursorPos(d.X + d.Width / 2, d.Y + d.Height / 2);
+        }
+        else { _lastCursor = p; _hasCursor = true; }
+
+        if (!Config.CursorFollowsGaze) return;
+        string? gaze = Engine.Stats?.GazeScreenId;
+        if (gaze != _cursorGaze) { _cursorGaze = gaze; _gazeSince = DateTime.UtcNow; return; }
+        if (gaze is null || _gazeSince == default || DateTime.UtcNow - _gazeSince < TimeSpan.FromMilliseconds(400) || GetAsyncKeyState(1) < 0) return;
+        _gazeSince = default;
+        CursorToGaze(onlyIfElsewhere: true);
+    }
+
+    public void CursorToGaze(bool onlyIfElsewhere = false)
+    {
+        if (Engine?.Stats is not { GazeScreenId: { } id } stats) return;
+        if (BuildScene(Engine.Target).Screens.FirstOrDefault(s => s.Config.Id == id) is not { Display: { } device }) return;
+        if (Displays().FirstOrDefault(d => d.DeviceName == device) is not { } d) return;
+        if (onlyIfElsewhere && GetCursorPos(out var p) && p.X >= d.X && p.X < d.X + d.Width && p.Y >= d.Y && p.Y < d.Y + d.Height) return;
+        SetCursorPos(d.X + (int)(stats.GazeUv.X * (d.Width - 1)), d.Y + (int)(stats.GazeUv.Y * (d.Height - 1)));
+    }
+
+    /// <summary>Переносит экран, на который указывает курсор, туда, куда сейчас смотрит пользователь.</summary>
+    public ScreenConfig? BringCursorScreenHere()
+    {
+        if (Engine?.Stats is not { } stats || !GetCursorPos(out var p)) return null;
+        var d = Displays().FirstOrDefault(d => p.X >= d.X && p.X < d.X + d.Width && p.Y >= d.Y && p.Y < d.Y + d.Height);
+        var screen = BuildScene(Engine.Target).Screens.FirstOrDefault(s => s.Display == d?.DeviceName);
+        if (screen is null) return null;
+        var config = Workspace.Screens.First(s => s.Id == screen.Config.Id);
+        config.Yaw = Math.Round(Math.IEEERemainder(stats.YawDeg, 360), 1);
+        config.Pitch = Math.Round(Math.Clamp(stats.PitchDeg, -85, 85), 1);
+        UpdateScene();
+        return config;
+    }
+
+    public void SaveConfig()
+    {
+        if (Glasses is { BiasReady: true } g) Config.Glasses.GyroBias = [g.GyroBias.X, g.GyroBias.Y, g.GyroBias.Z];
+        ConfigStore.Save(ConfigPath, Config);
+    }
+
+    public Scene BuildScene(DisplayInfo? target)
+    {
+        var ws = Workspace.Clone();
+        var displays = Displays();
+        var screens = new List<ResolvedScreen>();
+        int virtualIndex = 0;
+        foreach (var s in ws.Screens.Where(s => s.Enabled))
+        {
+            switch (s.Source)
+            {
+                case ScreenSource.Virtual:
+                    if (virtualIndex < _virtual.Count) screens.Add(new(s, _virtual[virtualIndex].DeviceName, 0));
+                    virtualIndex++;
+                    break;
+                case ScreenSource.Physical:
+                    if (displays.FirstOrDefault(d => d.DeviceName == s.SourceName && d.DeviceName != target?.DeviceName) is { } d)
+                    {
+                        s.Width = d.Width;
+                        s.Height = d.Height;
+                        screens.Add(new(s, d.DeviceName, 0));
+                    }
+                    break;
+                case ScreenSource.Window:
+                    if (WindowList.Find(s.SourceName) is { } w)
+                    {
+                        s.Width = w.Width;
+                        s.Height = w.Height;
+                        screens.Add(new(s, null, w.Handle));
+                    }
+                    break;
+            }
+        }
+        // Один источник можно показать только один раз: второй захват того же дисплея лишь тратит ресурсы.
+        return new Scene(ws, screens.DistinctBy(s => s.Key).ToList(), IsStereo(ws, target));
+    }
+
+    private bool IsStereo(Workspace ws, DisplayInfo? target) => target is not null && ws.Stereo switch
+    {
+        StereoMode.Mono => false,
+        StereoMode.SideBySide => true,
+        _ => target.Width >= target.Height * 3 && VitureProtocol.VideoModes.FirstOrDefault(m => m.Code == Config.Glasses.VideoMode) is not { Stereo: false, Width: 3840 },
+    };
+
+    private async Task ApplyMonitorsCoreAsync()
+    {
+        var wanted = Workspace.VirtualScreens.Select(s => s.Clone()).ToList();
+        if (wanted.Count == 0 && _virtual.Count == 0 && VirtualDisplayDriver.State != DriverState.Running) return;
+        var target = _wantGlasses ? GlassesDisplay() : null;
+        bool arrange = Config.ArrangeDesktop;
+        string gpu = Config.VirtualGpu;
+        _virtual = await Task.Run(() => VirtualDisplayDriver.Apply(wanted, gpu.Length > 0 ? gpu : RenderEngine.AdapterNameFor(target?.DeviceName ?? Displays().FirstOrDefault(d => d.Primary)?.DeviceName), arrange));
+    }
+
+    private async Task PrepareGlassesAsync()
+    {
+        if (Glasses is not { } g) return;
+        _saved ??= (await g.GetAsync(VitureProtocol.GetDof), await g.GetAsync(VitureProtocol.GetNativeDisplayMode));
+        // Встроенное слежение очков выключаем: изображение стабилизирует сама программа.
+        await g.SetAsync(VitureProtocol.SetDof, 0);
+        if (!Config.Glasses.SetModeOnStart || _saved.Value.Mode == Config.Glasses.VideoMode) return;
+        SetStatus("Переключаю видеорежим очков…");
+        await g.SetAsync(VitureProtocol.SetNativeDisplayMode, Config.Glasses.VideoMode);
+        await Task.Delay(3000);
+    }
+
+    private async Task<DisplayInfo?> WaitForGlassesDisplayAsync()
+    {
+        bool extended = false;
+        for (int i = 0; i < 40; i++)
+        {
+            if (GlassesDisplay() is { } d)
+            {
+                if (d.CloneCount > 1 && !extended) { extended = true; DisplayManager.ExtendDesktop(); }
+                else
+                {
+                    if (DisplayManager.UseBestMode(d)) await Task.Delay(500);
+                    return GlassesDisplay();
+                }
+            }
+            else if (Glasses is null && Config.OutputDisplay.Length == 0 && i > 4) return null;
+            await Task.Delay(200);
+        }
+        return null;
+    }
+
+    private void StartEngine(DisplayInfo? target)
+    {
+        ScreenCapture.Compatible = Config.CompatibleCapture;
+        var engine = new RenderEngine(target, BuildScene(target), () => Glasses?.Pose ?? default);
+        engine.Stopped += error =>
+        {
+            if (!ReferenceEquals(Engine, engine)) return;
+            Engine = null;
+            if (target is null) Active = false;
+            SetStatus(error is null ? "Предпросмотр закрыт" : $"Ошибка вывода: {error.Message}");
+        };
+        Engine = engine;
+        SetThreadExecutionState(0x80000003);
+        SetStatus(target is null ? "Предпросмотр запущен" : $"Вывод в очки: {target.Width}×{target.Height} · {target.Hz} Гц");
+    }
+
+    private void CloseEngine()
+    {
+        var engine = Engine;
+        Engine = null;
+        engine?.Dispose();
+        SetThreadExecutionState(0x80000000);
+    }
+
+    private async Task StopCoreAsync(bool keepMonitors)
+    {
+        CloseEngine();
+        bool wasActive = Active;
+        Active = false;
+        if (!keepMonitors)
+        {
+            _virtual = [];
+            if (wasActive || VirtualDisplayDriver.State == DriverState.Running) await Task.Run(DisableMonitors);
+            if (_saved is { } s && Glasses is { } g && Config.Glasses.RestoreOnStop)
+            {
+                if (Config.Glasses.SetModeOnStart && s.Mode > 0 && s.Mode != Config.Glasses.VideoMode) await g.SetAsync(VitureProtocol.SetNativeDisplayMode, (byte)s.Mode);
+                if (s.Dof >= 0) await g.SetAsync(VitureProtocol.SetDof, (byte)s.Dof);
+            }
+            _saved = null;
+        }
+    }
+
+    private static void DisableMonitors()
+    {
+        if (VirtualDisplayDriver.IsAdministrator) VirtualDisplayDriver.SetEnabled(false);
+    }
+
+    private void SetStatus(string text)
+    {
+        Status = text;
+        Log.Info(text);
+        Changed?.Invoke();
+    }
+
+    /// <summary>Аварийное и обычное завершение: виртуальные мониторы не должны остаться без программы.</summary>
+    public void Dispose()
+    {
+        CloseEngine();
+        try
+        {
+            if (!Config.KeepVirtualMonitors && Active) DisableMonitors();
+            Active = false;
+            Glasses?.Dispose();
+        }
+        catch (Exception e) { Log.Error("Завершение", e); }
+    }
+
+    private struct POINT { public int X, Y; }
+    [DllImport("user32")] private static extern bool GetCursorPos(out POINT p);
+    [DllImport("user32")] private static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32")] private static extern short GetAsyncKeyState(int key);
+    [DllImport("kernel32")] private static extern uint SetThreadExecutionState(uint flags);
+}
+
+public sealed record WindowInfo(nint Handle, string Title, int Width, int Height);
+
+/// <summary>Окна приложений, которые можно вынести отдельным экраном.</summary>
+public static class WindowList
+{
+    public static List<WindowInfo> GetAll()
+    {
+        var result = new List<WindowInfo>();
+        EnumWindows((hwnd, _) =>
+        {
+            if (!IsWindowVisible(hwnd) || IsIconic(hwnd) || GetWindowLongW(hwnd, -20) is var ex && (ex & 0x80) != 0) return true;
+            if (DwmGetWindowAttribute(hwnd, 14, out int cloaked, 4) == 0 && cloaked != 0) return true;
+            GetWindowThreadProcessId(hwnd, out uint pid);
+            if (pid == Environment.ProcessId) return true;
+            var text = new StringBuilder(256);
+            if (GetWindowTextW(hwnd, text, text.Capacity) == 0) return true;
+            if (DwmGetWindowAttribute(hwnd, 9, out RECT r, 16) != 0) return true;
+            if (r.Right - r.Left >= 100 && r.Bottom - r.Top >= 100) result.Add(new(hwnd, text.ToString(), r.Right - r.Left, r.Bottom - r.Top));
+            return true;
+        }, 0);
+        return result;
+    }
+
+    public static WindowInfo? Find(string title)
+    {
+        if (title.Length == 0) return null;
+        var all = GetAll();
+        return all.FirstOrDefault(w => w.Title == title) ?? all.FirstOrDefault(w => w.Title.Contains(title, StringComparison.OrdinalIgnoreCase));
+    }
+
+    private struct RECT { public int Left, Top, Right, Bottom; }
+    private delegate bool WindowProc(nint hwnd, nint data);
+    [DllImport("user32")] private static extern bool EnumWindows(WindowProc proc, nint data);
+    [DllImport("user32")] private static extern bool IsWindowVisible(nint hwnd);
+    [DllImport("user32")] private static extern bool IsIconic(nint hwnd);
+    [DllImport("user32")] private static extern int GetWindowLongW(nint hwnd, int index);
+    [DllImport("user32", CharSet = CharSet.Unicode)] private static extern int GetWindowTextW(nint hwnd, StringBuilder text, int max);
+    [DllImport("user32")] private static extern uint GetWindowThreadProcessId(nint hwnd, out uint pid);
+    [DllImport("dwmapi")] private static extern int DwmGetWindowAttribute(nint hwnd, int attribute, out int value, int size);
+    [DllImport("dwmapi")] private static extern int DwmGetWindowAttribute(nint hwnd, int attribute, out RECT value, int size);
+}

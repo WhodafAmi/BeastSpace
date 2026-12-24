@@ -1,0 +1,9 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/BeastSpace.Core/BeastSpace.Core.csproj" />
+    <Project Path="src/BeastSpace/BeastSpace.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/BeastSpace.Tests/BeastSpace.Tests.csproj" />
+  </Folder>
+</Solution>

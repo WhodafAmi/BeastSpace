@@ -1,0 +1,57 @@
+using System.Windows;
+using System.Windows.Threading;
+using BeastSpace.Core;
+using BeastSpace.Platform;
+
+namespace BeastSpace;
+
+public partial class App : Application
+{
+    private Mutex? _single;
+    private Session? _session;
+
+    protected override async void OnStartup(StartupEventArgs e)
+    {
+        base.OnStartup(e);
+        if (e.Args is ["--check", _, ..])
+        {
+            ShutdownMode = ShutdownMode.OnExplicitShutdown;
+            Shutdown(await Diagnostics.CheckAsync(e.Args));
+            return;
+        }
+        if (e.Args is ["--shots", var folder])
+        {
+            ShutdownMode = ShutdownMode.OnExplicitShutdown;
+            var window = new MainWindow(new Session(AppConfig.CreateDefault())) { ShowActivated = false, WindowStartupLocation = WindowStartupLocation.Manual, Left = -20000, Height = 1500 };
+            window.Show();
+            await window.SaveShotsAsync(folder);
+            Shutdown();
+            return;
+        }
+        _single = new Mutex(true, "BeastSpace.SingleInstance", out bool first);
+        if (!first)
+        {
+            MessageBox.Show("BeastSpace уже запущен.", "BeastSpace", MessageBoxButton.OK, MessageBoxImage.Information);
+            Shutdown();
+            return;
+        }
+        DispatcherUnhandledException += OnUnhandled;
+        AppDomain.CurrentDomain.UnhandledException += (_, a) => { Log.Error("Сбой", a.ExceptionObject as Exception); _session?.Dispose(); };
+        _session = new Session(ConfigStore.Load(Session.ConfigPath));
+        MainWindow = new MainWindow(_session);
+        MainWindow.Show();
+    }
+
+    private static void OnUnhandled(object sender, DispatcherUnhandledExceptionEventArgs e)
+    {
+        Log.Error("Ошибка интерфейса", e.Exception);
+        MessageBox.Show(e.Exception.Message, "BeastSpace", MessageBoxButton.OK, MessageBoxImage.Error);
+        e.Handled = true;
+    }
+
+    protected override void OnExit(ExitEventArgs e)
+    {
+        _session?.Dispose();
+        base.OnExit(e);
+    }
+}

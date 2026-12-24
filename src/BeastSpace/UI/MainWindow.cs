@@ -1,0 +1,610 @@
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Interop;
+using System.Windows.Threading;
+using BeastSpace.Core;
+using BeastSpace.Platform;
+using BeastSpace.Rendering;
+using BeastSpace.UI;
+using Microsoft.Win32;
+
+namespace BeastSpace;
+
+public sealed class MainWindow : Window
+{
+    private readonly Session _session;
+    private readonly ContentControl _page = new();
+    private readonly TextBlock _status = Ui.Label("", 13), _stats = Ui.Label("", 12, color: Ui.Muted);
+    private readonly Button _start, _preview, _stop, _apply;
+    private readonly ListBox _nav = new() { BorderThickness = new Thickness(0), Background = System.Windows.Media.Brushes.Transparent };
+    private readonly SpaceMap _map = new() { Height = 300, Margin = new Thickness(0, 0, 0, 12) };
+    private readonly DispatcherTimer _second = new() { Interval = TimeSpan.FromSeconds(1) }, _fast = new() { Interval = TimeSpan.FromMilliseconds(50) };
+    private readonly (string Title, Func<UIElement> Build)[] _pages;
+    private readonly Dictionary<ushort, NumberRow> _glassesRows = [];
+    private Hotkeys? _hotkeys;
+    private ScreenConfig? _selected;
+    private TextBlock? _report;
+    private bool _busy, _closing, _glassesSeen, _saveNeeded;
+    private int _fastTicks;
+
+    private Workspace Ws => _session.Workspace;
+
+    public MainWindow(Session session)
+    {
+        _session = session;
+        Title = "BeastSpace — мониторы для VITURE Beast";
+        Width = 1180;
+        Height = 860;
+        MinWidth = 900;
+        MinHeight = 600;
+        Background = Ui.Back;
+        WindowStartupLocation = WindowStartupLocation.CenterScreen;
+        _pages = [("Экраны", ScreensPage), ("Изображение", ImagePage), ("Слежение", TrackingPage), ("Очки", GlassesPage), ("Клавиши", HotkeysPage), ("Система", SystemPage)];
+
+        _start = Ui.Button("▶ В очки", () => Run(() => _session.StartAsync(false)), true);
+        _preview = Ui.Button("Предпросмотр", () => Run(() => _session.StartAsync(true)));
+        _stop = Ui.Button("■ Стоп", () => Run(_session.StopAsync));
+        _apply = Ui.Button("Применить режимы мониторов", () => Run(async () => { _apply!.Visibility = Visibility.Collapsed; await _session.ApplyMonitorsAsync(); }), true);
+        _apply.Visibility = Visibility.Collapsed;
+        var buttons = Ui.Wrap(_start, _preview, _stop, Ui.Button("Центр", () => _session.Engine?.Recenter()), _apply);
+        var info = new StackPanel { Margin = new Thickness(0, 6, 0, 0) };
+        info.Children.Add(_status);
+        info.Children.Add(_stats);
+        var header = new StackPanel { Margin = new Thickness(0, 0, 0, 12) };
+        header.Children.Add(buttons);
+        header.Children.Add(info);
+
+        foreach (var (title, _) in _pages) _nav.Items.Add(new ListBoxItem { Content = title, Padding = new Thickness(14, 10, 14, 10), FontSize = 14 });
+        _nav.SelectionChanged += (_, _) => ShowPage();
+
+        var root = new Grid { Margin = new Thickness(14) };
+        root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(170) });
+        root.ColumnDefinitions.Add(new ColumnDefinition());
+        root.Children.Add(_nav);
+        var right = new DockPanel { Margin = new Thickness(14, 0, 0, 0) };
+        DockPanel.SetDock(header, Dock.Top);
+        right.Children.Add(header);
+        right.Children.Add(new ScrollViewer { Content = _page, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Padding = new Thickness(0, 0, 14, 0) });
+        Grid.SetColumn(right, 1);
+        root.Children.Add(right);
+        Content = root;
+
+        _map.SelectionChanged += s => { _selected = s; ShowPage(); };
+        _map.Moved += _ => SceneChanged();
+        _session.Changed += () => Dispatcher.BeginInvoke(Refresh);
+        _session.GlassesReported += (id, value) => Dispatcher.BeginInvoke(() => { if (_glassesRows.TryGetValue(id, out var row)) row.Show(value); });
+        _second.Tick += async (_, _) => { if (_busy) return; await _session.TickAsync(); Refresh(); if (_saveNeeded) Save(); };
+        _fast.Tick += (_, _) => FastTick();
+        _nav.SelectedIndex = 0;
+        Refresh();
+    }
+
+    protected override void OnSourceInitialized(EventArgs e)
+    {
+        base.OnSourceInitialized(e);
+        _hotkeys = new Hotkeys(new WindowInteropHelper(this).Handle, OnHotkey);
+        RegisterHotkeys();
+        _second.Start();
+        _fast.Start();
+    }
+
+    protected override async void OnClosing(CancelEventArgs e)
+    {
+        base.OnClosing(e);
+        if (_closing) return;
+        e.Cancel = true;
+        _closing = true;
+        _second.Stop();
+        _fast.Stop();
+        _hotkeys?.Dispose();
+        IsEnabled = false;
+        _status.Text = "Завершаю работу…";
+        // Close() нельзя звать, пока обрабатывается это же событие.
+        await Dispatcher.Yield(DispatcherPriority.Background);
+        try { Save(); await _session.StopAsync(); }
+        catch (Exception ex) { Log.Error("Закрытие", ex); }
+        Close();
+    }
+
+    private void ShowPage()
+    {
+        _glassesRows.Clear();
+        _report = null;
+        if (_map.Parent is Panel p) p.Children.Remove(_map);
+        if (_nav.SelectedIndex >= 0) _page.Content = _pages[_nav.SelectedIndex].Build();
+    }
+
+    /// <summary>Снимки всех страниц для проверки вёрстки (ключ --shots). Настройки при этом не сохраняются.</summary>
+    public async Task SaveShotsAsync(string folder)
+    {
+        _second.Stop();
+        _closing = true;
+        Directory.CreateDirectory(folder);
+        for (int i = 0; i < _pages.Length; i++)
+        {
+            _nav.SelectedIndex = i;
+            await Task.Delay(300);
+            var root = (FrameworkElement)Content;
+            var bitmap = new System.Windows.Media.Imaging.RenderTargetBitmap((int)ActualWidth, (int)ActualHeight, 96, 96, System.Windows.Media.PixelFormats.Pbgra32);
+            var visual = new System.Windows.Media.DrawingVisual();
+            using (var dc = visual.RenderOpen())
+            {
+                dc.DrawRectangle(Ui.Back, null, new Rect(0, 0, ActualWidth, ActualHeight));
+                dc.DrawRectangle(new System.Windows.Media.VisualBrush(root) { Stretch = System.Windows.Media.Stretch.None, AlignmentX = System.Windows.Media.AlignmentX.Left, AlignmentY = System.Windows.Media.AlignmentY.Top }, null, new Rect(0, 0, root.ActualWidth, root.ActualHeight));
+            }
+            bitmap.Render(visual);
+            var encoder = new System.Windows.Media.Imaging.PngBitmapEncoder();
+            encoder.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(bitmap));
+            using var file = File.Create(Path.Combine(folder, $"{i + 1}.png"));
+            encoder.Save(file);
+        }
+    }
+
+    private async void Run(Func<Task> action)
+    {
+        if (_busy) return;
+        _busy = true;
+        Refresh();
+        try { Save(); await action(); }
+        catch (Exception e)
+        {
+            Log.Error("Действие", e);
+            MessageBox.Show(this, e.Message, "BeastSpace", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+        finally { _busy = false; Refresh(); }
+    }
+
+    private void Save() { _saveNeeded = false; _session.SaveConfig(); }
+    private void SceneChanged() { _saveNeeded = true; _session.UpdateScene(); _map.InvalidateVisual(); }
+    private void ModesChanged()
+    {
+        _saveNeeded = true;
+        _map.InvalidateVisual();
+        if (_session.Active) _apply.Visibility = Visibility.Visible;
+    }
+
+    private void Refresh()
+    {
+        _status.Text = _session.Status;
+        _start.IsEnabled = _preview.IsEnabled = !_busy;
+        _stop.IsEnabled = !_busy && _session.Active;
+        if (!_session.Active) _apply.Visibility = Visibility.Collapsed;
+        bool glasses = _session.Glasses is not null;
+        if (glasses != _glassesSeen) { _glassesSeen = glasses; if (_nav.SelectedIndex == 3) ShowPage(); }
+        if (_report is not null) _report.Text = Diagnostics.Report(_session);
+    }
+
+    private void FastTick()
+    {
+        _session.TickCursor();
+        if (++_fastTicks % 2 != 0) return;
+        var stats = _session.Engine?.Stats;
+        string sensors = _session.Glasses is { } g ? $"Beast: датчики {g.ImuRate:F0} Гц{(g.BiasReady ? "" : ", калибровка — подержите очки неподвижно секунду")}" : "Очки по USB не найдены";
+        _stats.Text = stats is null ? sensors : $"{sensors} · {stats.Width}×{stats.Height}{(stats.Stereo ? " 3D" : "")} · {stats.Fps:F0} кадр/с · {stats.CpuMs:F1} мс";
+        _map.Gaze = stats is null ? null : (stats.YawDeg, stats.PitchDeg);
+        if (_map.Parent is not null) _map.InvalidateVisual();
+    }
+
+    private void RegisterHotkeys()
+    {
+        var failed = _hotkeys!.Register(_session.Config.Hotkeys);
+        if (failed.Count > 0) Log.Warn($"Сочетания заняты: {string.Join(", ", failed)}.");
+    }
+
+    private async void OnHotkey(HotkeyAction action)
+    {
+        try
+        {
+            switch (action)
+            {
+                case HotkeyAction.Recenter: _session.Engine?.Recenter(); break;
+                case HotkeyAction.ToggleOutput: if (_session.Engine is { } e) e.Hidden = !e.Hidden; break;
+                case HotkeyAction.CycleFollow: Ws.Follow = (FollowMode)(((int)Ws.Follow + 1) % 3); SceneChanged(); if (_nav.SelectedIndex == 2) ShowPage(); break;
+                case HotkeyAction.CursorToGaze: _session.CursorToGaze(); break;
+                case HotkeyAction.FocusScreenHere: if (_session.BringCursorScreenHere() is not null) { _saveNeeded = true; if (_nav.SelectedIndex == 0) ShowPage(); } break;
+                case HotkeyAction.ZoomIn: Ws.Zoom = Math.Min(400, Ws.Zoom * 1.1); SceneChanged(); break;
+                case HotkeyAction.ZoomOut: Ws.Zoom = Math.Max(25, Ws.Zoom / 1.1); SceneChanged(); break;
+                case HotkeyAction.BrightnessUp: await Step(VitureProtocol.GetBrightness, VitureProtocol.SetBrightness, VitureProtocol.ReportBrightness, 1, VitureProtocol.MaxBrightness); break;
+                case HotkeyAction.BrightnessDown: await Step(VitureProtocol.GetBrightness, VitureProtocol.SetBrightness, VitureProtocol.ReportBrightness, -1, VitureProtocol.MaxBrightness); break;
+                case HotkeyAction.FilmDarker: await Step(VitureProtocol.GetFilm, VitureProtocol.SetFilm, VitureProtocol.ReportFilm, 1, VitureProtocol.MaxFilm); break;
+                case HotkeyAction.FilmLighter: await Step(VitureProtocol.GetFilm, VitureProtocol.SetFilm, VitureProtocol.ReportFilm, -1, VitureProtocol.MaxFilm); break;
+                case HotkeyAction.NextWorkspace:
+                    int i = _session.Config.Workspaces.IndexOf(Ws);
+                    SelectWorkspace(_session.Config.Workspaces[(i + 1) % _session.Config.Workspaces.Count].Name);
+                    if (_session.Active) Run(_session.ApplyMonitorsAsync);
+                    break;
+            }
+        }
+        catch (Exception ex) { Log.Error($"Клавиша {action}", ex); }
+    }
+
+    private async Task Step(ushort get, ushort set, ushort report, int delta, int max)
+    {
+        if (_session.Glasses is not { } g || await g.GetAsync(get) is var now && now < 0) return;
+        int next = Math.Clamp(now + delta, 0, max);
+        if (next != now && await SendLevel(g, set, next) && _glassesRows.TryGetValue(report, out var row)) row.Show(next);
+    }
+
+    /// <summary>Яркость и громкость очки ждут двумя байтами, затемнение — одним.</summary>
+    private static Task<bool> SendLevel(GlassesDevice g, ushort id, int value) =>
+        id is VitureProtocol.SetBrightness or VitureProtocol.SetVolume ? g.SetAsync(id, (byte)value, 0) : g.SetAsync(id, (byte)value);
+
+    // ───────────── Экраны ─────────────
+
+    private UIElement ScreensPage()
+    {
+        if (_selected is null || !Ws.Screens.Contains(_selected)) _selected = Ws.Screens.FirstOrDefault();
+        _map.Screens = Ws.Screens;
+        _map.Selected = _selected;
+        _map.FovHorizontal = Math.Atan(ScreenGeometry.TanHalfHorizontal(Ws.FovDiagonal)) * 360 / Math.PI;
+        var config = _session.Config;
+        var workspaces = Ui.Combo(config.Workspaces.Select(w => (w.Name, w.Name)), Ws.Name, SelectWorkspace);
+        workspaces.MinWidth = 190;
+        workspaces.Margin = new Thickness(0, 0, 8, 0);
+        var layouts = Ui.Combo(Layouts.All, "", id =>
+        {
+            Ws.Screens = Layouts.Build(id, Ws.Screens.FirstOrDefault(s => s.Source == ScreenSource.Virtual)?.Hz ?? 60);
+            _selected = Ws.Screens[0];
+            ModesChanged();
+            Dispatcher.BeginInvoke(ShowPage);
+        });
+        layouts.MinWidth = 210;
+        layouts.Margin = new Thickness(0, 0, 8, 0);
+
+        var page = new StackPanel();
+        page.Children.Add(Ui.Section("Рабочее пространство", Ui.Wrap(workspaces,
+            Ui.Button("Новое", () => AddWorkspace(new Workspace { Name = "Пространство", Screens = Layouts.Build("one", 60) })),
+            Ui.Button("Копия", () => { var w = Ws.Clone(); w.Name += " — копия"; AddWorkspace(w); }),
+            Ui.Button("Экспорт…", ExportWorkspace), Ui.Button("Импорт…", ImportWorkspace),
+            Ui.Button("Удалить", DeleteWorkspace)),
+            Ui.Row("Название", Ui.Input(Ws.Name, RenameWorkspace)),
+            Ui.Row("Готовая раскладка", layouts)));
+        page.Children.Add(_map);
+        page.Children.Add(Ui.Wrap(
+            Ui.Button("+ Монитор", () => AddScreen(new ScreenConfig { Source = ScreenSource.Virtual })),
+            Ui.Button("+ Физический экран", () => AddScreen(new ScreenConfig { Source = ScreenSource.Physical, Name = "Экран ПК", SourceName = Session.Displays().FirstOrDefault(d => d is { IsVirtual: false, IsGlasses: false })?.DeviceName ?? "" })),
+            Ui.Button("+ Окно программы", () => AddScreen(new ScreenConfig { Source = ScreenSource.Window, Name = "Окно" })),
+            Ui.Button("Дублировать", () => { if (_selected is { } s) AddScreen(s.Clone(true)); }),
+            Ui.Button("Удалить экран", () => { if (_selected is { } s) { Ws.Screens.Remove(s); _selected = null; ModesChanged(); _session.UpdateScene(); ShowPage(); } })));
+        if (_selected is { } screen) page.Children.Add(ScreenEditor(screen));
+        return page;
+    }
+
+    private UIElement ScreenEditor(ScreenConfig s)
+    {
+        var panel = new StackPanel { Margin = new Thickness(0, 10, 0, 0) };
+        var source = new List<UIElement>
+        {
+            Ui.Row("Название", Ui.Input(s.Name, t => { if (t.Trim().Length > 0) s.Name = t.Trim(); SceneChanged(); })),
+            Ui.Row("Источник", Ui.Combo([(ScreenSource.Virtual, "Виртуальный монитор"), (ScreenSource.Physical, "Физический экран ПК"), (ScreenSource.Window, "Окно программы")], s.Source,
+                v => { s.Source = v; s.SourceName = ""; ModesChanged(); Dispatcher.BeginInvoke(ShowPage); })),
+            Ui.Check("Включён", s.Enabled, v => { s.Enabled = v; ModesChanged(); _session.UpdateScene(); }),
+        };
+        if (s.Source == ScreenSource.Virtual)
+        {
+            var presets = new (string, string)[] { ("1920×1080", "Full HD 16:9"), ("1920×1200", "WUXGA 16:10 (родное для Beast)"), ("2560×1440", "QHD 16:9"), ("2560×1600", "16:10"), ("3440×1440", "UltraWide 21:9"), ("3840×1080", "Super Ultrawide 32:9"), ("5120×1440", "32:9"), ("3840×2160", "4K"), ("1080×1920", "вертикальный Full HD"), ("1440×2560", "вертикальный QHD") };
+            source.Add(Ui.Row("Готовое разрешение", Ui.Combo(presets.Select(p => (p.Item1, $"{p.Item1} — {p.Item2}")), $"{s.Width}×{s.Height}", v =>
+            {
+                var wh = v.Split('×');
+                double angle = s.AngularWidth;
+                (s.Width, s.Height) = (int.Parse(wh[0]), int.Parse(wh[1]));
+                s.SetAngularWidth(angle);
+                ModesChanged();
+                Dispatcher.BeginInvoke(ShowPage);
+            })));
+            source.Add(new NumberRow("Ширина", 640, 7680, 2, s.Width, "пкс", v => { s.Width = (int)v; ModesChanged(); }));
+            source.Add(new NumberRow("Высота", 480, 4320, 2, s.Height, "пкс", v => { s.Height = (int)v; ModesChanged(); }));
+            source.Add(new NumberRow("Частота", 24, 240, 1, s.Hz, "Гц", v => { s.Hz = (int)v; ModesChanged(); }));
+            source.Add(Ui.Row("Масштаб Windows", Ui.Combo(new[] { 100, 125, 150, 175, 200, 225, 250, 300 }.Select(p => (p, $"{p}%")), s.ScalePercent, v => { s.ScalePercent = v; ModesChanged(); })));
+        }
+        else if (s.Source == ScreenSource.Physical)
+            source.Add(Ui.Row("Экран", Ui.Combo(Session.Displays().Where(d => !d.IsVirtual).Select(d => (d.DeviceName, d.Title)), s.SourceName, v => { s.SourceName = v; SceneChanged(); })));
+        else
+        {
+            source.Add(Ui.Row("Окно", Ui.Combo(WindowList.GetAll().Select(w => (w.Title, w.Title)), s.SourceName, v => { s.SourceName = v; SceneChanged(); Dispatcher.BeginInvoke(ShowPage); })));
+            source.Add(Ui.Row("Или часть заголовка", Ui.Input(s.SourceName, v => { s.SourceName = v; SceneChanged(); })));
+        }
+        panel.Children.Add(Ui.Section(s.Name, [.. source]));
+
+        NumberRow? diagonal = null, angular = null;
+        void SizeChanged() { diagonal!.Show(s.DiagonalInches); angular!.Show(s.AngularWidth); SceneChanged(); }
+        diagonal = new NumberRow("Диагональ", 5, 300, 0.5, s.DiagonalInches, "″", v => { s.DiagonalInches = v; SizeChanged(); });
+        angular = new NumberRow("Ширина в поле зрения", 5, 150, 0.5, s.AngularWidth, "°", v => { s.SetAngularWidth(v); SizeChanged(); });
+        panel.Children.Add(Ui.Section("Положение и форма",
+            new NumberRow("Влево / вправо", -180, 180, 0.1, s.Yaw, "°", v => { s.Yaw = v; SceneChanged(); }),
+            new NumberRow("Вниз / вверх", -85, 85, 0.1, s.Pitch, "°", v => { s.Pitch = v; SceneChanged(); }),
+            new NumberRow("Расстояние", 0.3, 20, 0.05, s.Distance, "м", v => { s.Distance = v; SizeChanged(); }),
+            diagonal, angular,
+            new NumberRow("Изогнутость", 0, 100, 1, s.Curvature, "%", v => { s.Curvature = v; SceneChanged(); }),
+            new NumberRow("Поворот панели", -180, 180, 0.5, s.Roll, "°", v => { s.Roll = v; SceneChanged(); }),
+            new NumberRow("Наклон вперёд / назад", -80, 80, 0.5, s.TiltX, "°", v => { s.TiltX = v; SceneChanged(); }),
+            new NumberRow("Разворот вбок", -80, 80, 0.5, s.TiltY, "°", v => { s.TiltY = v; SceneChanged(); }),
+            new NumberRow("Непрозрачность", 5, 100, 1, s.Opacity, "%", v => { s.Opacity = v; SceneChanged(); }),
+            Ui.Check("Закрепить перед глазами (не остаётся в пространстве)", s.HeadLocked, v => { s.HeadLocked = v; SceneChanged(); })));
+        return panel;
+    }
+
+    private void AddScreen(ScreenConfig s)
+    {
+        if (s.Source == ScreenSource.Virtual && Ws.VirtualScreens.Count() >= VddSettings.MaxMonitors)
+        {
+            MessageBox.Show(this, $"Поддерживается до {VddSettings.MaxMonitors} виртуальных мониторов.", Title);
+            return;
+        }
+        // Новый экран встаёт справа от самого правого.
+        if (Ws.Screens.Count > 0)
+        {
+            var last = Ws.Screens.MaxBy(x => x.Yaw)!;
+            if (s.Source != ScreenSource.Virtual || s.DiagonalInches == 60) s.SetAngularWidth(40);
+            s.Yaw = Math.Round(Math.Min(170, last.Yaw + (last.AngularWidth + s.AngularWidth) / 2 + 2), 1);
+            s.Pitch = last.Pitch;
+        }
+        if (s.Source == ScreenSource.Virtual) s.Name = $"Монитор {Ws.Screens.Count + 1}";
+        Ws.Screens.Add(s);
+        _selected = s;
+        if (s.Source == ScreenSource.Virtual) ModesChanged(); else SceneChanged();
+        ShowPage();
+    }
+
+    private void SelectWorkspace(string name)
+    {
+        _session.Config.ActiveWorkspace = name;
+        _selected = null;
+        ModesChanged();
+        SceneChanged();
+        Dispatcher.BeginInvoke(ShowPage);
+    }
+
+    private void AddWorkspace(Workspace w)
+    {
+        _session.Config.Workspaces.Add(w);
+        _session.Config.Normalize();
+        SelectWorkspace(w.Name);
+    }
+
+    private void RenameWorkspace(string name)
+    {
+        name = name.Trim();
+        if (name.Length == 0 || name == Ws.Name || _session.Config.Workspaces.Any(w => w.Name == name)) return;
+        var w = Ws;
+        w.Name = name;
+        _session.Config.ActiveWorkspace = name;
+        _saveNeeded = true;
+        Dispatcher.BeginInvoke(ShowPage);
+    }
+
+    private void DeleteWorkspace()
+    {
+        if (_session.Config.Workspaces.Count < 2) { MessageBox.Show(this, "Это единственное пространство.", Title); return; }
+        if (MessageBox.Show(this, $"Удалить «{Ws.Name}»?", Title, MessageBoxButton.YesNo) != MessageBoxResult.Yes) return;
+        _session.Config.Workspaces.Remove(Ws);
+        SelectWorkspace(_session.Config.Workspaces[0].Name);
+    }
+
+    private void ExportWorkspace()
+    {
+        var d = new SaveFileDialog { Filter = "Пространство BeastSpace|*.beastspace.json", FileName = $"{string.Join('_', Ws.Name.Split(Path.GetInvalidFileNameChars()))}.beastspace.json" };
+        if (d.ShowDialog(this) == true) File.WriteAllText(d.FileName, System.Text.Json.JsonSerializer.Serialize(Ws, ConfigStore.Json));
+    }
+
+    private void ImportWorkspace()
+    {
+        var d = new OpenFileDialog { Filter = "Пространство BeastSpace|*.json" };
+        if (d.ShowDialog(this) != true) return;
+        try
+        {
+            var w = System.Text.Json.JsonSerializer.Deserialize<Workspace>(File.ReadAllText(d.FileName), ConfigStore.Json);
+            if (w?.Screens is null) throw new System.Text.Json.JsonException("в файле нет экранов");
+            AddWorkspace(w);
+        }
+        catch (System.Text.Json.JsonException e) { MessageBox.Show(this, $"Файл не подходит: {e.Message}", Title); }
+    }
+
+    // ───────────── Изображение и слежение ─────────────
+
+    private UIElement ImagePage()
+    {
+        var w = Ws;
+        NumberRow Row(string label, double min, double max, double step, double value, string unit, Action<double> set) => new(label, min, max, step, value, unit, v => { set(v); SceneChanged(); });
+        var page = new StackPanel();
+        page.Children.Add(Ui.Section("Оптика",
+            Ui.Row("Режим 3D", Ui.Combo([(StereoMode.Auto, "Авто — по видеорежиму очков"), (StereoMode.Mono, "2D — одна картинка на оба глаза"), (StereoMode.SideBySide, "3D — стереопара рядом")], w.Stereo, v => { w.Stereo = v; SceneChanged(); })),
+            Row("Поле зрения (диагональ)", 30, 100, 0.1, w.FovDiagonal, "°", v => w.FovDiagonal = v),
+            Row("Расстояние между зрачками", 50, 80, 0.5, w.IpdMm, "мм", v => w.IpdMm = v),
+            Row("Общий масштаб", 25, 400, 1, w.Zoom, "%", v => w.Zoom = v),
+            Row("Сдвиг по горизонтали", -15, 15, 0.1, w.OffsetX, "°", v => w.OffsetX = v),
+            Row("Сдвиг по вертикали", -15, 15, 0.1, w.OffsetY, "°", v => w.OffsetY = v),
+            Ui.Label("Если при повороте головы экраны «плывут», подстройте поле зрения: у Beast паспортные 58°.", 12, color: Ui.Muted)));
+        page.Children.Add(Ui.Section("Картинка",
+            Row("Резкость текста", 0, 150, 1, w.Sharpness, "%", v => w.Sharpness = v),
+            Row("Яркость", 10, 150, 1, w.Brightness, "%", v => w.Brightness = v),
+            Row("Контраст", 50, 200, 1, w.Contrast, "%", v => w.Contrast = v),
+            Row("Насыщенность", 0, 200, 1, w.Saturation, "%", v => w.Saturation = v),
+            Row("Гамма", 50, 200, 1, w.Gamma, "%", v => w.Gamma = v),
+            Row("Тёплый оттенок", 0, 100, 1, w.Warmth, "%", v => w.Warmth = v)));
+        page.Children.Add(Ui.Section("Внимание",
+            Row("Затемнять остальные экраны", 0, 95, 1, w.DimUnfocused, "%", v => w.DimUnfocused = v),
+            Ui.Check("Рамка вокруг экрана, на который смотрю", w.FocusBorder, v => { w.FocusBorder = v; SceneChanged(); }),
+            Ui.Check("Вертикальная синхронизация (без разрывов кадра)", w.VSync, v => { w.VSync = v; SceneChanged(); }),
+            Ui.Wrap(Ui.Button("Сбросить изображение", () =>
+            {
+                var d = new Workspace();
+                (w.Stereo, w.FovDiagonal, w.IpdMm, w.Zoom, w.OffsetX, w.OffsetY) = (d.Stereo, d.FovDiagonal, d.IpdMm, d.Zoom, 0, 0);
+                (w.Sharpness, w.Brightness, w.Contrast, w.Saturation, w.Gamma, w.Warmth, w.DimUnfocused, w.FocusBorder, w.VSync) = (d.Sharpness, 100, 100, 100, 100, 0, 0, false, true);
+                SceneChanged();
+                ShowPage();
+            }))));
+        return page;
+    }
+
+    private UIElement TrackingPage()
+    {
+        var w = Ws;
+        NumberRow Row(string label, double min, double max, double step, double value, string unit, Action<double> set) => new(label, min, max, step, value, unit, v => { set(v); SceneChanged(); });
+        var page = new StackPanel();
+        page.Children.Add(Ui.Section("Поведение экранов",
+            Ui.Row("Режим", Ui.Combo([(FollowMode.Anchored, "Закреплены в пространстве (3DoF)"), (FollowMode.SmoothFollow, "Плавно следуют за взглядом"), (FollowMode.HeadLocked, "Жёстко перед глазами")], w.Follow, v => { w.Follow = v; SceneChanged(); })),
+            Row("Начинать следовать после", 2, 60, 1, w.FollowThreshold, "°", v => w.FollowThreshold = v),
+            Row("Скорость следования", 0.5, 12, 0.1, w.FollowSpeed, "", v => w.FollowSpeed = v),
+            Ui.Check("Центрировать и по высоте", w.RecenterPitch, v => { w.RecenterPitch = v; SceneChanged(); }),
+            Ui.Check("Не наклонять картинку вместе с головой", w.LockRoll, v => { w.LockRoll = v; SceneChanged(); })));
+        page.Children.Add(Ui.Section("Датчики",
+            Row("Сглаживание дрожания", 0, 100, 1, w.Smoothing, "%", v => w.Smoothing = v),
+            Row("Упреждение движения", 0, 60, 1, w.PredictionMs, "мс", v => w.PredictionMs = v),
+            Ui.Row("Частота датчиков", Ui.Combo(VitureProtocol.ImuRates.Select((hz, i) => (i, $"{hz} Гц")), _session.Config.Glasses.ImuRateCode, v =>
+            {
+                _session.Config.Glasses.ImuRateCode = v;
+                _saveNeeded = true;
+                if (_session.Glasses is { } g) Run(() => g.StartImuAsync(v));
+            })),
+            Ui.Wrap(Ui.Button("Калибровать гироскоп", () =>
+            {
+                if (_session.Glasses is not { } g) { MessageBox.Show(this, "Сначала подключите очки.", Title); return; }
+                MessageBox.Show(this, "Положите очки на стол, нажмите OK и не трогайте их две секунды.", Title);
+                g.Recalibrate();
+            })),
+            Ui.Label("Экраны отстают от головы — увеличьте упреждение. Забегают вперёд — уменьшите. Дрожат в покое — добавьте сглаживание.", 12, color: Ui.Muted)));
+        return page;
+    }
+
+    // ───────────── Очки ─────────────
+
+    private UIElement GlassesPage()
+    {
+        var page = new StackPanel();
+        var cfg = _session.Config.Glasses;
+        page.Children.Add(Ui.Section("При запуске вывода",
+            Ui.Row("Видеорежим", Ui.Combo(VitureProtocol.VideoModes.Select(m => (m.Code, m.Name)), cfg.VideoMode, v => { cfg.VideoMode = v; _saveNeeded = true; })),
+            Ui.Check("Переключать очки в этот режим", cfg.SetModeOnStart, v => { cfg.SetModeOnStart = v; _saveNeeded = true; }),
+            Ui.Check("Возвращать прежние настройки после остановки", cfg.RestoreOnStop, v => { cfg.RestoreOnStop = v; _saveNeeded = true; })));
+        var live = new StackPanel();
+        live.Children.Add(Ui.Label(_session.Glasses is null ? "Очки не найдены. Подключите Beast кабелем USB-C и закройте SpaceWalker." : "Читаю настройки очков…", color: Ui.Muted));
+        page.Children.Add(live);
+        if (_session.Glasses is { } g) FillGlasses(live, g);
+        return page;
+    }
+
+    private async void FillGlasses(StackPanel panel, GlassesDevice g)
+    {
+        GlassesState s;
+        try { s = await g.ReadStateAsync(); }
+        catch (Exception e) { Log.Error("Чтение настроек очков", e); return; }
+        if (!ReferenceEquals(_session.Glasses, g) || _nav.SelectedIndex != 3) return;
+        panel.Children.Clear();
+
+        NumberRow Level(string label, int min, int max, int value, ushort set, ushort report)
+        {
+            // Ползунок шлёт команды быстрее, чем очки отвечают: отправляем только последнее значение.
+            int wanted = value;
+            bool sending = false;
+            var row = new NumberRow(label, min, max, 1, Math.Max(min, value), "", async v =>
+            {
+                wanted = (int)v;
+                if (sending) return;
+                sending = true;
+                try { int sent; do { sent = wanted; await SendLevel(g, set, sent); } while (sent != wanted); }
+                finally { sending = false; }
+            }) { IsEnabled = value >= 0 };
+            if (report != 0) _glassesRows[report] = row;
+            return row;
+        }
+
+        panel.Children.Add(Ui.Section("Экран и звук",
+            Level("Яркость", 0, VitureProtocol.MaxBrightness, s.Brightness, VitureProtocol.SetBrightness, VitureProtocol.ReportBrightness),
+            Level("Затемнение линз", 0, VitureProtocol.MaxFilm, s.Film, VitureProtocol.SetFilm, VitureProtocol.ReportFilm),
+            Level("Громкость", 0, VitureProtocol.MaxVolume, s.Volume, VitureProtocol.SetVolume, VitureProtocol.ReportVolume),
+            Level("Заполнение подсветки", 1, 99, s.DutyCycle, VitureProtocol.SetDutyCycle, 0),
+            Ui.Label("Меньшее заполнение делает движение чётче, но темнее.", 12, color: Ui.Muted)));
+        panel.Children.Add(Ui.Section("Встроенный режим очков (когда BeastSpace не выводит картинку)",
+            Ui.Row("Видеорежим сейчас", Ui.Combo(VitureProtocol.VideoModes.Select(m => (m.Code, m.Name)), (byte)Math.Max(0, s.VideoMode), v => Run(() => g.SetAsync(VitureProtocol.SetNativeDisplayMode, v)))),
+            Ui.Row("Слежение очков", Ui.Combo([(0, "Выключено"), (1, "3DoF — закрепить картинку"), (2, "Плавное следование")], s.Dof, v => Run(() => g.SetAsync(VitureProtocol.SetDof, (byte)v)))),
+            Level("Размер картинки", 0, 4, s.Size, VitureProtocol.SetSize, 0),
+            Level("Расстояние", 1, 9, s.Distance, VitureProtocol.SetDistance, 0),
+            Ui.Check("Картинка в углу (Side Mode)", s.SideMode == 1, v => Run(() => g.SetAsync(VitureProtocol.SetSideMode, (byte)(v ? 1 : 0)))),
+            Ui.Wrap(Ui.Button("Центрировать в очках", () => Run(() => g.SetAsync(VitureProtocol.Recenter, 0))))));
+        panel.Children.Add(Ui.Section("Устройство",
+            Ui.Row("Прошивка", Ui.Label(s.Firmware)),
+            Ui.Row("USB", Ui.Label($"35CA:{g.ProductId:X4}")),
+            Ui.Row("Датчик ношения", Ui.Label(s.Worn switch { true => "надеты", false => "сняты", _ => "нет данных" })),
+            Ui.Row("Температура датчика", Ui.Label($"{g.Temperature:F1} °C"))));
+    }
+
+    // ───────────── Клавиши ─────────────
+
+    private static readonly Dictionary<HotkeyAction, string> ActionNames = new()
+    {
+        [HotkeyAction.Recenter] = "Центрировать экраны", [HotkeyAction.ToggleOutput] = "Скрыть / показать картинку", [HotkeyAction.CycleFollow] = "Сменить режим следования",
+        [HotkeyAction.CursorToGaze] = "Курсор туда, куда смотрю", [HotkeyAction.FocusScreenHere] = "Экран с курсором — сюда", [HotkeyAction.ZoomIn] = "Крупнее", [HotkeyAction.ZoomOut] = "Мельче",
+        [HotkeyAction.BrightnessUp] = "Яркость очков +", [HotkeyAction.BrightnessDown] = "Яркость очков −", [HotkeyAction.FilmDarker] = "Линзы темнее", [HotkeyAction.FilmLighter] = "Линзы светлее",
+        [HotkeyAction.NextWorkspace] = "Следующее пространство",
+    };
+
+    private UIElement HotkeysPage()
+    {
+        var failed = _hotkeys?.Register(_session.Config.Hotkeys) ?? [];
+        var rows = _session.Config.Hotkeys.Select(h =>
+        {
+            var box = new TextBox { Text = h.Keys, IsReadOnly = true, MinHeight = 32, VerticalContentAlignment = VerticalAlignment.Center, Foreground = failed.Contains(h.Action) ? Ui.Warn : Ui.Text };
+            box.GotKeyboardFocus += (_, _) => { _hotkeys?.Clear(); box.Text = "Нажмите сочетание… (Delete — убрать)"; };
+            box.LostKeyboardFocus += (_, _) => { box.Text = h.Keys; RegisterHotkeys(); };
+            box.PreviewKeyDown += (_, e) =>
+            {
+                var key = e.Key == Key.System ? e.SystemKey : e.Key;
+                if (key is Key.Tab) return;
+                e.Handled = true;
+                if (key is Key.LeftCtrl or Key.RightCtrl or Key.LeftAlt or Key.RightAlt or Key.LeftShift or Key.RightShift or Key.LWin or Key.RWin) return;
+                if (key is Key.Delete or Key.Back) h.Keys = "";
+                else if (Keyboard.Modifiers == ModifierKeys.None && key is < Key.F1 or > Key.F24) return;
+                else h.Keys = Hotkeys.Format(Keyboard.Modifiers, key);
+                _saveNeeded = true;
+                Dispatcher.BeginInvoke(ShowPage);
+            };
+            return (UIElement)Ui.Row(ActionNames[h.Action] + (failed.Contains(h.Action) ? " (занято)" : ""), box);
+        }).ToList();
+        rows.Add(Ui.Wrap(Ui.Button("Вернуть стандартные", () => { _session.Config.Hotkeys = AppConfig.DefaultHotkeys(); _saveNeeded = true; ShowPage(); })));
+        return Ui.Section("Горячие клавиши работают поверх любых программ", [.. rows]);
+    }
+
+    // ───────────── Система ─────────────
+
+    private UIElement SystemPage()
+    {
+        var c = _session.Config;
+        CheckBox Option(string text, bool value, Action<bool> set) => Ui.Check(text, value, v => { set(v); _saveNeeded = true; });
+        var outputs = new List<(string, string)> { ("", "Авто — найти VITURE") };
+        outputs.AddRange(Session.Displays().Where(d => !d.IsVirtual).Select(d => (d.DeviceName, d.Title)));
+        if (outputs.All(o => o.Item1 != c.OutputDisplay)) outputs.Add((c.OutputDisplay, $"{c.OutputDisplay} (не подключён)"));
+        _report = new TextBlock { Text = Diagnostics.Report(_session), FontFamily = new System.Windows.Media.FontFamily("Consolas"), FontSize = 12, Foreground = Ui.Text, TextWrapping = TextWrapping.Wrap };
+        var page = new StackPanel();
+        page.Children.Add(Ui.Section("Вывод",
+            Ui.Row("Дисплей очков", Ui.Combo(outputs, c.OutputDisplay, v => { c.OutputDisplay = v; _saveNeeded = true; })),
+            Ui.Row("Видеокарта мониторов", Ui.Combo(RenderEngine.AdapterNames().Select(n => (n, n)).Prepend(("", "Авто — та же, что у очков")), c.VirtualGpu, v => { c.VirtualGpu = v; _saveNeeded = true; })),
+            Option("Не пускать курсор на экран очков", c.KeepCursorOffGlasses, v => c.KeepCursorOffGlasses = v),
+            Option("Курсор сам переходит на экран, на который смотрю", c.CursorFollowsGaze, v => c.CursorFollowsGaze = v),
+            Option("Расставлять мониторы в Windows так же, как в пространстве", c.ArrangeDesktop, v => c.ArrangeDesktop = v),
+            Option("Оставлять виртуальные мониторы после остановки", c.KeepVirtualMonitors, v => c.KeepVirtualMonitors = v),
+            Option("Совместимый захват (если экран чёрный или мерцает)", c.CompatibleCapture, v => c.CompatibleCapture = v)));
+        page.Children.Add(Ui.Section("Драйвер виртуальных мониторов",
+            Ui.Label("Ставится сам при первом запуске с виртуальными мониторами. Windows один раз спросит разрешение на драйвер, подписанный SignPath Foundation.", 12, color: Ui.Muted),
+            Ui.Wrap(Ui.Button("Установить сейчас", () => Run(() => Task.Run(VirtualDisplayDriver.Install))),
+                Ui.Button("Удалить драйвер полностью", () =>
+                {
+                    if (MessageBox.Show(this, "Удалить драйвер и все виртуальные мониторы с этого компьютера?", Title, MessageBoxButton.YesNo) == MessageBoxResult.Yes)
+                        Run(async () => { await _session.StopAsync(); await Task.Run(VirtualDisplayDriver.Uninstall); });
+                }))));
+        page.Children.Add(Ui.Section("Диагностика", _report, new Border { Height = 10 }, Ui.Wrap(
+            Ui.Button("Скопировать", () => Clipboard.SetText(Diagnostics.Report(_session))),
+            Ui.Button("Открыть журнал", () => { if (File.Exists(Log.FilePath)) Process.Start(new ProcessStartInfo(Log.FilePath) { UseShellExecute = true }); }),
+            Ui.Button("Снимок кадра…", () => Run(async () =>
+            {
+                if (_session.Engine is not { } engine) throw new InvalidOperationException("Сначала запустите вывод или предпросмотр.");
+                var image = await engine.SnapshotAsync().WaitAsync(TimeSpan.FromSeconds(5));
+                var d = new SaveFileDialog { Filter = "PNG|*.png", FileName = "beastspace.png" };
+                if (d.ShowDialog(this) == true) Diagnostics.SavePng(image, d.FileName);
+            })))));
+        return page;
+    }
+}
