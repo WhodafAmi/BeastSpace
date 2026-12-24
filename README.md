@@ -45,3 +45,5 @@ dotnet publish src/BeastSpace -c Release -o dist
 Подпись самоподписанная: на другом ПК один раз запустите `setup.cmd` из архива. Для Smart App Control нужен сертификат публичного центра.
 
 Проверка всей цепочки без очков: `BeastSpace.exe --check ПАПКА [--layout three] [--physical] [--wgc] [--animate] [--fake-glasses] [--uninstall]`.
+
+Временный доступ к тестовому ноуту по SSH (только с одного адреса и по ключу, до 8 часов): `packaging\access\build.ps1 -Ip <адрес этого ПК>` → `dist\BeastAccess.zip`.
