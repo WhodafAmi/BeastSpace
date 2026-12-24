@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
+using System.Security.Authentication;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
@@ -12,7 +13,8 @@ using BeastSpace.Platform;
 namespace BeastSpace.Bridge;
 
 /// <summary>Кто просит очки в первый раз и какие цифры должны быть у него на экране.</summary>
-public sealed record PairRequest(string Name, string Address, string Digits);
+/// <param name="Offer">Тот компьютер отдаёт свои очки, а не просит здешние.</param>
+public sealed record PairRequest(string Name, string Address, string Digits, bool Offer = false);
 
 /// <summary>Решения, которые хозяин очков принимает не сам.</summary>
 public interface IBridgeOwner
@@ -21,9 +23,22 @@ public interface IBridgeOwner
     Task<bool> ConfirmAsync(PairRequest request, CancellationToken cancel);
     /// <summary>Освободить очки. false — ими пользуются здесь, а просьба не настойчивая.</summary>
     Task<bool> GiveGlassesAsync(bool insist);
-    /// <summary>Изменился список доверенных: пора сохранить настройки.</summary>
+    /// <summary>Изменился список знакомых: пора сохранить настройки.</summary>
     void SettingsChanged();
+    /// <summary>Ждут ли здесь очки этого компьютера.</summary>
+    BridgeWish? WishFor(string id);
+    /// <summary>Можно ли принять очки, которые отдают без просьбы.</summary>
+    bool CanReceive { get; }
+    /// <summary>Компьютер с очками подключился сам.</summary>
+    void Received(BridgePeer peer, BridgeConnection link);
+    /// <summary>Компьютер с очками ответил на просьбу отказом.</summary>
+    void Refused(string id, BridgeAnswer answer);
 }
+
+/// <summary>Просьба к компьютеру с очками подключиться сюда.</summary>
+/// <param name="Take">Человек выбрал его сам: забрать очки, даже если они там заняты.</param>
+/// <param name="Digits">Показать цифры для сверки; null — связь восстанавливается сама, знакомиться не с кем.</param>
+public sealed record BridgeWish(string Id, bool Take, Action<string>? Digits, CancellationToken Cancel);
 
 /// <summary>
 /// Компьютер, к которому подключены очки: отдаёт датчики и команды, принимает и показывает картинку. Клиент один.
@@ -60,6 +75,7 @@ public sealed class BridgeHost : IDisposable
     /// <summary>Адрес подключённого компьютера.</summary>
     public string? Client => _client?.Remote;
     public string ClientName { get; private set; } = "";
+    public string ClientId => _client is null ? "" : _clientId;
     public string Status { get; private set; } = Waiting;
     private const string Waiting = "Жду подключения";
     public int Port { get; }
@@ -97,9 +113,12 @@ public sealed class BridgeHost : IDisposable
 
     /// <summary>Что в брандмауэре помешает подключиться; пусто, если помех не видно.</summary>
     public string Obstacle { get; private set; } = "";
+    /// <summary>Мешает обычное правило для этой программы: его можно выключить.</summary>
+    public bool IsBlocked { get; private set; }
 
     public void CheckFirewall()
     {
+        IsBlocked = Firewall.IsBlocked;
         Obstacle = Firewall.Problem();
         if (Obstacle.Length > 0) Log.Warn($"Мост: {Obstacle}");
     }
@@ -157,6 +176,8 @@ public sealed class BridgeHost : IDisposable
             using var door = await BridgeDoor.AcceptAsync(tcp, _certificate, timeout.Token);
             var (block, hello) = await door.ReceiveAsync<BridgeHello>(timeout.Token);
             if (hello.Request == BridgeRequest.Pair) await PairAsync(door, block, hello, from, Free, timeout);
+            else if (hello.Request == BridgeRequest.PairOffer) await PairOfferedAsync(door, block, hello, from, Free, timeout);
+            else if (hello.Request == BridgeRequest.Offer) await OfferedAsync(door, block, hello, from, timeout);
             else await ConnectAsync(door, block, hello, from, timeout);
         }
         catch (Exception e) when (BridgeConnection.IsLinkError(e)) { if (!_cancel.IsCancellationRequested) Log.Warn($"Мост: {from} не подключился: {e.Message}"); }
@@ -176,15 +197,22 @@ public sealed class BridgeHost : IDisposable
         if (secret is null) { Log.Warn($"Мост: {from} незнаком, отказано."); await Refuse(BridgeAnswer.Unknown); return; }
         bool insist = hello.Request == BridgeRequest.Take;
         timeout.CancelAfter(20_000);
-        if (!insist && (_kept || _client is not null && _clientId != hello.Id) || !await _owner.GiveGlassesAsync(insist)) { await Refuse(BridgeAnswer.Busy); return; }
+        if (!await MayGiveAsync(insist, hello.Id)) { await Refuse(BridgeAnswer.Busy); return; }
         await door.SendAsync(BridgeCode.Proof(secret, "host", door.CertificateHash), Welcome(BridgeAnswer.Ok), timeout.Token);
-        var connection = door.ToConnection();
+        Adopt(door.ToConnection(), hello.Id, hello.Name);
+    }
+
+    private async Task<bool> MayGiveAsync(bool insist, string id) => (insist || !_kept && (_client is null || _clientId == id)) && await _owner.GiveGlassesAsync(insist);
+
+    /// <summary>С этого момента очками пользуется тот компьютер. Кто из двоих подключился первым, уже не важно.</summary>
+    private void Adopt(BridgeConnection connection, string id, string name)
+    {
         BridgeConnection? old;
         lock (_gate)
         {
             if (_cancel.IsCancellationRequested) { connection.Dispose(); return; }
             old = _client;
-            (_client, _clientId, ClientName, _kept) = (connection, hello.Id, BridgeBeacon.CleanName(hello.Name), false);
+            (_client, _clientId, ClientName, _kept) = (connection, id, BridgeBeacon.CleanName(name), false);
         }
         old?.Dispose();
         CloseViewer();
@@ -209,27 +237,176 @@ public sealed class BridgeHost : IDisposable
             // Человек думает долго, а места для проверки незнакомцев всего четыре.
             free();
             timeout.CancelAfter(90_000);
-            Log.Info($"Мост: {from} просит очки, жду решения.");
-            using var asking = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token);
-            var gone = door.WaitForCloseAsync(asking.Token);
-            var answer = _owner.ConfirmAsync(new PairRequest(BridgeBeacon.CleanName(hello.Name), from, Pairing.Digits(clientNonce, nonce, door.CertificateHash)), asking.Token);
-            if (await Task.WhenAny(gone, answer) == gone && !answer.IsCompleted) { asking.Cancel(); await answer; Log.Info($"Мост: {from} отменил просьбу или время вышло."); return; }
-            if (!await answer)
-            {
-                _declined[from] = DateTime.UtcNow.AddSeconds(30);
-                Log.Info($"Мост: {from} отказано.");
-                await Refuse(BridgeAnswer.Declined);
-                return;
-            }
+            if (await AskAsync(door, new(hello.Name, from, Pairing.Digits(clientNonce, nonce, door.CertificateHash), hello.Request == BridgeRequest.PairOffer), timeout.Token) is not { } yes) return;
+            if (!yes) { await Refuse(BridgeAnswer.Declined); return; }
             string secret = BridgeCode.NewSecret();
-            _config.Trust(new BridgePeer { Id = hello.Id, Name = BridgeBeacon.CleanName(hello.Name), Address = from, Secret = secret });
+            var peer = new BridgePeer { Id = hello.Id, Name = BridgeBeacon.CleanName(hello.Name), Address = from, Secret = secret };
+            if (hello.Request == BridgeRequest.Pair) _config.Trust(peer); else Remember(peer);
             _owner.SettingsChanged();
             await door.SendAsync(new byte[BridgeDoor.BlockSize], Welcome(BridgeAnswer.Ok, secret), timeout.Token);
-            Log.Info($"Мост: {from} разрешено.");
             // Закрывает подключившийся: иначе ответ мог бы потеряться вместе с соединением.
-            await Task.WhenAny(gone, Task.Delay(3000));
+            await Task.Delay(1000);
         }
         finally { Volatile.Write(ref _asking, 0); }
+    }
+
+    /// <summary>null — та сторона передумала или время вышло.</summary>
+    private async Task<bool?> AskAsync(BridgeDoor door, PairRequest request, CancellationToken cancel)
+    {
+        string from = request.Address;
+        Log.Info($"Мост: знакомство с {from}, жду решения.");
+        using var asking = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+        var gone = door.WaitForCloseAsync(asking.Token);
+        var answer = _owner.ConfirmAsync(request with { Name = BridgeBeacon.CleanName(request.Name) }, asking.Token);
+        if (await Task.WhenAny(gone, answer) == gone && !answer.IsCompleted) { asking.Cancel(); await answer; Log.Info($"Мост: {from} отменил просьбу или время вышло."); return null; }
+        bool yes = await answer;
+        if (!yes) _declined[from] = DateTime.UtcNow.AddSeconds(30);
+        Log.Info($"Мост: {from} {(yes ? "разрешено" : "отказано")}.");
+        return yes;
+    }
+
+    /// <summary>Запоминает, чьи очки можно брать. Выбранный компьютер при этом не меняется.</summary>
+    private void Remember(BridgePeer peer)
+    {
+        peer.CallsBack = true;
+        // Прежняя запись о том же компьютере могла быть сделана по коду и не знать его номера.
+        bool Same(BridgePeer p) => p.Id == peer.Id || p.Id.Length == 0 && p.Address == peer.Address;
+        var known = _config.Known;
+        _config.Known = known.Any(Same) ? [.. known.Select(p => Same(p) ? peer : p).DistinctBy(p => (p.Id, p.Id.Length > 0 ? "" : p.Address))] : [.. known, peer];
+    }
+
+    // ───────────── Отдать очки самому ─────────────
+
+    /// <summary>
+    /// Подключается к другому компьютеру и отдаёт ему очки. Нужны только исходящие соединения, поэтому работает и там,
+    /// где входящие запрещены правилами организации.
+    /// </summary>
+    /// <param name="mine">Нажал человек здесь; иначе это ответ на просьбу оттуда.</param>
+    /// <param name="digits">Цифры для сверки, если решают на том компьютере.</param>
+    public async Task OfferAsync(BridgeDevice device, bool mine, Action<string>? digits, CancellationToken cancel)
+    {
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancel, _cancel.Token);
+        try
+        {
+            if (_config.Trusted.FirstOrDefault(p => p.Id == device.Id) is { } known && await TryOfferAsync(device, known.Secret, mine, stop.Token)) return;
+            string secret = await PairOfferAsync(device, mine, digits, stop.Token);
+            if (!await TryOfferAsync(device, secret, mine, stop.Token)) throw new BridgeRefusedException(BridgeAnswer.Unknown);
+        }
+        catch (Exception e) when (e is SocketException || e is OperationCanceledException && !stop.IsCancellationRequested)
+        {
+            throw new BridgeUnreachableException(await Task.Run(() => BridgeClient.Explain(device.Addresses, e)), e);
+        }
+    }
+
+    private BridgeHello Me(BridgeRequest request, bool mine) => new(request, _config.Id, DisplayName(_config), mine);
+
+    /// <returns>false — тот компьютер не знает нашего секрета, надо познакомиться.</returns>
+    private async Task<bool> TryOfferAsync(BridgeDevice device, string secret, bool mine, CancellationToken cancel)
+    {
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+        limit.CancelAfter(25_000);
+        using var door = await BridgeDoor.OpenAsync(device.Addresses, device.Port, limit.Token);
+        await door.SendAsync(BridgeCode.Proof(secret, "offer", door.CertificateHash), Me(BridgeRequest.Offer, mine), limit.Token);
+        var (proof, welcome) = await door.ReceiveAsync<BridgeWelcome>(limit.Token);
+        if (welcome.Answer == BridgeAnswer.Unknown) return false;
+        if (welcome.Answer != BridgeAnswer.Ok) throw new BridgeRefusedException(welcome.Answer);
+        // До этой проверки просьбе не верим: визитку мог прислать кто угодно.
+        if (!CryptographicOperations.FixedTimeEquals(proof, BridgeCode.Proof(secret, "offer accepted", door.CertificateHash))) throw new AuthenticationException("Тот компьютер не подтвердил, что это он.");
+        bool give = await MayGiveAsync(mine || welcome.Take, device.Id);
+        await door.SendAsync(new byte[BridgeDoor.BlockSize], Welcome(give ? BridgeAnswer.Ok : BridgeAnswer.Busy), limit.Token);
+        if (!give) throw new BridgeRefusedException(BridgeAnswer.Busy);
+        Adopt(door.ToConnection(), device.Id, welcome.Name);
+        return true;
+    }
+
+    private async Task<string> PairOfferAsync(BridgeDevice device, bool mine, Action<string>? digits, CancellationToken cancel)
+    {
+        string to = device.Addresses.FirstOrDefault() ?? "";
+        if (!mine && _declined.TryGetValue(to, out var until) && DateTime.UtcNow < until) throw new BridgeRefusedException(BridgeAnswer.Declined);
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+        limit.CancelAfter(95_000);
+        using var door = await BridgeDoor.OpenAsync(device.Addresses, device.Port, limit.Token);
+        byte[] nonce = RandomNumberGenerator.GetBytes(BridgeDoor.BlockSize);
+        await door.SendAsync(Pairing.Commit(nonce), Me(BridgeRequest.PairOffer, mine), limit.Token);
+        var (theirs, welcome) = await door.ReceiveAsync<BridgeWelcome>(limit.Token);
+        // Разрешение отдать очки даёт только человек за этим компьютером: своей кнопкой или ответом на вопрос.
+        if (welcome.Answer != BridgeAnswer.Confirm && !(mine && welcome.Answer == BridgeAnswer.Asking)) throw new BridgeRefusedException(welcome.Answer == BridgeAnswer.Asking ? BridgeAnswer.Declined : welcome.Answer);
+        string number = Pairing.Digits(nonce, theirs, door.CertificateHash), secret;
+        if (welcome.Answer == BridgeAnswer.Asking)
+        {
+            await door.SendAsync(nonce, Me(BridgeRequest.PairOffer, mine), limit.Token);
+            digits?.Invoke(number);
+            BridgeWelcome answer;
+            try { (_, answer) = await door.ReceiveAsync<BridgeWelcome>(limit.Token); }
+            catch (IOException) { throw new BridgeRefusedException(BridgeAnswer.Declined); }
+            if (answer.Answer != BridgeAnswer.Ok || !BridgeCode.IsSecret(answer.Secret)) throw new BridgeRefusedException(BridgeAnswer.Declined);
+            secret = answer.Secret;
+        }
+        else
+        {
+            if (Interlocked.Exchange(ref _asking, 1) == 1) throw new BridgeRefusedException(BridgeAnswer.Busy);
+            try
+            {
+                await door.SendAsync(nonce, Me(BridgeRequest.PairOffer, mine), limit.Token);
+                bool yes = await AskAsync(door, new(welcome.Name, door.Address, number), limit.Token) ?? false;
+                secret = yes ? BridgeCode.NewSecret() : "";
+                await door.SendAsync(new byte[BridgeDoor.BlockSize], Welcome(yes ? BridgeAnswer.Ok : BridgeAnswer.Declined, secret), limit.Token);
+                if (!yes) throw new BridgeRefusedException(BridgeAnswer.Declined);
+                // Ответ должен дойти раньше, чем закроется соединение.
+                await Task.Delay(500, limit.Token);
+            }
+            finally { Volatile.Write(ref _asking, 0); }
+        }
+        _config.Trust(new BridgePeer { Id = device.Id, Name = BridgeBeacon.CleanName(welcome.Name), Address = door.Address, Port = device.Port, Secret = secret });
+        _owner.SettingsChanged();
+        return secret;
+    }
+
+    // ───────────── Принять чужие очки ─────────────
+
+    private async Task OfferedAsync(BridgeDoor door, byte[] proof, BridgeHello hello, string from, CancellationTokenSource timeout)
+    {
+        Task Refuse(BridgeAnswer answer) => door.SendAsync(new byte[BridgeDoor.BlockSize], Welcome(answer), timeout.Token);
+        var wish = _owner.WishFor(hello.Id);
+        var peer = _config.Known.FirstOrDefault(p => p.Id == hello.Id);
+        if (peer is null || !CryptographicOperations.FixedTimeEquals(proof, BridgeCode.Proof(peer.Secret, "offer", door.CertificateHash))) { await Refuse(BridgeAnswer.Unknown); return; }
+        if (wish is null && !(hello.Insist && _owner.CanReceive)) { await Refuse(BridgeAnswer.Busy); return; }
+        await door.SendAsync(BridgeCode.Proof(peer.Secret, "offer accepted", door.CertificateHash), Welcome(BridgeAnswer.Ok) with { Take = wish?.Take ?? false }, timeout.Token);
+        // Там могут останавливать свой вывод в очки.
+        timeout.CancelAfter(20_000);
+        var (_, answer) = await door.ReceiveAsync<BridgeWelcome>(timeout.Token);
+        if (answer.Answer != BridgeAnswer.Ok) { _owner.Refused(hello.Id, answer.Answer); return; }
+        (peer.Name, peer.Address, peer.CallsBack) = (BridgeBeacon.CleanName(hello.Name), from, true);
+        _owner.Received(peer, door.ToConnection());
+    }
+
+    private async Task PairOfferedAsync(BridgeDoor door, byte[] commit, BridgeHello hello, string from, Action free, CancellationTokenSource timeout)
+    {
+        // Без просьбы отсюда очки предлагают с того компьютера: решает человек здесь, как при обычном знакомстве.
+        if (_owner.WishFor(hello.Id) is not { Digits: { } show } wish)
+        {
+            if (hello.Insist && _owner.CanReceive) await PairAsync(door, commit, hello, from, free, timeout);
+            else
+            {
+                await door.SendAsync(new byte[BridgeDoor.BlockSize], Welcome(BridgeAnswer.Busy), timeout.Token);
+                _owner.Refused(hello.Id, BridgeAnswer.Unknown);
+            }
+            return;
+        }
+        byte[] nonce = RandomNumberGenerator.GetBytes(BridgeDoor.BlockSize);
+        await door.SendAsync(nonce, Welcome(BridgeAnswer.Confirm), timeout.Token);
+        var (clientNonce, _) = await door.ReceiveAsync<BridgeHello>(timeout.Token);
+        if (!Pairing.Matches(commit, clientNonce)) throw new IOException("Знакомство нарушено: число не совпало с обещанным.");
+        free();
+        timeout.CancelAfter(95_000);
+        using var waiting = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token, wish.Cancel);
+        show(Pairing.Digits(clientNonce, nonce, door.CertificateHash));
+        BridgeWelcome answer;
+        try { (_, answer) = await door.ReceiveAsync<BridgeWelcome>(waiting.Token); }
+        catch (IOException) { answer = Welcome(BridgeAnswer.Declined); }
+        if (answer.Answer != BridgeAnswer.Ok || !BridgeCode.IsSecret(answer.Secret)) { _owner.Refused(hello.Id, BridgeAnswer.Declined); return; }
+        Remember(new BridgePeer { Id = hello.Id, Name = BridgeBeacon.CleanName(hello.Name), Address = from, Secret = answer.Secret });
+        _owner.SettingsChanged();
     }
 
     private void ReceiveLoop(BridgeConnection c)

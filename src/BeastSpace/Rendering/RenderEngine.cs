@@ -345,6 +345,7 @@ public sealed class RenderEngine : IDisposable
                 foreach (var m in meshes)
                     if (m.IsVisible(head, seenRadius) && captures.TryGetValue(m.Screen.Key, out var c) && m.IsShrunk(c, pixels)) c.EnsureMips(context);
                 gpu.Begin(context, target!);
+                var kernel = TextFilter.Weights(ws.Sharpness);
                 for (int eye = 0; eye < eyes; eye++)
                 {
                     context.RSSetViewport(new Viewport(eye * eyeWidth, 0, eyeWidth, bufferHeight));
@@ -359,13 +360,14 @@ public sealed class RenderEngine : IDisposable
                         {
                             Transform = m.World * (m.Screen.Config.HeadLocked ? locked : world),
                             Tone = new((float)ws.Brightness / 100, (float)ws.Contrast / 100, (float)ws.Saturation / 100, (float)Math.Max(0.1, ws.Gamma / 100)),
-                            Look = new((float)ws.Warmth / 100, (float)ws.Sharpness / 100, (float)m.Screen.Config.Opacity / 100, focused ? 0 : (float)ws.DimUnfocused / 100),
+                            Look = new((float)ws.Warmth / 100, 0, (float)m.Screen.Config.Opacity / 100, focused ? 0 : (float)ws.DimUnfocused / 100),
                             Size = new(c.Width, c.Height, marked ? 6 : ws.FocusBorder && focused ? 3 : 0, m.IsShrunk(c, pixels) ? 1 : 0),
                             Frame = marked && highlight.Grabbed ? new(1, 0.6f, 0.1f, 1) : new(0.15f, 0.65f, 1, 1),
+                            Kernel = kernel,
                         });
                     }
                     if (hint is { } note)
-                        gpu.Draw(context, note.Panel.Buffer, note.Texture, new ScreenConstants { Transform = note.Panel.World * locked, Tone = new(1, 1, 1, 1), Look = new(0, 0, 0.92f, 0), Size = new(note.Texture.Width, note.Texture.Height, 0, 0) });
+                        gpu.Draw(context, note.Panel.Buffer, note.Texture, new ScreenConstants { Transform = note.Panel.World * locked, Tone = new(1, 1, 1, 1), Look = new(0, 0, 0.92f, 0), Size = new(note.Texture.Width, note.Texture.Height, 0, 0), Kernel = kernel });
                 }
                 if (Interlocked.Exchange(ref _snapshot, null) is { } request)
                 {
@@ -473,6 +475,21 @@ public sealed class RenderEngine : IDisposable
         return adapter.Description1.Description;
     }
 
+    /// <summary>
+    /// Плотность мониторов «Авто»: отдельной видеокарте хватает сил на вдвое более плотные, встроенной — на полуторные.
+    /// </summary>
+    public static double AutoDensity(string? deviceName)
+    {
+        try
+        {
+            using var factory = DXGI.CreateDXGIFactory2<IDXGIFactory5>(false);
+            using var adapter = FindAdapter(factory, deviceName);
+            D3D11.D3D11CreateDevice(adapter, DriverType.Unknown, DeviceCreationFlags.None, [FeatureLevel.Level_11_0], out ID3D11Device? device).CheckError();
+            using (device) return device!.CheckFeatureSupport<FeatureDataD3D11Options2>(Vortice.Direct3D11.Feature.D3D11Options2).UnifiedMemoryArchitecture ? 1.5 : 2;
+        }
+        catch (Exception e) when (e is SharpGen.Runtime.SharpGenException or InvalidOperationException) { return 1.5; }
+    }
+
     /// <summary>Какие дисплеи к какой видеокарте относит DXGI: по этому видно, почему захват пошёл запасным путём.</summary>
     public static string DescribeOutputs()
     {
@@ -520,7 +537,7 @@ public sealed class RenderEngine : IDisposable
 public struct ScreenConstants
 {
     public Matrix4x4 Transform;
-    public System.Numerics.Vector4 Tone, Look, Size, Frame;
+    public System.Numerics.Vector4 Tone, Look, Size, Frame, Kernel;
 }
 
 /// <summary>Экран, готовый к рисованию.</summary>
@@ -530,8 +547,8 @@ public sealed record SpacePanel(ResolvedScreen Screen, ID3D11Buffer Buffer, Matr
     public bool IsVisible(Quaternion head, float radius) => Screen.Config.HeadLocked || Radius + radius >= 180
         || MathF.Acos(Math.Clamp(Vector3.Dot(Direction, Vector3.Transform(-Vector3.UnitZ, head)), -1, 1)) * 180 / MathF.PI < Radius + radius;
 
-    /// <summary>Экран показан почти вдвое мельче своих пикселей: без уменьшенных копий он рябит.</summary>
-    public bool IsShrunk(ScreenCapture source, float pixelsPerUnit) => source.Width > 1.7 * Screen.Config.WidthMeters / Math.Max(0.1, Screen.Config.Distance) * pixelsPerUnit;
+    /// <summary>Экран показан больше чем вдвое мельче своих пикселей: без уменьшенных копий он рябит.</summary>
+    public bool IsShrunk(ScreenCapture source, float pixelsPerUnit) => source.Width > 2.1 * Screen.Config.WidthMeters / Math.Max(0.1, Screen.Config.Distance) * pixelsPerUnit;
 }
 
 /// <summary>Шейдеры и состояния для рисования панелей.</summary>
@@ -542,7 +559,7 @@ public sealed class ScreenPipeline : IDisposable
     private readonly ID3D11PixelShader _ps;
     private readonly ID3D11InputLayout _layout;
     private readonly ID3D11Buffer _constants;
-    private readonly ID3D11SamplerState _sampler, _smooth;
+    private readonly ID3D11SamplerState _smooth;
     private readonly ID3D11BlendState _blend;
     private readonly ID3D11RasterizerState _raster;
 
@@ -555,7 +572,6 @@ public sealed class ScreenPipeline : IDisposable
         _layout = device.CreateInputLayout(
             [new InputElementDescription("POSITION", 0, Format.R32G32B32_Float, 0, 0), new InputElementDescription("TEXCOORD", 0, Format.R32G32_Float, 12, 0)], vs);
         _constants = device.CreateBuffer(new BufferDescription((uint)Marshal.SizeOf<ScreenConstants>(), BindFlags.ConstantBuffer, ResourceUsage.Default));
-        _sampler = device.CreateSamplerState(new SamplerDescription(Filter.Anisotropic, TextureAddressMode.Clamp, TextureAddressMode.Clamp, TextureAddressMode.Clamp, -0.25f, 4, ComparisonFunction.Never, 0, float.MaxValue));
         _smooth = device.CreateSamplerState(new SamplerDescription(Filter.MinMagMipLinear, TextureAddressMode.Clamp, TextureAddressMode.Clamp, TextureAddressMode.Clamp));
         _blend = device.CreateBlendState(new BlendDescription(Blend.One, Blend.InverseSourceAlpha));
         _raster = device.CreateRasterizerState(new RasterizerDescription(CullMode.None, FillMode.Solid));
@@ -582,8 +598,7 @@ public sealed class ScreenPipeline : IDisposable
         context.VSSetConstantBuffer(0, _constants);
         context.PSSetShader(_ps);
         context.PSSetConstantBuffer(0, _constants);
-        context.PSSetSampler(0, _sampler);
-        context.PSSetSampler(1, _smooth);
+        context.PSSetSampler(0, _smooth);
     }
 
     public void Draw(ID3D11DeviceContext context, ID3D11Buffer mesh, ScreenCapture capture, in ScreenConstants constants)
@@ -596,6 +611,6 @@ public sealed class ScreenPipeline : IDisposable
 
     public void Dispose()
     {
-        _vs.Dispose(); _ps.Dispose(); _layout.Dispose(); _constants.Dispose(); _sampler.Dispose(); _smooth.Dispose(); _blend.Dispose(); _raster.Dispose();
+        _vs.Dispose(); _ps.Dispose(); _layout.Dispose(); _constants.Dispose(); _smooth.Dispose(); _blend.Dispose(); _raster.Dispose();
     }
 }

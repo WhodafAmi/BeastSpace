@@ -34,7 +34,8 @@ public sealed class PairWindow : Window
         var no = Ui.Button("Нет", () => window!.Close());
         no.IsCancel = true;
         window = new PairWindow(owner,
-            $"Компьютер «{request.Name}» ({request.Address}) хочет показывать свои мониторы в очках, подключённых сюда.\n\nНа нём сейчас должны быть те же цифры:",
+            request.Offer ? $"Компьютер «{request.Name}» ({request.Address}) отдаёт сюда свои очки: в них будут видны мониторы этого компьютера.\n\nНа нём сейчас должны быть те же цифры:"
+                : $"Компьютер «{request.Name}» ({request.Address}) хочет показывать свои мониторы в очках, подключённых сюда.\n\nНа нём сейчас должны быть те же цифры:",
             request.Digits, Ui.Button("Разрешить", () => { window!._answer.TrySetResult(true); window.Close(); }, true), no);
         using var _ = cancel.Register(() => window.Dispatcher.BeginInvoke(window.Close));
         window.Show();

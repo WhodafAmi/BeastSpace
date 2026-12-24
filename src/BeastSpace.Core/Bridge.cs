@@ -17,6 +17,8 @@ public sealed class BridgePeer
     public string Address { get; set; } = "";
     public int Port { get; set; } = BridgeConfig.DefaultPort;
     public string Secret { get; set; } = "";
+    /// <summary>Тот компьютер не принимает входящих: просим его подключиться самому, не тратя время на попытки.</summary>
+    public bool CallsBack { get; set; }
 }
 
 /// <summary>Мост: очки подключены к одному компьютеру (хозяин), картинку рисует другой.</summary>
@@ -30,8 +32,6 @@ public sealed class BridgeConfig
     public string Name { get; set; } = "";
     /// <summary>Другие компьютеры видят этот и могут попросить его очки.</summary>
     public bool Visible { get; set; } = true;
-    /// <summary>О запрете брандмауэра уже спрашивали при запуске.</summary>
-    public bool FirewallAsked { get; set; }
     /// <summary>Очки берём у другого компьютера — первого из Known.</summary>
     public bool UseRemote { get; set; }
     /// <summary>Чьи очки можно брать. Первый — выбранный.</summary>
@@ -84,13 +84,20 @@ public enum BridgeRequest
     Take,
     /// <summary>Знакомство: спросить человека за тем компьютером.</summary>
     Pair,
+    /// <summary>Подключился компьютер с очками: он отдаёт их сам. Так мост работает, даже если входящие к нему закрыты.</summary>
+    Offer,
+    /// <summary>Знакомство по инициативе компьютера с очками или в ответ на просьбу к нему.</summary>
+    PairOffer,
 }
 
-public sealed record BridgeHello(BridgeRequest Request, string Id, string Name);
+/// <param name="Insist">Очки отдаёт человек кнопкой, а не программа в ответ на просьбу.</param>
+public sealed record BridgeHello(BridgeRequest Request, string Id, string Name, bool Insist = false);
 
-public enum BridgeAnswer { Ok, Unknown, Busy, Asking, Declined }
+/// <summary>Asking — спрашиваем человека здесь, Confirm — спросите человека у себя.</summary>
+public enum BridgeAnswer { Ok, Unknown, Busy, Asking, Declined, Confirm }
 
-public sealed record BridgeWelcome(BridgeAnswer Answer, string Id, string Name, string Secret = "");
+/// <param name="Take">Очки нужны, даже если на том компьютере ими сейчас пользуются.</param>
+public sealed record BridgeWelcome(BridgeAnswer Answer, string Id, string Name, string Secret = "", bool Take = false);
 
 public enum BridgeMessage : byte { Hello = 1, State, Pose, HidRequest, HidReply, HidReport, VideoStart, VideoFrame, VideoAck, VideoStop, Hidden, Ping }
 

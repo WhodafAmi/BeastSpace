@@ -100,3 +100,21 @@ public static class ScreenGeometry
 
     private static float Rad(double deg) => (float)(deg * Math.PI / 180);
 }
+
+/// <summary>Веса фильтра, которым монитор сводится к пикселям очков: шесть проб на ось через полпикселя, симметрично от центра.</summary>
+public static class TextFilter
+{
+    /// <summary>Веса проб на 0,25, 0,75 и 1,25 пикселя от центра; сумма всех шести равна 1.</summary>
+    /// <param name="sharpness">0 — мягко, 25 — обычно, дальше отрицательные края подчёркивают контуры.</param>
+    public static System.Numerics.Vector4 Weights(double sharpness)
+    {
+        double s = Math.Clamp(sharpness, 0, 150), soft = Math.Max(0, 1 - s / 25), b = soft / 3, c = s <= 25 ? 0.5 - soft / 6 : 0.5 + (s - 25) / 125 * 0.9;
+        double w0 = Cubic(0.25, b, c), w1 = Cubic(0.75, b, c), w2 = Cubic(1.25, b, c), sum = 2 * (w0 + w1 + w2);
+        return new((float)(w0 / sum), (float)(w1 / sum), (float)(w2 / sum), 0);
+    }
+
+    /// <summary>Кубическое ядро Митчелла — Нетравали.</summary>
+    private static double Cubic(double x, double b, double c) => x < 1
+        ? ((12 - 9 * b - 6 * c) * x * x * x + (-18 + 12 * b + 6 * c) * x * x + 6 - 2 * b) / 6
+        : x < 2 ? ((-b - 6 * c) * x * x * x + (6 * b + 30 * c) * x * x + (-12 * b - 48 * c) * x + 8 * b + 24 * c) / 6 : 0;
+}

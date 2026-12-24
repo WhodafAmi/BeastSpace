@@ -307,4 +307,55 @@ public class GazeInputTests
         Assert.InRange(s.Distance, 3, 3.5);
         Assert.Equal(10, s.TiltY);
     }
+
+    [Theory]
+    [InlineData(1920, 1080, 100, 2, 3840, 2160, 200)]
+    [InlineData(1920, 1080, 100, 1.5, 2880, 1620, 150)]
+    [InlineData(2560, 1440, 125, 2, 5120, 2880, 250)]
+    [InlineData(5120, 1440, 100, 2, 7680, 2160, 150)]
+    [InlineData(1080, 1920, 100, 2, 2160, 3840, 200)]
+    [InlineData(1920, 1080, 100, 1, 1920, 1080, 100)]
+    public void Dense_monitor_has_more_pixels_and_the_same_size(int w, int h, int scale, double density, int dw, int dh, int dscale)
+    {
+        var s = new ScreenConfig { Width = w, Height = h, ScalePercent = scale };
+        s.SetPixelPerfect(58);
+        var d = s.Dense(density);
+        Assert.Equal((dw, dh, dscale, s.Id), (d.Width, d.Height, d.ScalePercent, d.Id));
+        Assert.Equal(s.WidthMeters, d.WidthMeters, 0.01);
+        Assert.Equal(w, s.Width);
+    }
+
+    [Fact]
+    public void Only_virtual_monitors_become_dense()
+    {
+        var w = new Workspace { Screens = [new ScreenConfig(), new ScreenConfig { Source = ScreenSource.Physical }] };
+        Assert.Equal([3840, 1920], w.Dense(2).Screens.Select(s => s.Width));
+        Assert.Equal([1920, 1920], w.Screens.Select(s => s.Width));
+    }
+
+    [Fact]
+    public void Dense_desktop_has_no_overlaps_in_any_layout()
+    {
+        foreach (var (id, _) in Layouts.All)
+        {
+            var list = new Workspace { Screens = Layouts.Build(id, 60, host: [new ScreenConfig { Source = ScreenSource.Physical, Width = 2560, Height = 1600, ScalePercent = 150 }]) }.Dense(2).Screens;
+            var p = DesktopLayout.Arrange(list, SpaceSurface.Cylinder);
+            for (int i = 0; i < p.Length; i++)
+            for (int j = 0; j < i; j++)
+                Assert.False(Math.Min(p[i].X + list[i].Width, p[j].X + list[j].Width) > Math.Max(p[i].X, p[j].X) && Math.Min(p[i].Y + list[i].Height, p[j].Y + list[j].Height) > Math.Max(p[i].Y, p[j].Y), $"{id}: {i} и {j}");
+        }
+    }
+
+    [Fact]
+    public void Text_filter_keeps_brightness_and_sharpens_with_the_slider()
+    {
+        float previous = 0;
+        foreach (double sharpness in new[] { 0.0, 25, 60, 150 })
+        {
+            var k = TextFilter.Weights(sharpness);
+            Assert.Equal(1, 2 * (k.X + k.Y + k.Z), 5);
+            Assert.True(k.X > previous);
+            previous = k.X;
+        }
+    }
 }

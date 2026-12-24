@@ -30,6 +30,20 @@ public sealed class Discovery : IDisposable
     /// <summary>Вызывается из фонового потока.</summary>
     public event Action? Changed;
 
+    /// <summary>Другой компьютер просит этот подключиться к нему и отдать очки. Приходит каждые несколько секунд, пока просьба в силе.</summary>
+    public event Action<BridgeDevice>? Called;
+    private volatile string? _call;
+
+    /// <summary>Просит компьютер подключиться сюда; null — больше не нужно.</summary>
+    public void Call(string? id)
+    {
+        if (_call == id) return;
+        _call = id;
+        if (id is not null) _wake.Release();
+    }
+
+    private BridgeBeacon Card(bool ask) => _me() with { Ask = ask, Call = _call };
+
     /// <param name="me">Свежая визитка этого компьютера; вызывается из фонового потока.</param>
     public Discovery(Func<BridgeBeacon> me)
     {
@@ -57,7 +71,7 @@ public sealed class Discovery : IDisposable
                 if (_networkChanged) { _networkChanged = false; OpenLinks(); }
                 bool sweep = _sweep;
                 _sweep = false;
-                Ask(_me() with { Ask = true }, sweep);
+                Ask(Card(true), sweep);
                 if (_list.Expire(DateTime.UtcNow)) Publish();
             }
             catch (Exception e) when (e is SocketException or NetworkInformationException or ObjectDisposedException) { Complain(e.Message); }
@@ -137,14 +151,15 @@ public sealed class Discovery : IDisposable
             {
                 var packet = await socket.ReceiveAsync(_cancel.Token);
                 if (!Subnet.IsPrivate(packet.RemoteEndPoint.Address) || BridgeBeacon.Parse(packet.Buffer) is not { } beacon) continue;
-                var me = _me();
+                var me = Card(false);
                 if (beacon.Id == me.Id) continue;
                 if (beacon.Ask)
                 {
-                    byte[] reply = (me with { Ask = false }).Pack();
+                    byte[] reply = me.Pack();
                     await socket.SendAsync(reply, packet.RemoteEndPoint, _cancel.Token);
                 }
                 if (_list.Apply(beacon, packet.RemoteEndPoint.Address.ToString(), rank, DateTime.UtcNow)) Publish();
+                if (beacon.Call == me.Id && _list.Snapshot().FirstOrDefault(d => d.Id == beacon.Id) is { } caller) Called?.Invoke(caller);
             }
             catch (Exception e) when (e is ObjectDisposedException or OperationCanceledException) { return; }
             catch (SocketException) { if (_cancel.IsCancellationRequested) return; await Task.Delay(200); }

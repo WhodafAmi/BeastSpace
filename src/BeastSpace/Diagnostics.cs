@@ -61,8 +61,11 @@ public static class Diagnostics
         var panel = new System.Windows.Controls.StackPanel { Background = Brushes.White };
         foreach (int size in new[] { 11, 12, 14, 16, 20 })
             panel.Children.Add(new System.Windows.Controls.TextBlock { FontSize = size, Foreground = Brushes.Black, Margin = new(8, 2, 8, 2), Text = $"{size} пкс: Съешь же ещё этих мягких французских булок. The quick brown fox 0123456789 {{}}[]();" });
+        // Тонкие линии выдают лесенку раньше букв.
+        for (int i = 0; i < 3; i++) panel.Children.Add(new System.Windows.Shapes.Rectangle { Height = 1, Fill = Brushes.Black, Margin = new(8, 8, 8, 0) });
+        int scale = DisplayManager.GetScale(display.DeviceName), w = 900 * scale / 100, h = 300 * scale / 100;
         var window = new System.Windows.Window { WindowStyle = System.Windows.WindowStyle.None, ShowActivated = false, Topmost = true, Width = 900, Height = 300, Content = panel };
-        window.SourceInitialized += (_, _) => SetWindowPos(new System.Windows.Interop.WindowInteropHelper(window).Handle, 0, display.X + (display.Width - 900) / 2, display.Y + (display.Height - 300) / 2, 900, 300, 0x14);
+        window.SourceInitialized += (_, _) => SetWindowPos(new System.Windows.Interop.WindowInteropHelper(window).Handle, 0, display.X + (display.Width - w) / 2, display.Y + (display.Height - h) / 2, w, h, 0x14);
         window.Show();
     }
 
@@ -95,11 +98,17 @@ public static class Diagnostics
         if (Option("--window") is { } title) ws.Screens = [new ScreenConfig { Source = ScreenSource.Window, SourceName = title }];
         if (Option("--bridge") is { } code) { config.Bridge.UseRemote = true; config.Bridge.Select(BridgeCode.Parse(code)!.ToPeer()); config.Bridge.BitrateMbps = int.Parse(Option("--mbps") ?? "120"); }
         if (args.Contains("--stereo")) ws.Stereo = StereoMode.SideBySide;
+        if (Option("--density") is { } density) ws.Density = double.Parse(density, System.Globalization.CultureInfo.InvariantCulture);
         using var session = new Session(config);
+        // --pose курс,наклон,крен: голова застыла чуть криво, как в жизни. На ровной картинке лесенки не видно.
+        if (Option("--pose")?.Split(',').Select(v => float.Parse(v, System.Globalization.CultureInfo.InvariantCulture) * MathF.PI / 180).ToArray() is [var yaw, var pitch, var roll])
+            session.TestPose = new HeadPose(System.Numerics.Quaternion.CreateFromYawPitchRoll(yaw, pitch, roll), default, System.Diagnostics.Stopwatch.GetTimestamp(), true);
         try
         {
             if (Option("--find") is { } name) await FindAsync(session, name, folder);
+            if (args.Contains("--gift")) await ReceiveGiftAsync(session, folder);
             if (args.Contains("--only-find")) { await WatchAsync(session, "ищущий", 9); return 0; }
+            if (Option("--reconnect") is not null) await ReconnectAsync(session);
             await session.StartAsync(preview: !config.Bridge.UseRemote);
             if (args.Contains("--text")) ShowText(VirtualDisplayDriver.DisplayOf(ws.VirtualScreens.First(), Session.Displays())!);
             if (args.Contains("--animate")) Animate(Session.Displays().First(d => d.IsVirtual));
@@ -166,9 +175,12 @@ public static class Diagnostics
     private static async Task CheckGazeAsync(Session session)
     {
         var seen = new List<string>();
-        var display = VirtualDisplayDriver.DisplayOf(session.Workspace.VirtualScreens.First(), Session.Displays())!;
+        // После --change прямо впереди экрана может уже не быть: смотрим на первый из оставшихся.
+        var screen = session.Workspace.VirtualScreens.First();
+        session.TestPose = new HeadPose(System.Numerics.Quaternion.CreateFromYawPitchRoll((float)(-screen.Yaw * Math.PI / 180), (float)(screen.Pitch * Math.PI / 180), 0), default, System.Diagnostics.Stopwatch.GetTimestamp(), true);
+        var display = VirtualDisplayDriver.DisplayOf(screen, Session.Displays())!;
         var window = new System.Windows.Window { WindowStyle = System.Windows.WindowStyle.None, ShowActivated = false, Topmost = true, Width = 1200, Height = 800, Background = Brushes.DarkGreen };
-        window.SourceInitialized += (_, _) => SetWindowPos(new System.Windows.Interop.WindowInteropHelper(window).Handle, 0, display.X + 360, display.Y + 140, 1200, 800, 0x14);
+        window.SourceInitialized += (_, _) => SetWindowPos(new System.Windows.Interop.WindowInteropHelper(window).Handle, 0, display.X + display.Width / 5, display.Y + display.Height / 5, display.Width * 3 / 5, display.Height * 3 / 5, 0x14);
         window.MouseDown += (_, e) => seen.Add($"{e.ChangedButton}-вниз");
         window.MouseUp += (_, e) => seen.Add($"{e.ChangedButton}-вверх");
         window.TouchDown += (_, e) => { seen.Add("палец-вниз"); e.Handled = true; };
@@ -186,7 +198,10 @@ public static class Diagnostics
             await Report(VitureProtocol.ReportBrightness, 5);
             await Report(VitureProtocol.ReportFilm, 4);
             var now = Cursor();
-            seen.Add(now.X >= display.X + 360 && now.X < display.X + 1560 && now.Y >= display.Y + 140 && now.Y < display.Y + 940 ? "курсор на экране" : $"КУРСОР МИМО {now}");
+            GetWindowRect(new System.Windows.Interop.WindowInteropHelper(window).Handle, out var area);
+            // Нажатия настоящие: мимо своего окна не щёлкаем, там может быть работа пользователя.
+            if (now.X < area.Left || now.X >= area.Right || now.Y < area.Top || now.Y >= area.Bottom) { seen.Add($"КУРСОР МИМО {now}, окно {area}, дальше не проверяю"); return; }
+            seen.Add("курсор на экране");
             await Report(VitureProtocol.ReportBrightness, 6);
             await Report(VitureProtocol.ReportBrightness, 4);
             await Report(VitureProtocol.ReportFilm, 5);
@@ -202,13 +217,14 @@ public static class Diagnostics
             await Report(VitureProtocol.ReportDof, 1);
             seen.Add($"режим {gaze.Mode}");
         }
-        finally { gaze.Stop(); window.Close(); SetCursorPos(back.X, back.Y); }
-        Log.Info($"Проверка взгляда: {string.Join(", ", seen)}");
+        finally { gaze.Stop(); window.Close(); SetCursorPos(back.X, back.Y); Log.Info($"Проверка взгляда: {string.Join(", ", seen)}"); }
     }
 
     private struct POINT { public int X, Y; public override readonly string ToString() => $"{X},{Y}"; }
     [System.Runtime.InteropServices.DllImport("user32")] private static extern bool GetCursorPos(out POINT p);
     [System.Runtime.InteropServices.DllImport("user32")] private static extern bool SetCursorPos(int x, int y);
+    private record struct RECT(int Left, int Top, int Right, int Bottom);
+    [System.Runtime.InteropServices.DllImport("user32")] private static extern bool GetWindowRect(nint hwnd, out RECT rect);
     private static POINT Cursor() { GetCursorPos(out var p); return p; }
 
     /// <summary>Меняет число мониторов на ходу: остальные обязаны продолжать работать, окна на них — оставаться на месте.</summary>
@@ -252,7 +268,19 @@ public static class Diagnostics
         var bridge = new BridgeConfig { Port = 47811, ShareSecret = Option("--secret") ?? "", Name = Option("--name") ?? "Проверка" };
         bridge.Normalize();
         using var host = new BridgeHost(bridge, new CheckOwner(folder, args.Contains("--refuse")), () => glasses, () => display, windowed: true);
-        using var network = new Discovery(() => new BridgeBeacon(BridgeBeacon.AppName, BridgeConfig.Protocol, bridge.Id, BridgeHost.DisplayName(bridge), Updater.Current.ToString(3), host.Port, true, host.Client is not null, true, false));
+        using var network = new Discovery(() => new BridgeBeacon(BridgeBeacon.AppName, BridgeConfig.Protocol, bridge.Id, BridgeHost.DisplayName(bridge), Updater.Current.ToString(3), args.Contains("--blocked") ? 9 : host.Port, true, host.Client is not null, true, false));
+        // --blocked: входящие будто закрыты, остаётся только подключаться самому. --give ИМЯ: отдать очки без просьбы.
+        string? give = Option("--give");
+        int offering = 0;
+        async Task Offer(BridgeDevice d, bool mine)
+        {
+            if (host.ClientId == d.Id || Interlocked.Exchange(ref offering, 1) == 1) return;
+            try { await host.OfferAsync(d, mine, digits => File.WriteAllText(Path.Combine(folder, "digits.txt"), digits), CancellationToken.None); Log.Info("Проверка: очки отданы."); }
+            catch (Exception e) when (BridgeConnection.IsLinkError(e)) { Log.Warn($"Проверка: очки не отданы: {e.Message}"); await Task.Delay(2000); }
+            finally { Volatile.Write(ref offering, 0); }
+        }
+        network.Called += d => _ = Offer(d, false);
+        network.Changed += () => { if (give is not null && network.Devices.FirstOrDefault(d => d.Name == give) is { } d) { give = null; _ = Offer(d, true); } };
         if (args.Contains("--unblock")) { Firewall.Unblock(); host.CheckFirewall(); }
         await File.WriteAllTextAsync(Path.Combine(folder, "code.txt"), host.Code);
         var report = new StringBuilder();
@@ -286,6 +314,20 @@ public static class Diagnostics
         }
         public Task<bool> GiveGlassesAsync(bool insist) => Task.FromResult(true);
         public void SettingsChanged() { }
+        public BridgeWish? WishFor(string id) => null;
+        public bool CanReceive => false;
+        public void Received(BridgePeer peer, BridgeConnection link) => link.Dispose();
+        public void Refused(string id, BridgeAnswer answer) { }
+    }
+
+    /// <summary>--gift: ждёт, пока другой компьютер сам отдаст очки.</summary>
+    private static async Task ReceiveGiftAsync(Session session, string folder)
+    {
+        session.Config.Bridge.Name = "Принимающий";
+        session.Confirm = async (request, cancel) => { await File.WriteAllTextAsync(Path.Combine(folder, "digits.txt"), $"{request.Digits} {request.Offer}", cancel); return true; };
+        await session.StartNetworkAsync();
+        for (int i = 0; i < 100 && session.Bridge is null; i++) { await Task.Delay(100); await session.TickAsync(); }
+        Log.Info($"Проверка: очки получены {session.Bridge is not null}, источник другой {session.Config.Bridge.UseRemote}.");
     }
 
     /// <summary>--shared ИМЯ: программа, у которой просят очки, пока она сама ими занята. Через три секунды после передачи забирает их обратно.</summary>
@@ -300,6 +342,16 @@ public static class Diagnostics
         await Task.Delay(3000);
         session.Host.Release();
         await WatchAsync(session, "отдающий", 9);
+    }
+
+    /// <summary>--reconnect 1: связь оборвалась, и программа восстанавливает её сама, без человека.</summary>
+    private static async Task ReconnectAsync(Session session)
+    {
+        session.Bridge!.Dispose();
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        await Task.Delay(100);
+        while (session.Bridge is null or { Closed: true } && clock.Elapsed < TimeSpan.FromSeconds(25)) { await session.TickAsync(); await Task.Delay(200); }
+        Log.Info($"Проверка: связь восстановлена {session.Bridge is { Closed: false }} за {clock.ElapsedMilliseconds} мс. {session.BridgeError}");
     }
 
     private static async Task WatchAsync(Session session, string who, int seconds)

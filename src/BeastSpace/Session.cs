@@ -36,6 +36,10 @@ public sealed class Session : IDisposable, IBridgeOwner
     public Func<PairRequest, CancellationToken, Task<bool>>? Confirm { get; set; }
     /// <summary>Настройки изменились не из окна: их пора сохранить. Вызывается из любого потока.</summary>
     public event Action? SettingsChanged;
+    /// <summary>Во сколько раз мониторы сейчас плотнее пикселей очков.</summary>
+    public double Density { get; private set; } = 1;
+    /// <summary>Неподвижная голова для проверки картинки.</summary>
+    internal HeadPose? TestPose { get; set; }
     public string BridgeError { get; private set; } = "";
     private DateTime _bridgeRetry;
     public RenderEngine? Engine { get; private set; }
@@ -177,7 +181,7 @@ public sealed class Session : IDisposable, IBridgeOwner
     {
         _arrangeAt = DateTime.MaxValue;
         if (!Config.ArrangeDesktop || !_monitors) return;
-        var places = DesktopPlan.Build(Workspace.Clone(), displays, LocalGlasses(displays), true);
+        var places = DesktopPlan.Build(Workspace.Dense(Density), displays, LocalGlasses(displays), true);
         // Режимы меняет только кнопка «Применить»: здесь одни места.
         if (places.Any(p => displays.FirstOrDefault(d => d.DeviceName == p.Device) is not { } d || (d.Width, d.Height) != (p.Width, p.Height)) || DisplayManager.IsArranged(places)) return;
         Engine?.Hold(true);
@@ -199,6 +203,7 @@ public sealed class Session : IDisposable, IBridgeOwner
     private async Task ConnectBridgeAsync(bool force)
     {
         if (Bridge is { Closed: true }) DropBridge();
+        if (TakeArrived() is { } early) UseLink(early);
         if (Bridge is null)
         {
             if (!force && DateTime.UtcNow < _bridgeRetry) return;
@@ -213,12 +218,23 @@ public sealed class Session : IDisposable, IBridgeOwner
             try
             {
                 // Виден в сети — берём свежий адрес: после перезагрузки роутер мог выдать другой.
-                var device = Network?.Devices.FirstOrDefault(d => peer.Id.Length > 0 && d.Id == peer.Id);
-                IReadOnlyList<string> addresses = device is null ? [peer.Address] : [.. device.Addresses.Append(peer.Address).Distinct().Take(4)];
-                var before = (peer.Id, peer.Name, peer.Address, peer.Port);
-                Bridge = await BridgeClient.ConnectAsync(peer, addresses, device?.Port ?? peer.Port, Me(force ? BridgeRequest.Take : BridgeRequest.Connect), Config.Bridge.BitrateMbps);
-                Bridge.Changed += () => Changed?.Invoke();
-                if (before != (peer.Id, peer.Name, peer.Address, peer.Port)) SettingsChanged?.Invoke();
+                var device = Network?.Devices.FirstOrDefault(d => peer.Id.Length > 0 ? d.Id == peer.Id : d.Addresses.Contains(peer.Address));
+                if (!peer.CallsBack || !CanCallBack(device))
+                    try { await DialAsync(peer, device, force); }
+                    catch (BridgeUnreachableException) when (CanCallBack(device)) { }
+                    catch (BridgeUnreachableException e) when (device is not null) { throw new IOException($"{e.Message} {WhyNoCallBack(device)}", e); }
+                if (Bridge is null)
+                {
+                    if (!force)
+                    {
+                        // Ждать здесь незачем: когда тот компьютер подключится, связь подхватит следующая проверка.
+                        if (_wish is null) Ask(new(device!.Id, false, null, CancellationToken.None));
+                        BridgeError = "Жду, когда подключится компьютер с очками…";
+                        _bridgeRetry = DateTime.UtcNow.AddSeconds(5);
+                        return;
+                    }
+                    await CallBackAsync(device!.Id);
+                }
                 BridgeError = "";
             }
             catch (Exception e) when (BridgeConnection.IsLinkError(e))
@@ -231,8 +247,9 @@ public sealed class Session : IDisposable, IBridgeOwner
                 if (force) throw new InvalidOperationException(e.Message, e);
                 return;
             }
-            for (int i = 0; i < 30 && Bridge.State is null && !Bridge.Closed; i++) await Task.Delay(50);
         }
+        for (int i = 0; i < 30 && Bridge is { State: null, Closed: false }; i++) await Task.Delay(50);
+        if (Bridge is null) return;
         var g = Bridge.Glasses;
         if (ReferenceEquals(g, Glasses)) return;
         Glasses = g;
@@ -243,6 +260,136 @@ public sealed class Session : IDisposable, IBridgeOwner
             if (!g.ImuRunning) await g.StartImuAsync(Config.Glasses.ImuRateCode);
         }
         Changed?.Invoke();
+    }
+
+    private async Task DialAsync(BridgePeer peer, BridgeDevice? device, bool force)
+    {
+        IReadOnlyList<string> addresses = device is null ? [peer.Address] : [.. device.Addresses.Append(peer.Address).Distinct().Take(3)];
+        var before = (peer.Id, peer.Name, peer.Address, peer.Port);
+        var client = await BridgeClient.ConnectAsync(peer, addresses, device?.Port ?? peer.Port, Me(force ? BridgeRequest.Take : BridgeRequest.Connect), Config.Bridge.BitrateMbps);
+        SetBridge(client);
+        if (before != (peer.Id, peer.Name, peer.Address, peer.Port)) SettingsChanged?.Invoke();
+    }
+
+    private void SetBridge(BridgeClient client)
+    {
+        DropBridge();
+        Bridge = client;
+        client.Changed += () => Changed?.Invoke();
+        BridgeError = "";
+        Ask(null);
+    }
+
+    // ───────────── Мост, который открывает компьютер с очками ─────────────
+
+    private static readonly Version CallBackSince = new(0, 6);
+    private readonly Lock _arrivalGate = new();
+    private volatile BridgeWish? _wish;
+    private BridgeConnection? _arrived;
+    private volatile TaskCompletionSource _arrival = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private (Action<string> Show, CancellationToken Cancel)? _digits;
+    private volatile bool _digitsShown;
+
+    /// <summary>Сможет ли тот компьютер подключиться сюда сам.</summary>
+    private bool CanCallBack(BridgeDevice? device) => device is not null && Host is not null && Version.TryParse(device.Version, out var v) && v >= CallBackSince;
+
+    private string WhyNoCallBack(BridgeDevice device) => Host is null
+        ? "Включите здесь «Показывать этот компьютер другим»: тогда тот компьютер сможет подключиться сам."
+        : CanCallBack(device) ? "" : $"Обновите там BeastSpace до версии {CallBackSince}: новая версия подключается сама, и запрет ей не мешает.";
+
+    private void Ask(BridgeWish? wish)
+    {
+        _wish = wish;
+        Network?.Call(wish?.Id);
+    }
+
+    private BridgeConnection? TakeArrived()
+    {
+        lock (_arrivalGate) { var link = _arrived; _arrived = null; return link; }
+    }
+
+    private void UseLink(BridgeConnection link) => SetBridge(BridgeClient.Accept(link, Config.Bridge.BitrateMbps));
+
+    /// <summary>Просит компьютер с очками подключиться сюда и ждёт его.</summary>
+    private async Task CallBackAsync(string id)
+    {
+        var digits = _digits;
+        _digitsShown = false;
+        _arrival = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        Ask(new(id, true, digits is { } d ? text => { _digitsShown = true; d.Show(text); } : null, digits?.Cancel ?? CancellationToken.None));
+        try
+        {
+            for (int i = 0; ; i++)
+            {
+                try { await _arrival.Task.WaitAsync(TimeSpan.FromSeconds(20), digits?.Cancel ?? CancellationToken.None); break; }
+                // Человек у того компьютера ещё сверяет цифры.
+                catch (TimeoutException) when (_digitsShown && i < 5) { }
+                catch (TimeoutException) { throw new IOException("Компьютер с очками виден в сети, но не подключился. Проверьте, что программа на нём открыта, и попробуйте ещё раз."); }
+            }
+            if (TakeArrived() is { } link) UseLink(link);
+        }
+        finally { Ask(null); }
+    }
+
+    BridgeWish? IBridgeOwner.WishFor(string id) => _wish is { } w && w.Id == id ? w : null;
+
+    bool IBridgeOwner.CanReceive => Config.Bridge.UseRemote || !Active && Glasses is not GlassesDevice;
+
+    void IBridgeOwner.Received(BridgePeer peer, BridgeConnection link)
+    {
+        lock (_arrivalGate) { _arrived?.Dispose(); _arrived = link; }
+        Log.Info($"Мост: компьютер с очками {link.Remote} подключился сам.");
+        System.Windows.Application.Current.Dispatcher.BeginInvoke(() =>
+        {
+            Config.Bridge.Select(peer);
+            Config.Bridge.UseRemote = true;
+            _arrival.TrySetResult();
+            SettingsChanged?.Invoke();
+            Changed?.Invoke();
+        });
+    }
+
+    void IBridgeOwner.Refused(string id, BridgeAnswer answer)
+    {
+        if (_wish is not { } wish || wish.Id != id) return;
+        var error = new BridgeRefusedException(answer);
+        if (wish.Take) { _arrival.TrySetException(error); return; }
+        Ask(null);
+        BridgeError = error.Message;
+        _bridgeRetry = DateTime.UtcNow.AddSeconds(answer == BridgeAnswer.Unknown ? 60 : 15);
+        Changed?.Invoke();
+    }
+
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, DateTime> _callPause = new();
+    private int _offering;
+
+    /// <summary>Другой компьютер просит здешние очки, а сам подключиться не может: подключаемся к нему.</summary>
+    private void OnCalled(BridgeDevice device)
+    {
+        if (Host is not { } host || host.ClientId == device.Id || _callPause.TryGetValue(device.Id, out var until) && DateTime.UtcNow < until) return;
+        if (Interlocked.Exchange(ref _offering, 1) == 1) return;
+        _ = Task.Run(async () =>
+        {
+            try { await host.OfferAsync(device, false, null, CancellationToken.None); }
+            catch (Exception e) when (BridgeConnection.IsLinkError(e))
+            {
+                Log.Warn($"Мост: просьба от {device.Addresses.FirstOrDefault()}: {e.Message}");
+                // Просьба повторяется каждые три секунды, а причина отказа так быстро не проходит.
+                _callPause[device.Id] = DateTime.UtcNow.AddSeconds(8);
+            }
+            catch (Exception e) when (e is not OutOfMemoryException) { Log.Error("Мост: просьба", e); _callPause[device.Id] = DateTime.UtcNow.AddSeconds(30); }
+            finally { Volatile.Write(ref _offering, 0); }
+        });
+    }
+
+    /// <summary>Отдаёт очки этого компьютера другому.</summary>
+    public async Task GiveToAsync(BridgeDevice device, Action<string> digits, CancellationToken cancel)
+    {
+        if (Host is not { } host) throw new InvalidOperationException("Включите «Показывать этот компьютер другим»: без этого отдать очки нельзя.");
+        if (!Version.TryParse(device.Version, out var v) || v < CallBackSince) throw new InvalidOperationException($"Обновите BeastSpace на том компьютере до версии {CallBackSince}.");
+        if (Interlocked.Exchange(ref _offering, 1) == 1) throw new InvalidOperationException("Подключение уже идёт.");
+        try { await Task.Run(() => host.OfferAsync(device, true, digits, cancel), CancellationToken.None); }
+        finally { Volatile.Write(ref _offering, 0); }
     }
 
     private void DropBridge()
@@ -269,6 +416,7 @@ public sealed class Session : IDisposable, IBridgeOwner
                 if (Config.Bridge.Visible) OpenHost();
             });
             Network!.Changed += () => Changed?.Invoke();
+            Network.Called += OnCalled;
         }
         finally { _gate.Release(); Changed?.Invoke(); }
         SettingsChanged?.Invoke();
@@ -286,20 +434,35 @@ public sealed class Session : IDisposable, IBridgeOwner
     public async Task ConnectToAsync(BridgeDevice device, Action<string> digits, CancellationToken cancel)
     {
         var c = Config.Bridge;
-        var peer = c.Known.FirstOrDefault(p => p.Id == device.Id) ?? c.Known.FirstOrDefault(p => p.Id.Length == 0 && device.Addresses.Contains(p.Address));
-        if (peer is not null)
+        _digits = (digits, cancel);
+        try
         {
-            c.Select(peer);
-            try { await UseRemoteAsync(true); return; }
-            // Там нас забыли: знакомимся заново.
-            catch (InvalidOperationException e) when (e.InnerException is BridgeRefusedException { Answer: BridgeAnswer.Unknown }) { await UseRemoteAsync(false); }
+            var peer = c.Known.FirstOrDefault(p => p.Id == device.Id) ?? c.Known.FirstOrDefault(p => p.Id.Length == 0 && device.Addresses.Contains(p.Address));
+            if (peer is not null)
+            {
+                c.Select(peer);
+                try { await UseRemoteAsync(true); return; }
+                // Там нас забыли: знакомимся заново.
+                catch (InvalidOperationException e) when (e.InnerException is BridgeRefusedException { Answer: BridgeAnswer.Unknown }) { await UseRemoteAsync(false); }
+            }
+            try
+            {
+                peer = await BridgeConnection.PairAsync(device.Addresses, device.Port, Me(BridgeRequest.Pair), digits, cancel);
+                c.Select(peer);
+                SettingsChanged?.Invoke();
+                await UseRemoteAsync(true);
+            }
+            catch (Exception e) when (e is System.Net.Sockets.SocketException || e is OperationCanceledException && !cancel.IsCancellationRequested)
+            {
+                if (!CanCallBack(device)) throw new InvalidOperationException($"{await Task.Run(() => BridgeClient.Explain(device.Addresses, e))} {WhyNoCallBack(device)}", e);
+                // Входящие там закрыты: пусть подключится сам, знакомство пройдёт по тому же соединению.
+                await UseRemoteAsync(false);
+                await _gate.WaitAsync();
+                try { Host?.Release(); await CallBackAsync(device.Id); }
+                finally { _gate.Release(); Changed?.Invoke(); }
+            }
         }
-        try { peer = await BridgeConnection.PairAsync(device.Addresses, device.Port, Me(BridgeRequest.Pair), digits, cancel); }
-        catch (System.Net.Sockets.SocketException e) { throw new InvalidOperationException(await Task.Run(() => BridgeClient.Explain(device.Addresses, e)), e); }
-        catch (OperationCanceledException e) when (!cancel.IsCancellationRequested) { throw new InvalidOperationException(await Task.Run(() => BridgeClient.Explain(device.Addresses, e)), e); }
-        c.Select(peer);
-        SettingsChanged?.Invoke();
-        await UseRemoteAsync(true);
+        finally { _digits = null; }
     }
 
     /// <summary>Подключение по коду, если компьютеры не видят друг друга.</summary>
@@ -319,6 +482,8 @@ public sealed class Session : IDisposable, IBridgeOwner
             Config.Bridge.UseRemote = remote;
             BridgeError = "";
             DropBridge();
+            Ask(null);
+            TakeArrived()?.Dispose();
             if (remote) { Host?.Release(); await ConnectBridgeAsync(force: true); }
         }
         finally { _gate.Release(); Changed?.Invoke(); }
@@ -469,19 +634,21 @@ public sealed class Session : IDisposable, IBridgeOwner
 
     private async Task ApplyMonitorsCoreAsync()
     {
-        var wanted = Workspace.VirtualScreens.Select(s => s.Clone()).ToList();
-        if (wanted.Count == 0 && !_monitors && VirtualDisplayDriver.State != DriverState.Running) { _displays = await Task.Run(Displays); UpdateScene(); return; }
+        if (!Workspace.VirtualScreens.Any() && !_monitors && VirtualDisplayDriver.State != DriverState.Running) { _displays = await Task.Run(Displays); UpdateScene(); return; }
         var target = _wantGlasses ? GlassesDisplay() : null;
         bool arrange = Config.ArrangeDesktop;
         string gpu = Config.VirtualGpu;
-        var space = Workspace.Clone();
+        string? card = (Config.Bridge.UseRemote ? null : target?.DeviceName) ?? (await Task.Run(Displays)).FirstOrDefault(d => d.Primary)?.DeviceName;
+        Density = Workspace.Density > 0 ? Workspace.Density : await Task.Run(() => RenderEngine.AutoDensity(card));
+        var space = Workspace.Dense(Density);
+        var wanted = space.VirtualScreens.ToList();
         _arrangeAt = DateTime.MaxValue;
         // Пока Windows перестраивает дисплеи, захват трогать нельзя: он тормозит и её, и картинку. На экранах остаётся последний кадр.
         Engine?.Hold(true);
         var before = await Task.Run(Displays);
         try
         {
-            await Task.Run(() => VirtualDisplayDriver.Apply(wanted, gpu.Length > 0 ? gpu : RenderEngine.AdapterNameFor((Config.Bridge.UseRemote ? null : target?.DeviceName) ?? Displays().FirstOrDefault(d => d.Primary)?.DeviceName),
+            await Task.Run(() => VirtualDisplayDriver.Apply(wanted, gpu.Length > 0 ? gpu : RenderEngine.AdapterNameFor(card),
                 now =>
                 {
                     if (arrange) DesktopPlan.Remember(before);
@@ -533,7 +700,7 @@ public sealed class Session : IDisposable, IBridgeOwner
     {
         ScreenCapture.Compatible = Config.CompatibleCapture;
         _displays = Displays();
-        var engine = new RenderEngine(target, BuildScene(target, _displays), () => Glasses?.Pose ?? default, target is null ? null : Bridge);
+        var engine = new RenderEngine(target, BuildScene(target, _displays), () => TestPose ?? Glasses?.Pose ?? default, target is null ? null : Bridge);
         engine.Stopped += error =>
         {
             if (!ReferenceEquals(Engine, engine)) return;

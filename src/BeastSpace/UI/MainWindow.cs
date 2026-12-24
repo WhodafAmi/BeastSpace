@@ -363,11 +363,12 @@ public sealed class MainWindow : Window
             Ui.Row("Название", Ui.Input(Ws.Name, RenameWorkspace)),
             Ui.Row("Готовая раскладка", layouts),
             Ui.Row("Поверхность", Ui.Combo([(SpaceSurface.Cylinder, "Ровная стена — ряды стоят друг над другом"), (SpaceSurface.Sphere, "Сфера — каждый экран повёрнут к глазам")], Ws.Surface, v => { Ws.Surface = v; SpaceLayout.Tidy(Ws.Screens, v); SceneMoved(); Dispatcher.BeginInvoke(ShowPage); })),
+            Ui.Row("Чёткость текста", Ui.Combo([(0d, $"Авто — по видеокарте{(_session is { Active: true } && Ws.Density == 0 ? $" (сейчас ×{_session.Density:0.#})" : "")}"), (1d, "Обычная ×1 — для слабой видеокарты"), (1.5, "Высокая ×1,5"), (2d, "Максимальная ×2 — без лесенки на буквах")], Ws.Density, SetDensity)),
             Ui.Check("Показывать и настоящие экраны этого компьютера", config.ShowHostScreens, ShowHost)));
         page.Children.Add(_map);
         page.Children.Add(Ui.Wrap(
             Ui.Button("Расставить ровно", () => { SpaceLayout.Tidy(Ws.Screens, Ws.Surface); SceneMoved(); ShowPage(); }, true),
-            Ui.Button("Сделать все чёткими", () => { foreach (var s in Ws.Screens) s.SetPixelPerfect(Ws.FovDiagonal); Ws.Zoom = 100; SpaceLayout.Tidy(Ws.Screens, Ws.Surface); SceneMoved(); ShowPage(); }),
+            Ui.Button("Сделать все чёткими", MakeSharp),
             Ui.Label("Перетаскивайте экраны мышью: они прилипают краями. Alt — ставить свободно.", 12, color: Ui.Muted)));
         page.Children.Add(Ui.Wrap(
             Ui.Button("+ Монитор", () => AddScreen(new ScreenConfig { Source = ScreenSource.Virtual })),
@@ -461,6 +462,30 @@ public sealed class MainWindow : Window
 
     private List<ScreenConfig> NewScreens(string layout, int hz) => Layouts.Build(layout, hz, Ws.Surface, _session.HostScreens(), Ws.FovDiagonal);
 
+    /// <summary>Мониторы рисуют текст плотнее пикселей очков. Действует сразу: иначе кажется, что ничего не произошло.</summary>
+    private void SetDensity(double density)
+    {
+        Ws.Density = density;
+        _saveNeeded = true;
+        if (_session.Active) Run(async () => { await _session.ApplyMonitorsAsync(); ShowPage(); });
+    }
+
+    private void MakeSharp()
+    {
+        bool sized = Ws.Zoom == 100 && Ws.Screens.All(s => Math.Abs(s.TexelsPerPixel(Ws.FovDiagonal) * 100 / Math.Max(100, s.ScalePercent) - 1) < 0.01);
+        if (sized && Ws.Density == 2)
+        {
+            MessageBox.Show(this, "Уже максимум: размер точно под очки, текст рисуется вдвое плотнее.\n\nЕсли буквы всё ещё не нравятся, подвигайте «Резкость текста» на странице «Изображение». Настоящие экраны и окна программ плотнее не станут: у них своё разрешение.", Title);
+            return;
+        }
+        foreach (var s in Ws.Screens) s.SetPixelPerfect(Ws.FovDiagonal);
+        Ws.Zoom = 100;
+        SpaceLayout.Tidy(Ws.Screens, Ws.Surface);
+        SceneMoved();
+        SetDensity(2);
+        ShowPage();
+    }
+
     /// <summary>Чёткий размер и место, где экран не задевает соседей.</summary>
     private void Fit(ScreenConfig s) { s.SetPixelPerfect(Ws.FovDiagonal); SpaceLayout.Resolve(s, Ws.Screens, Ws.Surface); }
 
@@ -468,7 +493,7 @@ public sealed class MainWindow : Window
     {
         > 1.05 and var r => $"Сейчас мельче чёткого в {r:0.0#} раза: текст теряет детали.",
         < 0.95 and var r => $"Сейчас крупнее чёткого в {1 / r:0.0#} раза.",
-        _ => "Размер чёткий: пиксель экрана равен пикселю очков.",
+        _ => "Размер чёткий: точка экрана равна пикселю очков.",
     };
 
     /// <summary>Настоящий экран, которого в пространстве ещё нет. Основной обозначается пустым именем.</summary>
@@ -558,7 +583,7 @@ public sealed class MainWindow : Window
             Ui.Label("Если при повороте головы экраны «плывут», подстройте поле зрения: у Beast паспортные 58°.", 12, color: Ui.Muted)));
         page.Children.Add(Ui.Section("Картинка",
             Row("Резкость текста", 0, 150, 1, w.Sharpness, "%", v => w.Sharpness = v),
-            Ui.Label("Мыльный текст? Сначала «Экраны» → «Сделать все чёткими»: мельче пикселей очков буквы теряют детали. Нужен экран поменьше — уменьшите его разрешение, а не размер.", 12, color: Ui.Muted),
+            Ui.Label("Лесенка на буквах или мыло? «Экраны» → «Сделать все чёткими»: мониторы станут рисовать текст вдвое плотнее. Резкость больше 25 % подчёркивает буквы, но возвращает мерцание.", 12, color: Ui.Muted),
             Row("Яркость", 10, 150, 1, w.Brightness, "%", v => w.Brightness = v),
             Row("Контраст", 50, 200, 1, w.Contrast, "%", v => w.Contrast = v),
             Row("Насыщенность", 0, 200, 1, w.Saturation, "%", v => w.Saturation = v),
@@ -747,7 +772,7 @@ public sealed class MainWindow : Window
     {
         var c = _session.Config.Bridge;
         if (_session.Host is { Client: not null } h) return $"Очками этого компьютера пользуется «{h.ClientName}»{(h.Viewer?.Stats is { } v ? $" · показ {v.Fps:F0} кадр/с, приходит {v.DecodedFps:F0}" : "")}. Не закрывайте программу и не давайте компьютеру уснуть.";
-        if (!c.UseRemote) return _session.Glasses is null ? "Очков здесь нет. Выберите в списке компьютер, к которому они подключены." : "Очки подключены к этому компьютеру. Чтобы работать с ними на другом, выберите этот компьютер в списке там.";
+        if (!c.UseRemote) return _session.Glasses is null ? "Очков здесь нет. Выберите в списке компьютер, к которому они подключены." : "Очки подключены к этому компьютеру. Чтобы работать с ними на другом, нажмите рядом с ним «Отдать очки».";
         if (_session.Bridge is not { } b) return _session.BridgeError.Length > 0 ? _session.BridgeError : "Подключаюсь…";
         string display = b.Display is { } d ? $"дисплей {d.Width}×{d.Height} · {d.Hz} Гц" : "дисплей очков там не найден";
         return $"Подключено к «{PeerTitle(c.Current)}»: {(b.Glasses is null ? "очки туда не подключены" : _session.Active ? "очки на связи" : "очки на связи, нажмите «▶ В очки»")}, {display}{(b.State is { Error.Length: > 0 } s ? $". Ошибка: {s.Error}" : "")}";
@@ -763,11 +788,6 @@ public sealed class MainWindow : Window
         try
         {
             await _session.StartNetworkAsync();
-            var c = _session.Config.Bridge;
-            if (c.FirewallAsked || _session.Host is null || !await Task.Run(() => Firewall.IsBlocked)) return;
-            c.FirewallAsked = _saveNeeded = true;
-            if (MessageBox.Show(this, "Брандмауэр Windows запрещает BeastSpace принимать подключения, поэтому другие компьютеры не смогут взять очки, подключённые сюда.\n\nСнять запрет? Подключаться смогут только компьютеры из вашей сети и только пока программа работает.",
-                Title, MessageBoxButton.YesNo, MessageBoxImage.Question) == MessageBoxResult.Yes) await UnblockAsync();
         }
         catch (Exception e) { Log.Error("Поиск компьютеров", e); }
     }
@@ -781,14 +801,17 @@ public sealed class MainWindow : Window
     private void Switch(Func<Task> action) => Run(async () => { try { await action(); } finally { _saveNeeded = true; if (_nav.SelectedIndex == BridgeIndex) ShowPage(); } });
     private int BridgeIndex => Array.FindIndex(_pages, p => p.Title == "Мост");
 
-    private void ConnectTo(BridgeDevice device) => Switch(async () =>
+    private void ConnectTo(BridgeDevice device) => Pair(device, _session.ConnectToAsync);
+    private void GiveTo(BridgeDevice device) => Pair(device, _session.GiveToAsync);
+
+    private void Pair(BridgeDevice device, Func<BridgeDevice, Action<string>, CancellationToken, Task> action) => Switch(async () =>
     {
         using var cancel = new CancellationTokenSource();
         Window? waiting = null;
         bool done = false;
         try
         {
-            await _session.ConnectToAsync(device, digits => Dispatcher.Invoke(() => waiting = PairWindow.ShowWaiting(this, device.Name, digits, () => { if (!done) cancel.Cancel(); })), cancel.Token);
+            await action(device, digits => Dispatcher.Invoke(() => waiting = PairWindow.ShowWaiting(this, device.Name, digits, () => { if (!done) cancel.Cancel(); })), cancel.Token);
         }
         // Пользователь сам закрыл окно с цифрами: сообщать не о чем.
         catch (Exception e) when (cancel.IsCancellationRequested && BridgeConnection.IsLinkError(e)) { }
@@ -808,13 +831,23 @@ public sealed class MainWindow : Window
 
         if (_devices is null) return;
         string? current = c.UseRemote ? c.Current?.Id : null;
-        string shown = $"{current}|{_session.Bridge is null}|{_busy}|{_session.Host?.Client}|{_session.Host?.Obstacle}|{string.Join('\n', devices.Select(d => d.Key))}";
+        string shown = $"{current}|{_session.Bridge is null}|{_busy}|{_session.Glasses is GlassesDevice}|{_session.Host?.Client}|{_session.Host?.Obstacle}|{string.Join('\n', devices.Select(d => d.Key))}";
         if (shown == _devicesShown && _devices.Children.Count > 0) return;
         _devicesShown = shown;
         _devices.Children.Clear();
-        foreach (var d in devices) _devices.Children.Add(DeviceRow(d.Name, DeviceState(d), d.Id == current, d.Protocol == BridgeConfig.Protocol ? () => ConnectTo(d) : null));
+        foreach (var d in devices)
+        {
+            string client = _session.Host?.ClientId ?? "";
+            var row = d.Protocol != BridgeConfig.Protocol ? DeviceRow(d, "Подключиться", null)
+                : d.Id == current ? DeviceRow(d, "Отключиться", () => Switch(() => _session.UseRemoteAsync(false)), true)
+                : d.Id == client ? DeviceRow(d, "Забрать очки", TakeBack, true)
+                // Очки здесь, а там их нет: направление может быть только одно.
+                : _session.Glasses is GlassesDevice && !d.Glasses ? DeviceRow(d, "Отдать очки", () => GiveTo(d))
+                : DeviceRow(d, "Подключиться", () => ConnectTo(d));
+            _devices.Children.Add(row);
+        }
         // Выбранный компьютер может быть выключен или не виден: отключиться от него всё равно надо уметь.
-        if (c.UseRemote && c.Current is { } peer && devices.All(d => d.Id != peer.Id)) _devices.Children.Add(DeviceRow(PeerTitle(peer), $"{peer.Address} · {(_session.Bridge is null ? "сейчас не отвечает" : "на связи")}", true, null));
+        if (c.UseRemote && c.Current is { } peer && devices.All(d => d.Id != peer.Id)) _devices.Children.Add(DeviceRow(PeerTitle(peer), $"{peer.Address} · {(_session.Bridge is null ? "сейчас не отвечает" : "на связи")}", "Отключиться", () => Switch(() => _session.UseRemoteAsync(false)), true));
         if (_devices.Children.Count == 0) _devices.Children.Add(Ui.Label("Пока никого. Запустите BeastSpace на другом компьютере в этой же сети: он появится здесь сам через несколько секунд.", 13, color: Ui.Muted));
     }
 
@@ -826,10 +859,14 @@ public sealed class MainWindow : Window
         d.Protocol == BridgeConfig.Protocol ? $"версия {d.Version}" : $"версия {d.Version} не подходит, обновите BeastSpace на обоих",
     }.Where(t => t.Length > 0));
 
-    private Border DeviceRow(string name, string state, bool current, Action? connect)
+    private void TakeBack() => Switch(() => { _session.Host?.Release(); return Task.CompletedTask; });
+
+    private Border DeviceRow(BridgeDevice d, string action, Action? run, bool current = false) => DeviceRow(d.Name, DeviceState(d), action, run, current);
+
+    private Border DeviceRow(string name, string state, string action, Action? run, bool current)
     {
-        var button = current ? Ui.Button("Отключиться", () => Switch(() => _session.UseRemoteAsync(false))) : Ui.Button("Подключиться", () => connect?.Invoke(), true);
-        button.IsEnabled = !_busy && (current || connect is not null);
+        var button = Ui.Button(action, () => run?.Invoke(), !current);
+        button.IsEnabled = !_busy && run is not null;
         button.Margin = new Thickness(12, 0, 0, 0);
         button.VerticalAlignment = VerticalAlignment.Center;
         var row = new DockPanel();
@@ -846,12 +883,12 @@ public sealed class MainWindow : Window
         _bridgeButtons = BridgeButtons();
         _bridgeStatus = Ui.Label(BridgeStatus());
         var state = new List<UIElement> { _bridgeStatus };
-        if (_session.Host is { Client: not null }) state.Add(Ui.Wrap(Ui.Button("Забрать очки", () => Switch(() => { _session.Host?.Release(); return Task.CompletedTask; }))));
+        if (_session.Host is { Client: not null }) state.Add(Ui.Wrap(Ui.Button("Забрать очки", TakeBack)));
         page.Children.Add(Ui.Section("Состояние", [.. state]));
 
         _devices = new StackPanel();
         page.Children.Add(Ui.Section("Компьютеры в сети",
-            Ui.Label("Все, где сейчас запущен BeastSpace. Очки могут быть подключены к одному компьютеру, а мониторы и программы — работать на другом: выберите здесь тот, где очки.", 12, color: Ui.Muted),
+            Ui.Label("Все, где сейчас запущен BeastSpace. Очки могут быть подключены к одному компьютеру, а мониторы и программы — работать на другом: выберите здесь тот, где очки, или отдайте свои.", 12, color: Ui.Muted),
             new Border { Height = 10 }, _devices,
             Ui.Wrap(Ui.Button("Искать ещё раз", () => _session.Network?.Search())),
             new NumberRow("Качество, Мбит/с", 20, 400, 10, c.BitrateMbps, "", v => { c.BitrateMbps = (int)v; _saveNeeded = true; }),
@@ -872,8 +909,8 @@ public sealed class MainWindow : Window
         };
         if (_session.Host is { Obstacle.Length: > 0 } blocked)
         {
-            own.Add(Ui.Label(blocked.Obstacle, 13, color: Ui.Warn));
-            own.Add(Ui.Wrap(Ui.Button("Снять запрет", () => Switch(UnblockAsync))));
+            own.Add(Ui.Label($"{blocked.Obstacle} Отдать очки это не мешает: программа подключится к другому компьютеру сама.", 13, color: Ui.Warn));
+            if (blocked.IsBlocked) own.Add(Ui.Wrap(Ui.Button("Снять запрет", () => Switch(UnblockAsync))));
         }
         foreach (var peer in c.Trusted)
         {

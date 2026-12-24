@@ -118,6 +118,9 @@ public sealed class BridgeConnection : IDisposable
     public static bool IsLinkError(Exception e) => e is IOException or SocketException or ObjectDisposedException or AuthenticationException or OperationCanceledException or InvalidOperationException;
 }
 
+/// <summary>До компьютера не достучаться: выключен, скрыт или закрыт брандмауэром.</summary>
+public sealed class BridgeUnreachableException(string message, Exception inner) : IOException(message, inner);
+
 /// <summary>Тот компьютер ответил, но не пустил.</summary>
 public sealed class BridgeRefusedException(BridgeAnswer answer) : IOException(answer switch
 {

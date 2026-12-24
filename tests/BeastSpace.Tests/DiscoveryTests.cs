@@ -20,6 +20,15 @@ public class DiscoveryTests
     }
 
     [Fact]
+    public void Request_to_call_back_travels_and_old_versions_have_none()
+    {
+        var b = Beacon("ПК") with { Call = BridgeBeacon.NewId() };
+        Assert.Equal(b.Call, BridgeBeacon.Parse(b.Pack())!.Call);
+        string old = Encoding.UTF8.GetString((b with { Call = null }).Pack()).Replace(",\"Call\":null", "");
+        Assert.Null(BridgeBeacon.Parse(Encoding.UTF8.GetBytes(old))!.Call);
+    }
+
+    [Fact]
     public void Foreign_and_broken_packets_are_ignored()
     {
         var b = Beacon("x");

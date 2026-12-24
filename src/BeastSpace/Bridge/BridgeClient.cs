@@ -50,9 +50,12 @@ public sealed class BridgeClient : IDisposable
         }
         catch (Exception e) when (e is OperationCanceledException or System.Net.Sockets.SocketException)
         {
-            throw new IOException(await Task.Run(() => Explain(addresses, e)));
+            throw new BridgeUnreachableException(await Task.Run(() => Explain(addresses, e)), e);
         }
     }
+
+    /// <summary>Очки пришли сами: тот компьютер подключился сюда.</summary>
+    public static BridgeClient Accept(BridgeConnection link, int bitrate) => new(link, bitrate);
 
     internal static string Explain(IReadOnlyList<string> addresses, Exception e)
     {
@@ -64,7 +67,7 @@ public sealed class BridgeClient : IDisposable
         int length = mac.Length;
         bool present = System.Net.IPAddress.TryParse(host, out var ip) && SendARP(BitConverter.ToUInt32(ip.GetAddressBytes()), 0, mac, ref length) == 0 && length > 0;
         return present
-            ? $"Компьютер {host} в сети, но не принимает подключение: BeastSpace там не запущен или его блокирует брандмауэр или антивирус. Откройте там страницу «Мост»: если мешает брандмауэр, на ней будет кнопка «Снять запрет»."
+            ? $"Компьютер {host} в сети, но не принимает подключение: BeastSpace там не запущен или входящие закрыты брандмауэром."
             : $"Компьютера {host} нет в этой сети. Проверьте, что он включён и подключён к той же сети.";
     }
 

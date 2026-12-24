@@ -76,6 +76,23 @@ public sealed class ScreenConfig
     public double TexelsPerPixel(double fovDiagonal, double zoomPercent = 100) =>
         Width / (WidthMeters / Math.Max(0.1, Distance) * ScreenGeometry.PanelWidth / (2 * ScreenGeometry.TanHalfHorizontal(fovDiagonal)) * zoomPercent / 100);
 
+    private static readonly int[] ScaleSteps = [100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500];
+
+    /// <summary>
+    /// Тот же экран, но монитор под ним плотнее: пикселей в density раз больше, масштаб Windows крупнее, размер в очках прежний.
+    /// Буквам достаётся больше точек, чем пикселей у очков, поэтому при повороте головы они не идут лесенкой.
+    /// </summary>
+    public ScreenConfig Dense(double density)
+    {
+        var s = Clone();
+        if (Source != ScreenSource.Virtual) return s;
+        // Предел драйвера: 7680 по стороне и площадь 8K.
+        double k = Math.Max(1, Math.Min(density, Math.Min(7680.0 / Math.Max(Width, Height), Math.Sqrt(7680.0 * 4320 / ((double)Width * Height)))));
+        (s.Width, s.Height) = ((int)Math.Round(Width * k / 2) * 2, (int)Math.Round(Height * k / 2) * 2);
+        s.ScalePercent = ScaleSteps.MinBy(p => Math.Abs(p - ScalePercent * k));
+        return s;
+    }
+
     public ScreenConfig Clone(bool newId = false)
     {
         var c = (ScreenConfig)MemberwiseClone();
@@ -104,6 +121,8 @@ public sealed class Workspace
     /// <summary>Поле зрения по диагонали панели 16:10; у Beast — 58°.</summary>
     public double FovDiagonal { get; set; } = 58;
     public double Zoom { get; set; } = 100;
+    /// <summary>Во сколько раз виртуальные мониторы плотнее пикселей очков; 0 — по видеокарте.</summary>
+    public double Density { get; set; }
     public double OffsetX { get; set; }
     public double OffsetY { get; set; }
 
@@ -122,6 +141,14 @@ public sealed class Workspace
     public bool HalfRate { get; set; }
 
     public Workspace Clone() => JsonSerializer.Deserialize<Workspace>(JsonSerializer.Serialize(this, ConfigStore.Json), ConfigStore.Json)!;
+
+    /// <summary>Пространство с настоящими разрешениями мониторов: для драйвера и рабочего стола Windows.</summary>
+    public Workspace Dense(double density)
+    {
+        var w = Clone();
+        w.Screens = [.. w.Screens.Select(s => s.Dense(density))];
+        return w;
+    }
 
     [JsonIgnore] public IEnumerable<ScreenConfig> VirtualScreens => Screens.Where(s => s.Enabled && s.Source == ScreenSource.Virtual);
 }
@@ -245,6 +272,7 @@ public sealed class AppConfig
             w.FovDiagonal = Clamp(w.FovDiagonal, 20, 120, 58);
             w.IpdMm = Clamp(w.IpdMm, 50, 80, 65);
             w.Zoom = Clamp(w.Zoom, 25, 400, 100);
+            w.Density = w.Density == 0 ? 0 : Clamp(w.Density, 1, 2, 0);
             w.PredictionMs = Clamp(w.PredictionMs, 0, 60, 20);
             w.Smoothing = Clamp(w.Smoothing, 0, 100, 30);
             foreach (var s in w.Screens)

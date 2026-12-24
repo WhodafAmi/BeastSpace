@@ -8,7 +8,8 @@ namespace BeastSpace.Core;
 /// Визитка, которую копии программы шлют друг другу в своей сети. Ей не доверяют: по ней только рисуют список,
 /// а право подключиться проверяется отдельно. Port 0 — компьютер больше не принимает подключения.
 /// </summary>
-public sealed record BridgeBeacon(string App, int Protocol, string Id, string Name, string Version, int Port, bool Glasses, bool Busy, bool Laptop, bool Ask)
+/// <param name="Call">Номер компьютера, который просят подключиться самому: визитка доходит и туда, куда входящие соединения закрыты.</param>
+public sealed record BridgeBeacon(string App, int Protocol, string Id, string Name, string Version, int Port, bool Glasses, bool Busy, bool Laptop, bool Ask, string? Call = null)
 {
     public const string AppName = "BeastSpace";
     private const int MaxLength = 1024, MaxName = 40;
