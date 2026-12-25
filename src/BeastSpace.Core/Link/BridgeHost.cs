@@ -2,8 +2,8 @@ using System.Diagnostics;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
-using System.Security.Authentication;
 using System.Runtime.InteropServices;
+using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
@@ -46,10 +46,9 @@ public sealed record BridgeWish(string Id, bool Take, Action<string>? Digits, Ca
 /// </summary>
 public sealed class BridgeHost : IDisposable
 {
-    public const ushort Recalibrate = 0xFFFF;
+    public const ushort Recalibrate = 0xFFFF, Adjust = 0xFFFE;
     private readonly Func<GlassesLink?> _glasses;
-    private readonly Func<DisplayInfo?> _findDisplay;
-    private readonly bool _windowed;
+    private readonly IHostPlatform _platform;
     private readonly BridgeConfig _config;
     private readonly IBridgeOwner _owner;
     private readonly TcpListener _listener;
@@ -62,16 +61,16 @@ public sealed class BridgeHost : IDisposable
     private readonly Lock _gate = new();
     private readonly SemaphoreSlim _pending = new(4);
     private BridgeConnection? _client;
-    private BridgeViewer? _viewer;
+    private IBridgeViewer? _viewer;
     private GlassesLink? _subscribed;
-    private volatile DisplayInfo? _display;
+    private volatile HostDisplay? _display;
     private volatile string _error = "";
     private int _generation, _asking;
     private string _clientId = "";
     private volatile bool _kept;
 
     public event Action? Changed;
-    public BridgeViewer? Viewer => _viewer;
+    public IBridgeViewer? Viewer => _viewer;
     /// <summary>Адрес подключённого компьютера.</summary>
     public string? Client => _client?.Remote;
     public string ClientName { get; private set; } = "";
@@ -80,14 +79,12 @@ public sealed class BridgeHost : IDisposable
     private const string Waiting = "Жду подключения";
     public int Port { get; }
 
-    /// <param name="findDisplay">Дисплей очков; вызывается раз в секунду из фонового потока, пока есть клиент.</param>
-    public BridgeHost(BridgeConfig config, IBridgeOwner owner, Func<GlassesLink?> glasses, Func<DisplayInfo?> findDisplay, bool windowed = false)
+    public BridgeHost(BridgeConfig config, IBridgeOwner owner, Func<GlassesLink?> glasses, IHostPlatform platform)
     {
-        (_config, _owner, _glasses, _findDisplay, _windowed) = (config, owner, glasses, findDisplay, windowed);
+        (_config, _owner, _glasses, _platform) = (config, owner, glasses, platform);
         if (!BridgeCode.IsSecret(config.ShareSecret)) config.ShareSecret = BridgeCode.NewSecret();
         _tracker = new PoseTracker(glasses);
-        // Правило только для своей сети и только пока программа работает; порядок важен, см. Firewall.Allow.
-        Firewall.Allow();
+        _platform.AllowIncoming();
         _listener = Listen(config.Port);
         Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
         _certificate = CreateCertificate();
@@ -118,8 +115,7 @@ public sealed class BridgeHost : IDisposable
 
     public void CheckFirewall()
     {
-        IsBlocked = Firewall.IsBlocked;
-        Obstacle = Firewall.Problem();
+        (IsBlocked, Obstacle) = _platform.CheckIncoming();
         if (Obstacle.Length > 0) Log.Warn($"Мост: {Obstacle}");
     }
 
@@ -186,7 +182,9 @@ public sealed class BridgeHost : IDisposable
     }
 
     private BridgeWelcome Welcome(BridgeAnswer answer, string secret = "") => new(answer, _config.Id, DisplayName(_config), secret);
-    public static string DisplayName(BridgeConfig config) => config.Name.Length > 0 ? config.Name : Environment.MachineName;
+    /// <summary>Имя по умолчанию: у Android имя компьютера всегда «localhost».</summary>
+    public static string DefaultName { get; set; } = Environment.MachineName;
+    public static string DisplayName(BridgeConfig config) => config.Name.Length > 0 ? config.Name : DefaultName;
 
     private async Task ConnectAsync(BridgeDoor door, byte[] proof, BridgeHello hello, string from, CancellationTokenSource timeout)
     {
@@ -294,7 +292,7 @@ public sealed class BridgeHost : IDisposable
         }
         catch (Exception e) when (e is SocketException || e is OperationCanceledException && !stop.IsCancellationRequested)
         {
-            throw new BridgeUnreachableException(await Task.Run(() => BridgeClient.Explain(device.Addresses, e)), e);
+            throw new BridgeUnreachableException(await Task.Run(() => _platform.Explain(device.Addresses, e)), e);
         }
     }
 
@@ -413,7 +411,7 @@ public sealed class BridgeHost : IDisposable
 
     private void ReceiveLoop(BridgeConnection c)
     {
-        Wasapi.Player? audio = null;
+        IHostAudio? audio = null;
         var audioRetry = DateTime.MinValue;
         try
         {
@@ -438,12 +436,9 @@ public sealed class BridgeHost : IDisposable
                                 {
                                     if (DateTime.UtcNow < audioRetry) break;
                                     audioRetry = DateTime.UtcNow.AddSeconds(5);
-                                    // Не нашли звук очков — играем туда, куда этот компьютер играет обычно: там могут быть наушники.
-                                    string usual = Wasapi.DefaultOutput();
-                                    if ((Wasapi.Glasses() ?? Wasapi.Outputs().FirstOrDefault(o => o.Id == usual)) is not { } output) break;
-                                    audio = new Wasapi.Player(output.Id);
-                                    _audio = output.Name;
-                                    Log.Info($"Мост: звук с другого компьютера играет в «{output.Name}».");
+                                    if ((audio = _platform.OpenAudio()) is null) break;
+                                    _audio = audio.Name;
+                                    Log.Info($"Мост: звук с другого компьютера играет в «{audio.Name}».");
                                 }
                                 audio.Play(MemoryMarshal.Cast<byte, short>(packet.Data).ToArray(), AudioMix.Chunk);
                             }
@@ -468,6 +463,8 @@ public sealed class BridgeHost : IDisposable
         if (_glasses() is { } g)
         {
             if (id == Recalibrate) g.Recalibrate();
+            else if (id == Adjust && payload.Length == 8)
+                reply = new VitureFrame(0, [(byte)(await g.AdjustAsync(new(MemoryMarshal.Read<float>(payload), MemoryMarshal.Read<float>(payload.AsSpan(4)))) ? 0 : 1)]);
             else if (id == VitureProtocol.ImuControl && payload is [2, var rate]) reply = new VitureFrame(0, [(byte)(await g.StartImuAsync(rate) ? 0 : 1)]);
             else if (VitureProtocol.IsKnownRequest(id) && payload.Length <= VitureProtocol.ReportSize - VitureProtocol.HeaderSize) reply = await g.RequestAsync(id, payload);
             else Log.Warn($"Мост: команда 0x{id:X4} не из списка разрешённых.");
@@ -491,7 +488,7 @@ public sealed class BridgeHost : IDisposable
         CloseViewer();
         if (_display is not { } display) return;
         if (format.Width is < 64 or > 4096 || format.Height is < 64 or > 2304 || format.Hz is < 24 or > 500) return;
-        var viewer = new BridgeViewer(display, format, _windowed, _tracker, tag => TrySend(c, () => c.Send(BridgeMessage.VideoAck, tag)));
+        var viewer = _platform.OpenViewer(display, format, _tracker, tag => TrySend(c, () => c.Send(BridgeMessage.VideoAck, tag)));
         viewer.Failed += e =>
         {
             _error = e.Message;
@@ -508,13 +505,13 @@ public sealed class BridgeHost : IDisposable
     /// <summary>250 раз в секунду отправляет позу, дважды в секунду — состояние, раз в секунду ищет дисплей очков.</summary>
     private void PumpLoop()
     {
-        using var timer = new PreciseTimer(250);
+        using var timer = _platform.CreateTicker(250);
         for (int tick = 0; !_cancel.IsCancellationRequested; tick++)
         {
             if (_client is null)
             {
                 // Без клиента поток спит: частый такт грел бы ноутбук впустую.
-                SetThreadExecutionState(0x80000000);
+                _platform.KeepAwake(false);
                 _ = Task.Run(FindDisplay);
                 _wake.WaitOne();
                 tick = 0;
@@ -531,7 +528,7 @@ public sealed class BridgeHost : IDisposable
             }
             var c = _client;
             if (c is null) continue;
-            if (tick % 250 == 0) SetThreadExecutionState(0x80000003);
+            if (tick % 250 == 0) _platform.KeepAwake(true);
             var pose = _tracker.Update();
             TrySend(c, () =>
             {
@@ -540,10 +537,10 @@ public sealed class BridgeHost : IDisposable
                 var d = _display;
                 var bias = g?.GyroBias ?? default;
                 c.Send(BridgeMessage.State, JsonSerializer.SerializeToUtf8Bytes(new BridgeState(g?.ProductId ?? 0, g?.ImuRate ?? 0, g?.ImuRunning ?? false, g?.Temperature ?? 0, g?.BiasReady ?? false,
-                    [bias.X, bias.Y, bias.Z], d?.Width ?? 0, d?.Height ?? 0, d?.Hz ?? 0, _generation, _viewer?.Stats?.Fps ?? 0, _error, _viewer?.Stalls ?? 0, _audio)));
+                    [bias.X, bias.Y, bias.Z], d?.Width ?? 0, d?.Height ?? 0, d?.Hz ?? 0, _generation, _viewer?.Stats?.Fps ?? 0, _error, _viewer?.Stalls ?? 0, _audio, g?.Adjustment is { } own ? [own.YawScale, own.RollDeg] : null)));
             });
         }
-        SetThreadExecutionState(0x80000000);
+        _platform.KeepAwake(false);
     }
 
     private int _finding;
@@ -553,7 +550,7 @@ public sealed class BridgeHost : IDisposable
         try
         {
             // Без клиента чужой рабочий стол не трогаем: поиск может переключить режим дисплея.
-            var found = _client is null ? null : _findDisplay();
+            var found = _client is null ? null : _platform.FindDisplay();
             if (found == _display) return;
             _display = found;
             Interlocked.Increment(ref _generation);
@@ -582,6 +579,4 @@ public sealed class BridgeHost : IDisposable
         _certificate.Dispose();
         Log.Info("Мост закрыт.");
     }
-
-    [DllImport("kernel32")] private static extern uint SetThreadExecutionState(uint flags);
 }

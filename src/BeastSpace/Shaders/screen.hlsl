@@ -6,6 +6,7 @@ cbuffer Screen : register(b0)
     float4 Size;   // ширина, высота текстуры, толщина рамки, 1 — есть уменьшенные копии
     float4 Frame;  // цвет рамки
     float4 Kernel; // веса фильтра, см. TextFilter; w — 1: убирать цветную кайму букв
+    float4 Part;   // участок картинки для этого глаза: масштаб и начало
 };
 Texture2D Source : register(t0);
 SamplerState Smooth : register(s0);
@@ -24,6 +25,8 @@ VsOut VsMain(float3 position : POSITION, float2 uv : TEXCOORD0)
 // Соседние пробы всегда перекрываются, поэтому вклад точки не зависит от того, как она легла на сетку: ни лесенки, ни мерцания.
 float3 Resample(float2 uv, float2 dx, float2 dy)
 {
+    // У 3D-картинки рядом лежит кадр другого глаза: через шов фильтр заглядывать не должен.
+    float2 rim = min(0.5 / Size.xy, Part.xy * 0.5), lo = Part.zw + rim, hi = Part.zw + Part.xy - rim;
     static const float at[6] = { -1.25, -0.75, -0.25, 0.25, 0.75, 1.25 };
     float w[6] = { Kernel.z, Kernel.y, Kernel.x, Kernel.x, Kernel.y, Kernel.z };
     float rx = max(length(dx * Size.xy), 1e-4), ry = max(length(dy * Size.xy), 1e-4);
@@ -36,7 +39,7 @@ float3 Resample(float2 uv, float2 dx, float2 dy)
     [unroll] for (int y = 0; y < 6; y++)
     {
         float3 row = 0;
-        [unroll] for (int x = 0; x < 6; x++) row += Source.SampleLevel(Smooth, uv + dx * at[x] + dy * at[y], lod).rgb * w[x];
+        [unroll] for (int x = 0; x < 6; x++) row += Source.SampleLevel(Smooth, clamp(uv + dx * at[x] + dy * at[y], lo, hi), lod).rgb * w[x];
         sum += row * w[y];
     }
     return sum;
@@ -65,8 +68,9 @@ float3 CleanFringe(float3 c, float2 uv, float2 dx)
 float4 PsMain(VsOut i) : SV_Target
 {
     float2 dx = ddx(i.Uv), dy = ddy(i.Uv), grad = max(abs(dx) + abs(dy), 1e-6);
-    float3 c = Resample(i.Uv, dx, dy);
-    if (Kernel.w > 0) c = CleanFringe(c, i.Uv, dx);
+    float2 at = i.Uv * Part.xy + Part.zw;
+    float3 c = Resample(at, dx * Part.xy, dy * Part.xy);
+    if (Kernel.w > 0) c = CleanFringe(c, at, dx * Part.xy);
     c = pow(saturate(c), 1 / Tone.w);
     c = saturate((c - 0.5) * Tone.y + 0.5) * Tone.x;
     c = lerp(dot(c, float3(0.2126, 0.7152, 0.0722)).xxx, c, Tone.z);

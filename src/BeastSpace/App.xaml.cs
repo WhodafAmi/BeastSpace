@@ -52,6 +52,12 @@ public partial class App : Application
             Shutdown(await PictureCheck.LinkAsync(linkFolder));
             return;
         }
+        if (args is ["--check-space", var spaceFolder])
+        {
+            ShutdownMode = ShutdownMode.OnExplicitShutdown;
+            Shutdown(await SpaceCheck.RunAsync(spaceFolder));
+            return;
+        }
         if (args is ["--check-picture", var pictures])
         {
             ShutdownMode = ShutdownMode.OnExplicitShutdown;

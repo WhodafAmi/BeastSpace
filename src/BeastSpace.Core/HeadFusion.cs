@@ -18,6 +18,12 @@ public sealed class HeadFusion
     /// <summary>Смещение гироскопа. Записанное значение — калибровка прошлого запуска: с неё начинают и дальше уточняют.</summary>
     public Vector3 GyroBias { get => _bias.Value; set => _bias.Restore(value); }
     public bool BiasReady => _bias.Ready;
+    /// <summary>Поправки мастера калибровки: масштаб поворота и наклон датчика относительно картинки.</summary>
+    public SensorAdjustment Adjustment { get => _adjustment; set => _adjustment = value.Normalized(); }
+    private SensorAdjustment _adjustment = SensorAdjustment.None;
+    /// <summary>Поза картинки в очках: датчик закреплён в оправе чуть косо относительно экранов.</summary>
+    public Quaternion HeadOrientation => _adjustment.RollDeg == 0 ? Orientation : Quaternion.Normalize(Orientation * _adjustment.Mount);
+    public Vector3 HeadVelocity => _adjustment.RollDeg == 0 ? AngularVelocity : Vector3.Transform(AngularVelocity, Quaternion.Conjugate(_adjustment.Mount));
     /// <summary>Полная калибровка с поправкой на нагрев — её и хранят между запусками.</summary>
     public GyroCalibration Calibration { get => _bias.Calibration; set => _bias.Restore(value); }
     public float TiltGain { get; set; } = 0.6f;
@@ -52,8 +58,9 @@ public sealed class HeadFusion
 
         if (gap) _bias.ClearWindow();
         else _bias.Add(s.Gyro, s.Accel, s.TemperatureC, dt);
-        var w = gyro - GyroBias;
-        AngularVelocity = s.Gyro - GyroBias;
+        var scale = new Vector3(1, _adjustment.YawScale, 1);
+        var w = (gyro - GyroBias) * scale;
+        AngularVelocity = (s.Gyro - GyroBias) * scale;
 
         float g = s.Accel.Length();
         if (!_aligned && g is > 0.8f and < 1.2f)

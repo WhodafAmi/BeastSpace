@@ -163,12 +163,13 @@ public sealed class Session : IDisposable, IBridgeOwner
             else DropBridge();
             if (Glasses is null && !Config.Bridge.UseRemote)
             {
-                var saved = Config.Glasses.Calibration;
-                Glasses = await Task.Run(() => (GlassesLink?)GlassesDevice.TryOpen(saved));
+                var (saved, adjustment) = (Config.Glasses.Calibration, Config.Glasses.Adjustment);
+                Glasses = await Task.Run(() => (GlassesLink?)GlassesDevice.TryOpen(saved, adjustment));
                 if (Glasses is not null)
                 {
                     var opened = Glasses;
                     opened.Disconnected += () => { if (ReferenceEquals(Glasses, opened)) { Glasses = null; opened.Dispose(); } Changed?.Invoke(); };
+                    if (opened is HidGlasses own) own.Adjusted += () => { Config.Glasses.Adjustment = own.Adjustment!.Value; SettingsChanged?.Invoke(); };
                     opened.Reported += (id, value) => GlassesReported?.Invoke(id, value);
                     await opened.StartImuAsync(Config.Glasses.ImuRateCode);
                     Network?.Announce();
@@ -205,6 +206,8 @@ public sealed class Session : IDisposable, IBridgeOwner
                         catch { await StopCoreAsync(keepMonitors: false); throw; }
                         display = GlassesDisplay();
                     }
+                    // После смены 2D и 3D Windows может оставить дисплею старое разрешение.
+                    if (display is not null && Bridge is null && await Task.Run(() => DisplayManager.UseBestMode(display))) return;
                     if (display is not null) StartEngine(display);
                 }
             }
@@ -488,6 +491,7 @@ public sealed class Session : IDisposable, IBridgeOwner
             await Task.Run(() =>
             {
                 Firewall.Allow();
+                if (Network is null) Firewall.Allow();
                 Network ??= new Discovery(Beacon);
                 if (Config.Bridge.Visible) OpenHost();
             });
@@ -580,12 +584,12 @@ public sealed class Session : IDisposable, IBridgeOwner
     private void OpenHost()
     {
         if (Host is not null) return;
-        Host = new BridgeHost(Config.Bridge, this, () => Glasses as GlassesDevice, () =>
+        Host = new BridgeHost(Config.Bridge, this, () => Glasses as GlassesDevice, new WindowsHost(() =>
         {
             if (DisplayManager.FindGlasses(Displays(), Config.OutputDisplay) is not { } d) return null;
             if (d.CloneCount > 1) { DisplayManager.ExtendDesktop(); return null; }
             return DisplayManager.UseBestMode(d) ? null : d;
-        });
+        }));
         Host.Changed += () => { Network?.Announce(); Changed?.Invoke(); };
         Network?.Announce();
     }
@@ -656,8 +660,13 @@ public sealed class Session : IDisposable, IBridgeOwner
         return config;
     }
 
+    private bool _test;
+    /// <summary>Подставляет очки и вывод для проверки окон. Настройки пользователя после этого не записываются.</summary>
+    internal void Attach(GlassesLink glasses, RenderEngine engine) => (_test, Glasses, Engine, Active) = (true, glasses, engine, true);
+
     public void SaveConfig()
     {
+        if (_test) return;
         if (Glasses is GlassesDevice { Calibration: { Measured: true } c }) Config.Glasses.Gyro = SavedGyro.From(c);
         ConfigStore.Save(ConfigPath, Config);
     }
@@ -749,6 +758,32 @@ public sealed class Session : IDisposable, IBridgeOwner
         SetStatus("Переключаю видеорежим очков…");
         await SwitchVideoModeAsync(g, Config.Glasses.VideoMode);
     }
+
+    /// <summary>Включает в очках стереорежим или возвращает прежний плоский. Вывод перезапустится сам, когда Windows увидит новый дисплей.</summary>
+    public async Task SetStereoAsync(bool on)
+    {
+        var c = Config.Glasses;
+        bool now = VitureProtocol.IsStereoMode(c.VideoMode) == true;
+        if (on && !now) c.FlatMode = c.VideoMode;
+        if (Glasses is not { } g) throw new InvalidOperationException("Сначала подключите очки.");
+        await _gate.WaitAsync();
+        try
+        {
+            c.VideoMode = on ? (byte)0x37 : c.FlatMode;
+            foreach (var w in Config.Workspaces) w.Stereo = StereoMode.Auto;
+            SettingsChanged?.Invoke();
+            bool running = Engine is not null;
+            CloseEngine();
+            SetStatus(on ? "Включаю 3D…" : "Возвращаю 2D…");
+            await SwitchVideoModeAsync(g, c.VideoMode);
+            if (!running) SetStatus(on ? "Очки в режиме 3D" : "Очки в режиме 2D");
+        }
+        finally { _gate.Release(); }
+        if (on && VitureProtocol.IsStereoMode(c.VideoMode) != true) throw new InvalidOperationException("Очки не приняли режим 3D, остаюсь в 2D.");
+    }
+
+    /// <summary>Включён ли в очках стереорежим.</summary>
+    public bool IsStereoOn => Engine?.Target is not null ? Engine.Stats?.Stereo == true : VitureProtocol.IsStereoMode(Config.Glasses.VideoMode) == true;
 
     /// <summary>Переключает видеорежим и проверяет, что очки его приняли; если нет, включает ближайший рабочий.</summary>
     public async Task SwitchVideoModeAsync(GlassesLink g, byte wanted)

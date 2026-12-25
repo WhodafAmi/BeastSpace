@@ -205,6 +205,14 @@ public sealed class RemoteGlasses(BridgeClient client, int productId) : GlassesL
         await RequestAsync(VitureProtocol.ImuControl, [2, (byte)rateCode], 5000) is { Status: 0 };
 
     public override void Recalibrate() => _ = RequestAsync(BridgeHost.Recalibrate, []);
+    public override SensorAdjustment? Adjustment => _state?.Adjust is [var scale, var roll] ? new(scale, roll) : null;
+    public override async Task<bool> AdjustAsync(SensorAdjustment a)
+    {
+        var data = new byte[8];
+        MemoryMarshal.Write(data, a.YawScale);
+        MemoryMarshal.Write(data.AsSpan(4), a.RollDeg);
+        return await RequestAsync(BridgeHost.Adjust, data) is { Status: 0 };
+    }
     public override void Dispose() => Close();
 }
 

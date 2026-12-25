@@ -107,8 +107,9 @@ public enum BridgeMessage : byte { Hello = 1, State, Pose, HidRequest, HidReply,
 /// <summary>Состояние хозяина очков. ProductId 0 — очки не подключены, Width 0 — их дисплея нет.</summary>
 /// <param name="Stalls">Сколько раз с начала показа кадр в очках опоздал.</param>
 /// <param name="Audio">Устройство, где сейчас звучит присланный звук; пусто — не звучит.</param>
+/// <param name="Adjust">Поправки датчика: масштаб поворота, наклон. null — та версия их ещё не знает.</param>
 public sealed record BridgeState(int ProductId, double ImuRate, bool ImuRunning, float Temperature, bool BiasReady, float[] Bias, int Width, int Height, int Hz, int Generation, double Fps, string Error,
-    long Stalls = 0, string Audio = "");
+    long Stalls = 0, string Audio = "", float[]? Adjust = null);
 
 [StructLayout(LayoutKind.Sequential, Pack = 4)]
 public struct BridgePose

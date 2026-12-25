@@ -4,7 +4,7 @@ using System.Runtime.InteropServices;
 namespace BeastSpace.Platform;
 
 /// <summary>Ровный такт с точностью около 0,5 мс. Обычный Sleep в Windows ошибается до 15 мс.</summary>
-public sealed class PreciseTimer : IDisposable
+public sealed class PreciseTimer : Bridge.ITicker
 {
     private readonly nint _handle;
     private readonly long _period;

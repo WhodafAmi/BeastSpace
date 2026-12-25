@@ -157,6 +157,24 @@ public sealed class MainWindow : Window
         await Task.Delay(300);
         Shot(pair, "pair.png");
         pair.Close();
+        var wizard = new CalibrationWindow(_session) { ShowActivated = false, WindowStartupLocation = WindowStartupLocation.Manual, Left = -20000 };
+        wizard.Show();
+        await Task.Delay(300);
+        // Мастер целиком: поддельные очки, настоящий рендер за краем стола, кнопки нажимаются как рукой.
+        using (var glasses = new Diagnostics.FakeGlasses(true))
+        using (var engine = new RenderEngine(new DisplayInfo("CHECK", "", "", -30000, 100, 1920, 1080, 120, false, false, 1), new Scene(Ws, [], false), () => glasses.Pose))
+        {
+            _session.Attach(glasses, engine);
+            wizard.Begin(CalibrationStep.Level);
+            await Task.Delay(500);
+            Shot(wizard, "calibration.png");
+            Diagnostics.SavePng(await engine.SnapshotAsync().WaitAsync(TimeSpan.FromSeconds(5)), Path.Combine(folder, "calibration-glasses.png"));
+            for (int i = 0; i < 12 && wizard.Result.Length == 0; i++) { wizard.Confirm(); await Task.Delay(700); }
+            Shot(wizard, "calibration-done.png");
+            await File.WriteAllTextAsync(Path.Combine(folder, "calibration.txt"), wizard.Result);
+            wizard.Close();
+            await Task.Delay(300);
+        }
         _session.Dispose();
 
         void Shot(Window window, string name)
@@ -315,6 +333,8 @@ public sealed class MainWindow : Window
                 case HotkeyAction.ScreensCloser: StepScreens(1 / 1.1); break;
                 case HotkeyAction.ScreensFarther: StepScreens(1.1); break;
                 case HotkeyAction.NextPreset: SetPreset((LoadPreset)(((int?)Ws.Preset + 1 ?? 0) % PresetNames.Length)); if (_nav.SelectedIndex == 0) ShowPage(); break;
+                case HotkeyAction.Content3D: NextContent(); break;
+                case HotkeyAction.NextBackground: NextBackground(); break;
                 case HotkeyAction.ZoomIn: Ws.Zoom = Math.Min(400, Ws.Zoom * 1.1); SceneChanged(); break;
                 case HotkeyAction.ZoomOut: Ws.Zoom = Math.Max(25, Ws.Zoom / 1.1); SceneChanged(); break;
                 case HotkeyAction.BrightnessUp: await Step(VitureProtocol.GetBrightness, VitureProtocol.SetBrightness, VitureProtocol.ReportBrightness, 1, VitureProtocol.MaxBrightness); break;
@@ -404,7 +424,14 @@ public sealed class MainWindow : Window
             Ui.Row("Источник", Ui.Combo([(ScreenSource.Virtual, "Виртуальный монитор"), (ScreenSource.Physical, "Физический экран ПК"), (ScreenSource.Window, "Окно программы")], s.Source,
                 v => { s.Source = v; s.SourceName = ""; ModesChanged(); Dispatcher.BeginInvoke(ShowPage); })),
             Ui.Check("Включён", s.Enabled, v => { s.Enabled = v; ModesChanged(); _session.UpdateScene(); }),
+            Ui.Row("Картинка на экране", Ui.Combo(Enum.GetValues<ScreenContent>().Select(c => (c, StereoContent.Name(c))), s.Content, v => { SetContent(s, v); Dispatcher.BeginInvoke(ShowPage); })),
         };
+        if (s.Content != ScreenContent.Flat)
+        {
+            source.Add(Ui.Check("Поменять левый и правый кадр местами", s.SwapEyes, v => { s.SwapEyes = v; SceneChanged(); }));
+            source.Add(_session.IsStereoOn ? Ui.Label("3D в очках включено: каждый глаз видит свой кадр.", 12, color: Ui.Muted)
+                : Ui.Wrap(Ui.Button("Включить 3D в очках", () => SetStereo(true), true), Ui.Label("Пока 3D выключено, оба глаза видят левый кадр.", 12, color: Ui.Muted)));
+        }
         if (s.Source == ScreenSource.Virtual)
         {
             var presets = new (string, string)[] { ("1920×1080", "Full HD 16:9"), ("1920×1200", "WUXGA 16:10 (родное для Beast)"), ("2560×1440", "QHD 16:9"), ("2560×1600", "16:10"), ("3440×1440", "UltraWide 21:9"), ("3840×1080", "Super Ultrawide 32:9"), ("5120×1440", "32:9"), ("3840×2160", "4K"), ("1080×1920", "вертикальный Full HD"), ("1440×2560", "вертикальный QHD") };
@@ -448,6 +475,57 @@ public sealed class MainWindow : Window
             new NumberRow("Непрозрачность", 5, 100, 1, s.Opacity, "%", v => { s.Opacity = v; SceneChanged(); }),
             Ui.Check("Закрепить перед глазами (не остаётся в пространстве)", s.HeadLocked, v => { s.HeadLocked = v; SceneChanged(); })));
         return panel;
+    }
+
+    /// <summary>Меняет формат картинки. Сжатие влияет на форму экрана, поэтому место проверяется заново.</summary>
+    private void SetContent(ScreenConfig s, ScreenContent content)
+    {
+        bool wide = s.Content == ScreenContent.WideSideBySide != (content == ScreenContent.WideSideBySide);
+        s.Content = content;
+        if (wide) { Fit(s); SceneMoved(); } else SceneChanged();
+    }
+
+    private void SetStereo(bool on) => Run(async () => { try { await _session.SetStereoAsync(on); } finally { ShowPage(); } });
+
+    /// <summary>Клавиша: формат 3D у экрана под взглядом, а без взгляда — у выбранного.</summary>
+    private void NextContent()
+    {
+        var s = Ws.Screens.FirstOrDefault(x => x.Id == _session.Engine?.Stats?.GazeScreenId) ?? _selected;
+        if (s is null) return;
+        SetContent(s, StereoContent.Next(s.Content));
+        _session.Engine?.ShowHint(HintImage.Draw($"{StereoContent.Name(s.Content)}{(s.Content != ScreenContent.Flat && !_session.IsStereoOn ? "\nВ очках сейчас 2D: 3D включается на странице «Экраны»" : "")}"), 2.5);
+        if (_nav.SelectedIndex == 0) ShowPage();
+    }
+
+    private static readonly (SpaceBackground Kind, string Title)[] Backgrounds =
+    [
+        (SpaceBackground.None, "Нет — видно комнату сквозь линзы"), (SpaceBackground.Stars, "Звёздное небо"), (SpaceBackground.Sunset, "Закат над морем"),
+        (SpaceBackground.Mountains, "Горы"), (SpaceBackground.Grid, "Тёмная комната с сеткой"), (SpaceBackground.Photo, "Своя панорама 360°"),
+    ];
+
+    private void NextBackground()
+    {
+        int count = Ws.BackgroundImage.Length > 0 ? Backgrounds.Length : Backgrounds.Length - 1;
+        Ws.Background = (SpaceBackground)(((int)Ws.Background + 1) % count);
+        SceneChanged();
+        _session.Engine?.ShowHint(HintImage.Draw($"Фон: {Backgrounds.First(b => b.Kind == Ws.Background).Title}"), 1.5);
+        if (_nav.SelectedIndex == 1) ShowPage();
+    }
+
+    private void ChoosePanorama()
+    {
+        var dialog = new OpenFileDialog { Title = "Панорама 360° (ширина вдвое больше высоты)", Filter = "Картинки|*.jpg;*.jpeg;*.png;*.bmp;*.tif;*.tiff;*.webp" };
+        if (dialog.ShowDialog(this) != true) return;
+        (Ws.BackgroundImage, Ws.Background) = (dialog.FileName, SpaceBackground.Photo);
+        SceneChanged();
+        ShowPage();
+    }
+
+    private void Calibrate()
+    {
+        new CalibrationWindow(_session) { Owner = this }.ShowDialog();
+        _saveNeeded = true;
+        ShowPage();
     }
 
     private void AddScreen(ScreenConfig s)
@@ -638,14 +716,24 @@ public sealed class MainWindow : Window
         var w = Ws;
         NumberRow Row(string label, double min, double max, double step, double value, string unit, Action<double> set) => new(label, min, max, step, value, unit, v => { set(v); SceneChanged(); });
         var page = new StackPanel();
+        var around = new List<UIElement>
+        {
+            Ui.Row("Вокруг экранов", Ui.Combo(Backgrounds, w.Background, v => { if (v == SpaceBackground.Photo && w.BackgroundImage.Length == 0) { Dispatcher.BeginInvoke(ChoosePanorama); return; } w.Background = v; SceneChanged(); Dispatcher.BeginInvoke(ShowPage); })),
+        };
+        if (w.Background == SpaceBackground.Photo) around.Add(Ui.Row("Картинка", Ui.Wrap(Ui.Button("Выбрать…", ChoosePanorama), Ui.Label(Path.GetFileName(w.BackgroundImage), 12, color: Ui.Muted))));
+        if (w.Background != SpaceBackground.None) around.Add(Row("Яркость фона", 5, 100, 1, w.BackgroundBrightness, "%", v => w.BackgroundBrightness = v));
+        around.Add(Ui.Label("С фоном затемните линзы («Очки» → «Затемнение линз»), иначе сквозь него будет видна комната.", 12, color: Ui.Muted));
+        page.Children.Add(Ui.Section("Фон", [.. around]));
         page.Children.Add(Ui.Section("Оптика",
             Ui.Row("Режим 3D", Ui.Combo([(StereoMode.Auto, "Авто — по видеорежиму очков"), (StereoMode.Mono, "2D — одна картинка на оба глаза"), (StereoMode.SideBySide, "3D — стереопара рядом")], w.Stereo, v => { w.Stereo = v; SceneChanged(); })),
+            Ui.Wrap(Ui.Button(_session.IsStereoOn ? "Вернуть 2D (120 Гц)" : "Включить 3D в очках (60 Гц)", () => SetStereo(!_session.IsStereoOn)), Ui.Button("Измерить поле зрения и 3D…", Calibrate)),
             Row("Поле зрения (диагональ)", 30, 100, 0.1, w.FovDiagonal, "°", v => w.FovDiagonal = v),
             Row("Расстояние между зрачками", 50, 80, 0.5, w.IpdMm, "мм", v => w.IpdMm = v),
+            Ui.Check("Поменять левый и правый глаз местами (в 3D)", w.SwapEyes, v => { w.SwapEyes = v; SceneChanged(); }),
             Row("Общий масштаб", 25, 400, 1, w.Zoom, "%", v => w.Zoom = v),
             Row("Сдвиг по горизонтали", -15, 15, 0.1, w.OffsetX, "°", v => w.OffsetX = v),
             Row("Сдвиг по вертикали", -15, 15, 0.1, w.OffsetY, "°", v => w.OffsetY = v),
-            Ui.Label("Если при повороте головы экраны «плывут», подстройте поле зрения: у Beast паспортные 58°.", 12, color: Ui.Muted)));
+            Ui.Label("Если при повороте головы экраны «плывут», измерьте поле зрения мастером: у Beast паспортные 58°, у вашей пары может быть чуть иначе.", 12, color: Ui.Muted)));
         page.Children.Add(Ui.Section("Картинка",
             Row("Резкость текста", 0, 150, 1, w.Sharpness, "%", v => w.Sharpness = v),
             Ui.Label("Лесенка на буквах или мыло? «Экраны» → «Сделать все чёткими»: мониторы станут рисовать текст вдвое плотнее. Резкость больше 25 % подчёркивает буквы, но возвращает мерцание.", 12, color: Ui.Muted),
@@ -664,7 +752,7 @@ public sealed class MainWindow : Window
             Ui.Wrap(Ui.Button("Сбросить изображение", () =>
             {
                 var d = new Workspace();
-                (w.Stereo, w.FovDiagonal, w.IpdMm, w.Zoom, w.OffsetX, w.OffsetY) = (d.Stereo, d.FovDiagonal, d.IpdMm, d.Zoom, 0, 0);
+                (w.Stereo, w.FovDiagonal, w.IpdMm, w.SwapEyes, w.Zoom, w.OffsetX, w.OffsetY) = (d.Stereo, d.FovDiagonal, d.IpdMm, false, d.Zoom, 0, 0);
                 (w.Sharpness, w.Brightness, w.Contrast, w.Saturation, w.Gamma, w.Warmth, w.DimUnfocused, w.FocusBorder, w.VSync, w.TearGuard, w.HalfRate) = (d.Sharpness, 100, 100, 100, 100, 0, 0, false, true, true, false);
                 w.CleanText = true;
                 SceneChanged();
@@ -721,6 +809,7 @@ public sealed class MainWindow : Window
         var w = Ws;
         NumberRow Row(string label, double min, double max, double step, double value, string unit, Action<double> set) => new(label, min, max, step, value, unit, v => { set(v); SceneChanged(); });
         var page = new StackPanel();
+        page.Children.Add(CalibrationSection());
         page.Children.Add(Ui.Section("Поведение экранов",
             Ui.Row("Режим", Ui.Combo([(FollowMode.Anchored, "Закреплены в пространстве (3DoF)"), (FollowMode.SmoothFollow, "Плавно следуют за взглядом"), (FollowMode.HeadLocked, "Жёстко перед глазами")], w.Follow, v => { w.Follow = v; SceneChanged(); })),
             Row("Начинать следовать после", 2, 60, 1, w.FollowThreshold, "°", v => w.FollowThreshold = v),
@@ -737,14 +826,20 @@ public sealed class MainWindow : Window
                 _saveNeeded = true;
                 if (_session.Glasses is { } g) Run(() => g.StartImuAsync(v));
             })),
-            Ui.Wrap(Ui.Button("Калибровать гироскоп", () =>
-            {
-                if (_session.Glasses is not { } g) { MessageBox.Show(this, "Сначала подключите очки.", Title); return; }
-                MessageBox.Show(this, "Положите очки на стол, нажмите OK и не трогайте их пять секунд.\n\nЛучше делать это, когда очки уже прогрелись. Калибровка сохранится, повторять её каждый раз не нужно.", Title);
-                g.Recalibrate();
-            })),
             Ui.Label("Экраны едут вслед за головой — увеличьте упреждение. Забегают вперёд — уменьшите. Дрожат в покое — добавьте сглаживание.", 12, color: Ui.Muted)));
         return page;
+    }
+
+    private Border CalibrationSection()
+    {
+        var done = _session.Config.Glasses.Calibrated;
+        var rows = new List<UIElement> { Ui.Wrap(Ui.Button("Открыть мастер калибровки", Calibrate, true), Ui.Label(done.Count == 0 ? "Ещё не проходили. Займёт около десяти минут, каждый шаг проверяет сам себя." : "", 13, color: Ui.Muted)) };
+        foreach (var r in done.OrderBy(r => r.Step))
+            rows.Add(Ui.Row($"{(r.Good ? "✓" : "✗")} {r.When:dd.MM HH:mm}", Ui.Label(r.Text, 13, color: r.Good ? Ui.Text : Ui.Warn)));
+        if (_session.Glasses?.Adjustment is { } a && a != SensorAdjustment.None)
+            rows.Add(Ui.Wrap(Ui.Label($"Поправки датчика: поворот ×{a.YawScale:F4}, горизонт {a.RollDeg:+0.0;−0.0;0}°.", 12, color: Ui.Muted),
+                Ui.Button("Сбросить поправки", () => Run(async () => { await _session.Glasses!.AdjustAsync(SensorAdjustment.None); done.RemoveAll(r => r.Step is CalibrationStep.Turn or CalibrationStep.Level); _saveNeeded = true; ShowPage(); }))));
+        return Ui.Section("Калибровка", [.. rows]);
     }
 
     // ───────────── Очки ─────────────
@@ -819,6 +914,7 @@ public sealed class MainWindow : Window
         [HotkeyAction.NextWorkspace] = "Следующее пространство",
         [HotkeyAction.GazeCursor] = "Режим курсора взглядом", [HotkeyAction.GazeMove] = "Режим расстановки взглядом", [HotkeyAction.GazeLeft] = "Левый щелчок / взять экран", [HotkeyAction.GazeRight] = "Правый щелчок / что меняет голова",
         [HotkeyAction.ScreensCloser] = "Все экраны ближе", [HotkeyAction.ScreensFarther] = "Все экраны дальше", [HotkeyAction.NextPreset] = "Следующий режим нагрузки",
+        [HotkeyAction.Content3D] = "Формат 3D у экрана, на который смотрю", [HotkeyAction.NextBackground] = "Следующий фон",
         [HotkeyAction.GazeHold] = "Зажать или отпустить левую кнопку", [HotkeyAction.GazeTouch] = "Палец на экране (прокрутка взглядом)",
     };
 

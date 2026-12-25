@@ -76,7 +76,7 @@ internal static class PictureCheck
                 using var glasses = new Diagnostics.FakeGlasses(true);
                 var config = new BridgeConfig { Port = 47831, Name = "Проверка" };
                 config.Normalize();
-                using var host = new BridgeHost(config, new Diagnostics.CheckOwner(folder, true), () => glasses, () => display, windowed: true);
+                using var host = new BridgeHost(config, new Diagnostics.CheckOwner(folder, true), () => glasses, new WindowsHost(() => display, windowed: true));
                 var peer = new BridgePeer { Address = "127.0.0.1", Port = host.Port, Secret = config.ShareSecret };
                 using var client = await BridgeClient.ConnectAsync(peer, ["127.0.0.1"], host.Port, new BridgeHello(BridgeRequest.Connect, BridgeBeacon.NewId(), "Проверка"), 120);
                 client.Detail = detail;
@@ -84,10 +84,17 @@ internal static class PictureCheck
                 using (var engine = new RenderEngine(client.Display, new Scene(ws, [new(ws.Screens[0], shown.DeviceName, 0, shown)], false), () => client.Glasses?.Pose ?? default, client))
                 {
                     await Task.Delay(5000);
-                    var viewer = host.Viewer ?? throw new InvalidOperationException("Показ не открылся.");
+                    var viewer = host.Viewer as BridgeViewer ?? throw new InvalidOperationException("Показ не открылся.");
                     shots.Add(await viewer.SnapshotAsync().WaitAsync(TimeSpan.FromSeconds(3)));
                     Diagnostics.SavePng(shots[^1], Path.Combine(folder, $"link-{detail}.png"));
                     var s = engine.Stats;
+                    // Узор калибровки обязан лечь на те же точки очков, что и без моста, даже если голова повёрнута.
+                    engine.Pattern = new(PatternKind.LeftLine);
+                    await Task.Delay(700);
+                    double line = SpaceCheck.Column(await viewer.SnapshotAsync().WaitAsync(TimeSpan.FromSeconds(3)), 0, W);
+                    bool exact = Math.Abs(line - 384) < 0.7;
+                    if (!exact) code = 1;
+                    t.AppendLine($"×{detail}: линия калибровки через мост на {line:F1}, должна на 384 — {(exact ? "верно" : "ОШИБКА")}");
                     t.AppendLine($"×{detail}: кадр {s?.Width}×{s?.Height}, мост {s?.LinkMs:F1} мс, худший {client.TakeWorstMs():F0} мс, показ {viewer.Stats}, опозданий по данным с той стороны {client.State?.Stalls}");
                 }
             }
@@ -132,7 +139,7 @@ internal static class PictureCheck
             gpu.Draw(context, panel.Buffer, still, new ScreenConstants
             {
                 Transform = panel.World * ScreenGeometry.View(head, 0) * ScreenGeometry.ProjectionFromTangents(tanX * mx, tanY * my, 0, 0),
-                Tone = new(1, 1, 1, 1), Look = new(0, 0, 1, 0), Size = new(W, H, 0, 0), Kernel = TextFilter.Weights(25) with { W = clean ? 1 : 0 },
+                Tone = new(1, 1, 1, 1), Look = new(0, 0, 1, 0), Size = new(W, H, 0, 0), Kernel = TextFilter.Weights(25) with { W = clean ? 1 : 0 }, Part = new(1, 1, 0, 0),
             });
             panel.Buffer.Dispose();
         }

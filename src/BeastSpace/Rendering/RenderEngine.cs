@@ -56,6 +56,8 @@ public sealed class RenderEngine : IDisposable
     /// <summary>Вызывается каждый кадр из потока рендера.</summary>
     public Action<GazePoint>? GazeMoved;
     public volatile ScreenHighlight Highlight = ScreenHighlight.None;
+    /// <summary>Калибровочный узор вместо экранов; null — обычная работа.</summary>
+    public volatile CalibrationPattern? Pattern;
     /// <summary>Поток завершился сам: null — пользователь закрыл окно, иначе ошибка.</summary>
     public event Action<Exception?>? Stopped;
 
@@ -85,6 +87,8 @@ public sealed class RenderEngine : IDisposable
     {
         lock (_hintGate) _hint = (image, Stopwatch.GetTimestamp() + (long)(seconds * Stopwatch.Frequency));
     }
+
+    public void ClearHint() { lock (_hintGate) _hint = null; }
 
     public void SetScene(Scene scene) => _scene = scene;
     public void Recenter() => Interlocked.Exchange(ref _recenter, 1);
@@ -173,6 +177,7 @@ public sealed class RenderEngine : IDisposable
 
         using var painter = new CursorPainter(device);
         using var gpu = new ScreenPipeline(device);
+        using var sky = new SkyPainter(device);
         using var idle = new PreciseTimer(_target?.Hz ?? 60);
         // Windows собирает кадры в такт основному монитору: с ним на 200 Гц очкам на 120 Гц досталась бы лишняя половина работы.
         // Предел чуть выше частоты очков, чтобы не спорить с настоящей синхронизацией.
@@ -183,7 +188,7 @@ public sealed class RenderEngine : IDisposable
         var retry = new Dictionary<string, (long At, int Failures, string Error)>();
         var polled = new Dictionary<string, long>();
         var meshes = new List<SpacePanel>();
-        (Quaternion Head, long Frames, Scene? Scene, ScreenHighlight Highlight, object? Hint) drawn = default;
+        (Quaternion Head, long Frames, Scene? Scene, ScreenHighlight Highlight, object? Hint, CalibrationPattern? Pattern) drawn = default;
         (FrameImage Image, StillImage Texture, SpacePanel Panel)? hint = null;
         bool slot = false;
         int skipped = 0;
@@ -291,17 +296,18 @@ public sealed class RenderEngine : IDisposable
 
                 // Позу берём последней, чтобы задержка от движения до картинки была минимальной.
                 var ws = scene.Workspace;
+                var pattern = Pattern;
                 var pose = _poseSource();
                 long now = Stopwatch.GetTimestamp();
                 float dt = Math.Clamp((float)Stopwatch.GetElapsedTime(previous, now).TotalSeconds, 0.0005f, 0.1f);
                 previous = now;
                 var raw = pose.Valid ? pose.Orientation : Quaternion.Identity;
-                view.Mode = ws.Follow;
+                view.Mode = pattern is null ? ws.Follow : FollowMode.Anchored;
                 // Через мост поза приходит уже сглаженной.
                 view.Smoothing = video is null ? (float)ws.Smoothing / 100 : 0;
                 view.FollowThresholdDeg = (float)ws.FollowThreshold;
                 view.FollowSpeed = (float)ws.FollowSpeed;
-                view.LockRoll = ws.LockRoll;
+                view.LockRoll = pattern is null && ws.LockRoll;
                 if (Interlocked.Exchange(ref _recenter, 0) == 1)
                 {
                     // Центрируют обычно, глядя на один и тот же экран: разница с прошлым разом и есть увод.
@@ -324,7 +330,7 @@ public sealed class RenderEngine : IDisposable
                 foreach (var m in meshes)
                     if (ScreenGeometry.HitTest(m.Screen.Config, m.Screen.Config.HeadLocked ? Quaternion.Identity : head, ws.Surface) is { } uv) { gaze = m.Screen; gazeUv = uv; }
                 var (headYaw, headPitch) = ViewController.YawPitch(head);
-                var look = new GazePoint(gaze?.Config.Id, gazeUv, gaze?.Area, -headYaw * 180 / Math.PI, headPitch * 180 / Math.PI);
+                var look = new GazePoint(gaze?.Config.Id, gaze is null ? gazeUv : StereoContent.ToSource(gaze.Config, gazeUv), gaze?.Area, -headYaw * 180 / Math.PI, headPitch * 180 / Math.PI);
                 Gaze = look;
                 // Взгляд в просвет между экранами не должен замедлять тот, что читали секунду назад.
                 focus = gaze?.Config.Id ?? focus;
@@ -340,12 +346,13 @@ public sealed class RenderEngine : IDisposable
                 }
                 seen = head;
                 var highlight = Highlight;
-                long captured = 0;
+                sky.Prepare(context, ws);
+                long captured = sky.Version;
                 foreach (var c in captures.Values) captured += c.Frames;
                 // Голова неподвижна и на экранах ничего не изменилось: прежний кадр ещё верен, видеокарта отдыхает.
                 // Через мост доворот идёт там же, где очки, поэтому малые повороты нового кадра не требуют. Но сначала несколько
                 // кадров подряд доводят чёткость картинки у кодировщика, а дальше кадр уходит хотя бы десять раз в секунду.
-                bool unchanged = target is not null && _snapshot is null && ReferenceEquals(drawn.Scene, scene) && drawn.Frames == captured && drawn.Highlight == highlight && ReferenceEquals(drawn.Hint, hint?.Image)
+                bool unchanged = target is not null && _snapshot is null && ReferenceEquals(drawn.Scene, scene) && drawn.Frames == captured && drawn.Highlight == highlight && ReferenceEquals(drawn.Hint, hint?.Image) && ReferenceEquals(drawn.Pattern, pattern)
                     && AngleBetween(drawn.Head, head) < (video is null ? 0.00008f : 0.003f);
                 still = unchanged ? still + 1 : 0;
                 if (unchanged && (video is null || still > 12 && Stopwatch.GetElapsedTime(sentAt).TotalMilliseconds < 100))
@@ -357,13 +364,13 @@ public sealed class RenderEngine : IDisposable
                     continue;
                 }
                 // Пока картинка «та же», угол отсчитывается от последнего нарисованного кадра, а не от предыдущего такта.
-                drawn = (head, captured, scene, highlight, hint?.Image);
+                drawn = (head, captured, scene, highlight, hint?.Image, pattern);
                 sentAt = now;
 
                 context.ClearRenderTargetView(target, new Color4(0, 0, 0, 1));
                 int eyes = scene.Stereo ? 2 : 1;
                 float eyeWidth = bufferWidth / (float)eyes;
-                double zoom = ws.Zoom * (IsPreview && window is not null ? window.PreviewZoom : 1);
+                double zoom = (pattern is null ? ws.Zoom : 100) * (IsPreview && window is not null ? window.PreviewZoom : 1);
                 float marginX = 1, marginY = 1, tanX, tanY, offsetX = MathF.Tan((float)(ws.OffsetX * Math.PI / 180)), offsetY = MathF.Tan((float)(ws.OffsetY * Math.PI / 180));
                 if (video is not null) (marginX, marginY) = ((float)(bufferWidth / (panelWidth * detail)), (float)(bufferHeight / (panelHeight * detail)));
                 tanX = ScreenGeometry.TanHalfHorizontal(ws.FovDiagonal) / (float)(zoom / 100);
@@ -373,16 +380,25 @@ public sealed class RenderEngine : IDisposable
                 float pixels = eyeWidth / marginX / (2 * tanX);
                 foreach (var m in meshes)
                     if (m.IsVisible(head, seenRadius) && captures.TryGetValue(m.Screen.Key, out var c) && m.IsShrunk(c, pixels)) c.EnsureMips(context);
-                gpu.Begin(context, target!);
+                var bars = pattern?.Bars(tanX, eyeWidth / marginX / (bufferHeight / marginY), ws.IpdMm);
                 var kernel = TextFilter.Weights(ws.Sharpness) with { W = ws.CleanText ? 1 : 0 };
                 for (int eye = 0; eye < eyes; eye++)
                 {
                     context.RSSetViewport(new Viewport(eye * eyeWidth, 0, eyeWidth, bufferHeight));
-                    float offset = eyes == 2 ? (eye == 0 ? -0.5f : 0.5f) * (float)ws.IpdMm / 1000 : 0;
+                    // Номер глаза, для которого рисуем, и место его кадра обычно совпадают.
+                    int side = eyes == 2 && ws.SwapEyes ? 1 - eye : eye;
+                    float offset = eyes == 2 ? (side == 0 ? -0.5f : 0.5f) * (float)ws.IpdMm / 1000 : 0;
                     var world = ScreenGeometry.View(head, offset, ws.NeckModel) * projection;
                     var locked = ScreenGeometry.View(Quaternion.Identity, offset) * projection;
+                    if (bars is not null)
+                        // Узор ложится прямо на картинку очков. Линия «в комнате» одна проходит обычный путь: на ней и проверяется слежение.
+                        sky.DrawPattern(context, target!, bars, side, pattern!.HeadLocked ? Matrix4x4.CreateScale(1 / marginX, 1 / marginY, 1)
+                            : Matrix4x4.CreateScale((float)pattern.Distance) * Matrix4x4.CreateTranslation(0, 0, -(float)pattern.Distance) * world);
+                    else sky.DrawSky(context, target!, ws, head, tanX * marginX, tanY * marginY, offsetX, offsetY, eyeWidth);
+                    gpu.Begin(context, target!);
                     foreach (var m in meshes)
                     {
+                        if (bars is not null) break;
                         if (!captures.TryGetValue(m.Screen.Key, out var c) || c.View is null || !m.IsVisible(head, seenRadius)) continue;
                         bool focused = ReferenceEquals(m.Screen, gaze), marked = highlight.Id is null ? focused : highlight.Id == m.Screen.Config.Id;
                         gpu.Draw(context, m.Buffer, c, new ScreenConstants
@@ -392,11 +408,12 @@ public sealed class RenderEngine : IDisposable
                             Look = new((float)ws.Warmth / 100, 0, (float)m.Screen.Config.Opacity / 100, focused ? 0 : (float)ws.DimUnfocused / 100),
                             Size = new(c.Width, c.Height, marked ? 6 : ws.FocusBorder && focused ? 3 : 0, m.IsShrunk(c, pixels) ? 1 : 0),
                             Frame = marked && highlight.Grabbed ? new(1, 0.6f, 0.1f, 1) : new(0.15f, 0.65f, 1, 1),
-                            Kernel = kernel,
+                            Kernel = m.Screen.Config.Content == ScreenContent.Flat ? kernel : kernel with { W = 0 },
+                            Part = StereoContent.Part(m.Screen.Config.Content, side, m.Screen.Config.SwapEyes),
                         });
                     }
                     if (hint is { } note)
-                        gpu.Draw(context, note.Panel.Buffer, note.Texture, new ScreenConstants { Transform = note.Panel.World * locked, Tone = new(1, 1, 1, 1), Look = new(0, 0, 0.92f, 0), Size = new(note.Texture.Width, note.Texture.Height, 0, 0), Kernel = kernel });
+                        gpu.Draw(context, note.Panel.Buffer, note.Texture, new ScreenConstants { Transform = note.Panel.World * locked, Tone = new(1, 1, 1, 1), Look = new(0, 0, 0.92f, 0), Size = new(note.Texture.Width, note.Texture.Height, 0, 0), Kernel = kernel, Part = new(1, 1, 0, 0) });
                 }
                 if (Interlocked.Exchange(ref _snapshot, null) is { } request)
                 {
@@ -409,7 +426,7 @@ public sealed class RenderEngine : IDisposable
                     video.Submit(frame!, new FrameMeta
                     {
                         Head = head, Reference = view.Reference, Smoothing = (float)ws.Smoothing / 100, PredictionSeconds = (float)ws.PredictionMs / 1000,
-                        Flags = (ws.LockRoll ? FrameFlags.LockRoll : 0) | (ws.Follow == FollowMode.HeadLocked ? FrameFlags.HeadLocked : 0) | (eyes == 2 ? FrameFlags.Stereo : 0),
+                        Flags = (view.LockRoll ? FrameFlags.LockRoll : 0) | (view.Mode == FollowMode.HeadLocked || pattern is { HeadLocked: true } ? FrameFlags.HeadLocked : 0) | (eyes == 2 ? FrameFlags.Stereo : 0),
                         TanX = tanX, TanY = tanY, OffsetX = offsetX, OffsetY = offsetY, MarginX = marginX, MarginY = marginY,
                     });
                 else (tearing ? swap!.Present(0, PresentFlags.AllowTearing) : swap!.Present(ws.HalfRate ? 2u : 1u, PresentFlags.None)).CheckError();
@@ -569,7 +586,7 @@ public sealed class RenderEngine : IDisposable
 public struct ScreenConstants
 {
     public Matrix4x4 Transform;
-    public System.Numerics.Vector4 Tone, Look, Size, Frame, Kernel;
+    public System.Numerics.Vector4 Tone, Look, Size, Frame, Kernel, Part;
 }
 
 /// <summary>Экран, готовый к рисованию.</summary>

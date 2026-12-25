@@ -26,6 +26,8 @@ public sealed class GyroBiasEstimator
     private const int TableSeconds = 4, DisputeSeconds = 10;
     /// <summary>Смещение больше этого для Beast необычно: чтобы в него поверить, покой нужен долгий.</summary>
     private const float UsualBias = 0.025f;
+    /// <summary>Такого смещения (11 градусов в секунду) у исправного датчика не бывает: это ровный поворот, например на стуле.</summary>
+    private const float LargestBias = 0.2f;
     /// <summary>Ошибка среднего за секунду покоя и предел точности эталона, рад/с.</summary>
     private const float TableError = 1.5e-4f, BestError = 5e-5f;
     /// <summary>От включения к включению смещение немного меняется само, со временем — тоже (за корень из секунды).</summary>
@@ -107,7 +109,7 @@ public sealed class GyroBiasEstimator
         float spread = _same < 0 ? float.MaxValue : MathF.Sqrt(MathF.Max(0, Largest(_squares / _count - offset * offset)));
         Heat(_heat / _count, _time);
         ClearWindow();
-        bool quiet = spread < TableSpread;
+        bool quiet = spread < TableSpread && mean.Length() < LargestBias;
         // Шея тоже бывает почти неподвижна, но не держит несколько секунд одну и ту же скорость и один и тот же наклон.
         bool same = quiet && _same > 0 && (mean - _previous).Length() < SameGyro && (gravity - _previousGravity).Length() < SameGravity;
         _same = same ? _same + 1 : quiet ? 1 : 0;

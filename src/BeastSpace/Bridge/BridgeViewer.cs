@@ -12,10 +12,8 @@ using Vortice.Mathematics;
 
 namespace BeastSpace.Bridge;
 
-public sealed record ViewerStats(double Fps, double DecodedFps, double TurnDeg, long Decoded);
-
 /// <summary>Показывает в очках кадры другого компьютера, доворачивая последний из них под самую свежую позу головы.</summary>
-public sealed class BridgeViewer : IDisposable
+public sealed class BridgeViewer : IBridgeViewer
 {
     private const int Ring = 4;
     private readonly DisplayInfo _display;
@@ -33,14 +31,16 @@ public sealed class BridgeViewer : IDisposable
     private readonly FrameMeta[] _metas = new FrameMeta[Ring];
     private TaskCompletionSource<FrameImage>? _snapshot;
 
-    public volatile bool Hidden;
+    private volatile bool _hidden;
+    public bool Hidden { get => _hidden; set => _hidden = value; }
     /// <summary>Кадр и поза последнего снимка: по ним проверяется точность доворота.</summary>
     public (FrameMeta Meta, Quaternion Head) SnapshotPose { get; private set; }
     /// <summary>Искусственная задержка для проверки доворота.</summary>
     internal static int TestDelayMs;
     /// <summary>Место окна при проверке: за краем стола оно никому не мешает.</summary>
     internal static int TestLeft = 60;
-    public volatile ViewerStats? Stats;
+    private volatile ViewerStats? _stats;
+    public ViewerStats? Stats => _stats;
     private long _stalls;
     /// <summary>Сколько раз показ пропустил обновление дисплея.</summary>
     public long Stalls => Interlocked.Read(ref _stalls);
@@ -170,7 +170,7 @@ public sealed class BridgeViewer : IDisposable
                 double elapsed = Stopwatch.GetElapsedTime(statsAt).TotalSeconds;
                 if (elapsed < 0.5) continue;
                 long decoded = Interlocked.Read(ref _decoded);
-                Stats = new ViewerStats(frames / elapsed, (decoded - decodedAt) / elapsed, turn, decoded);
+                _stats = new ViewerStats(frames / elapsed, (decoded - decodedAt) / elapsed, turn, decoded);
                 (frames, decodedAt, statsAt) = (0, decoded, Stopwatch.GetTimestamp());
             }
         }
@@ -235,38 +235,4 @@ public sealed class BridgeViewer : IDisposable
     private struct Constants { public Matrix4x4 Delta; public System.Numerics.Vector4 View, Frame, Size; }
     [DllImport("kernel32")] private static extern uint WaitForSingleObject(nint handle, uint ms);
     [DllImport("kernel32")] private static extern bool CloseHandle(nint handle);
-}
-
-/// <summary>Сглаженная поза очков: одна и та же для рисующего компьютера и для доворота, иначе доворот вернул бы убранное дрожание.</summary>
-public sealed class PoseTracker(Func<GlassesLink?> glasses)
-{
-    private readonly PoseSmoother _smoother = new();
-    private readonly Lock _gate = new();
-    private long _last;
-    private Quaternion _pose = Quaternion.Identity;
-    public float Smoothing { get; set; } = 0.3f;
-
-    public HeadPose Update()
-    {
-        var pose = glasses()?.Pose ?? default;
-        lock (_gate)
-        {
-            if (!pose.Valid) { _smoother.Reset(); _last = 0; return default; }
-            if (pose.Ticks != _last)
-            {
-                float dt = _last == 0 ? 0.002f : Math.Clamp((float)Stopwatch.GetElapsedTime(_last, pose.Ticks).TotalSeconds, 0.0002f, 0.1f);
-                _pose = _smoother.Update(pose.Orientation, Smoothing, pose.AngularVelocity.Length(), dt);
-                _last = pose.Ticks;
-            }
-            return pose with { Orientation = _pose };
-        }
-    }
-
-    public bool TryPredict(in FrameMeta meta, out Quaternion pose)
-    {
-        Smoothing = meta.Smoothing;
-        var p = Update();
-        pose = p.Valid ? HeadFusion.Predict(p.Orientation, p.AngularVelocity, HeadFusion.Lead(p.AngularVelocity.Length(), Math.Clamp((float)Stopwatch.GetElapsedTime(p.Ticks).TotalSeconds + meta.PredictionSeconds, 0, 0.08f))) : default;
-        return p.Valid;
-    }
 }

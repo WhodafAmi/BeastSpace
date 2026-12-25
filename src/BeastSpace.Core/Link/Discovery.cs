@@ -6,6 +6,14 @@ using BeastSpace.Platform;
 
 namespace BeastSpace.Bridge;
 
+/// <summary>Сеть, к которой подключено это устройство.</summary>
+public sealed record LocalNetwork(IPAddress Address, IPAddress Mask, int Rank)
+{
+    public static IEnumerable<LocalNetwork> All() => NetworkInterface.GetAllNetworkInterfaces()
+        .Where(n => n.OperationalStatus == OperationalStatus.Up && n.NetworkInterfaceType is NetworkInterfaceType.Ethernet or NetworkInterfaceType.GigabitEthernet or NetworkInterfaceType.Wireless80211)
+        .SelectMany(n => n.GetIPProperties().UnicastAddresses.Where(a => a.Address.AddressFamily == AddressFamily.InterNetwork).Select(a => new LocalNetwork(a.Address, a.IPv4Mask, n.NetworkInterfaceType == NetworkInterfaceType.Wireless80211 ? 1 : 0)));
+}
+
 /// <summary>
 /// Список компьютеров своей сети, где запущен BeastSpace. Каждые три секунды программа спрашивает всех, кто здесь есть,
 /// и отвечает на такие же вопросы.
@@ -17,6 +25,7 @@ public sealed class Discovery : IDisposable
     private sealed record Link(UdpClient Socket, IPAddress Address, IPAddress Mask, int Rank);
 
     private readonly Func<BridgeBeacon> _me;
+    private readonly Func<IEnumerable<LocalNetwork>> _networks;
     private readonly DeviceList _list = new();
     private readonly List<Link> _links = [];
     private readonly CancellationTokenSource _cancel = new();
@@ -45,10 +54,11 @@ public sealed class Discovery : IDisposable
     private BridgeBeacon Card(bool ask) => _me() with { Ask = ask, Call = _call };
 
     /// <param name="me">Свежая визитка этого компьютера; вызывается из фонового потока.</param>
-    public Discovery(Func<BridgeBeacon> me)
+    /// <param name="networks">Свои сети: адрес, маска и очередь (провод раньше Wi-Fi). null — спросить у .NET.</param>
+    public Discovery(Func<BridgeBeacon> me, Func<IEnumerable<LocalNetwork>>? networks = null)
     {
         _me = me;
-        Firewall.Allow();
+        _networks = networks ?? LocalNetwork.All;
         NetworkChange.NetworkAddressChanged += OnNetworkChanged;
         _loop = Task.Run(LoopAsync);
     }
@@ -104,10 +114,7 @@ public sealed class Discovery : IDisposable
     /// <summary>По сокету на каждую сеть: вопрос «всем» Windows иначе отправила бы только в одну.</summary>
     private void OpenLinks()
     {
-        var found = NetworkInterface.GetAllNetworkInterfaces()
-            .Where(n => n.OperationalStatus == OperationalStatus.Up && n.NetworkInterfaceType is NetworkInterfaceType.Ethernet or NetworkInterfaceType.GigabitEthernet or NetworkInterfaceType.Wireless80211)
-            .SelectMany(n => n.GetIPProperties().UnicastAddresses.Select(a => (a.Address, Mask: a.IPv4Mask, Rank: n.NetworkInterfaceType == NetworkInterfaceType.Wireless80211 ? 1 : 0)))
-            .Where(a => a.Address.AddressFamily == AddressFamily.InterNetwork && Subnet.IsPrivate(a.Address)).ToList();
+        var found = _networks().Where(a => a.Address.AddressFamily == AddressFamily.InterNetwork && Subnet.IsPrivate(a.Address)).ToList();
         lock (_links)
         {
             foreach (var old in _links.Where(l => !found.Any(f => f.Address.Equals(l.Address))).ToList()) { _links.Remove(old); old.Socket.Dispose(); }
@@ -127,7 +134,7 @@ public sealed class Discovery : IDisposable
     }
 
     /// <summary>Без этого ответ «порт закрыт» от одного компьютера обрывал бы приём от остальных.</summary>
-    private static void IgnoreResets(UdpClient socket) => socket.Client.IOControl(-1744830452, [0, 0, 0, 0], null);
+    private static void IgnoreResets(UdpClient socket) { if (OperatingSystem.IsWindows()) socket.Client.IOControl(-1744830452, [0, 0, 0, 0], null); }
 
     private void Ask(BridgeBeacon me, bool sweep)
     {

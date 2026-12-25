@@ -341,7 +341,7 @@ public static class Diagnostics
         var display = new DisplayInfo(primary, "Поддельные очки", "", 0, 0, size[0], size[1], 120, false, false, 1);
         var bridge = new BridgeConfig { Port = 47811, ShareSecret = Option("--secret") ?? "", Name = Option("--name") ?? "Проверка" };
         bridge.Normalize();
-        using var host = new BridgeHost(bridge, new CheckOwner(folder, args.Contains("--refuse")), () => glasses, () => display, windowed: true);
+        using var host = new BridgeHost(bridge, new CheckOwner(folder, args.Contains("--refuse")), () => glasses, new WindowsHost(() => display, windowed: true));
         using var network = new Discovery(() => new BridgeBeacon(BridgeBeacon.AppName, BridgeConfig.Protocol, bridge.Id, BridgeHost.DisplayName(bridge), Updater.Current.ToString(3), args.Contains("--blocked") ? 9 : host.Port, true, host.Client is not null, true, false));
         // --blocked: входящие будто закрыты, остаётся только подключаться самому. --give ИМЯ: отдать очки без просьбы.
         string? give = Option("--give");
@@ -362,7 +362,7 @@ public static class Diagnostics
         for (int i = 0; i < int.Parse(Option("--seconds") ?? "20"); i++)
         {
             await Task.Delay(1000);
-            if (host.Viewer is not { } viewer) continue;
+            if (host.Viewer is not BridgeViewer viewer) continue;
             report.AppendLine($"{i}: {viewer.Stats} {host.Client}");
             if (viewer.Stats is not { Decoded: > 60 } || shot >= 6) continue;
             try
@@ -618,6 +618,9 @@ public static class Diagnostics
         }
         public override Task<bool> StartImuAsync(int rateCode) => Task.FromResult(true);
         public override void Recalibrate() { }
+        private SensorAdjustment _adjustment = SensorAdjustment.None;
+        public override SensorAdjustment? Adjustment => _adjustment;
+        public override Task<bool> AdjustAsync(SensorAdjustment adjustment) { _adjustment = adjustment.Normalized(); return Task.FromResult(true); }
         public override void Dispose() { }
     }
 }

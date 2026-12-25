@@ -33,8 +33,13 @@ public sealed class ScreenConfig
     public double Curvature { get; set; }
     public double Opacity { get; set; } = 100;
     public bool HeadLocked { get; set; }
+    /// <summary>3D-картинка на экране: каждому глазу достаётся своя половина.</summary>
+    public ScreenContent Content { get; set; }
+    public bool SwapEyes { get; set; }
 
-    [JsonIgnore] public double Aspect => (double)Math.Max(1, Width) / Math.Max(1, Height);
+    /// <summary>Ширина того, что видит один глаз: у несжатой стереопары это половина монитора.</summary>
+    [JsonIgnore] public int ViewWidth => Content == ScreenContent.WideSideBySide ? Width / 2 : Width;
+    [JsonIgnore] public double Aspect => (double)Math.Max(1, ViewWidth) / Math.Max(1, Height);
     [JsonIgnore] public double WidthMeters => DiagonalInches * 0.0254 * Aspect / Math.Sqrt(Aspect * Aspect + 1);
     [JsonIgnore] public double HeightMeters => WidthMeters / Aspect;
     [JsonIgnore] public double AngularWidth => AngleOf(WidthMeters);
@@ -68,13 +73,13 @@ public sealed class ScreenConfig
     /// </summary>
     public void SetPixelPerfect(double fovDiagonal)
     {
-        double w = Distance * Width * 100 / Math.Max(100, ScalePercent) * 2 * ScreenGeometry.TanHalfHorizontal(fovDiagonal) / ScreenGeometry.PanelWidth;
+        double w = Distance * ViewWidth * 100 / Math.Max(100, ScalePercent) * 2 * ScreenGeometry.TanHalfHorizontal(fovDiagonal) / ScreenGeometry.PanelWidth;
         DiagonalInches = Math.Round(w * Math.Sqrt(Aspect * Aspect + 1) / Aspect / 0.0254, 2);
     }
 
     /// <summary>Сколько пикселей монитора приходится на пиксель очков в центре экрана: больше 1 — мелкий текст теряется.</summary>
     public double TexelsPerPixel(double fovDiagonal, double zoomPercent = 100) =>
-        Width / (WidthMeters / Math.Max(0.1, Distance) * ScreenGeometry.PanelWidth / (2 * ScreenGeometry.TanHalfHorizontal(fovDiagonal)) * zoomPercent / 100);
+        ViewWidth / (WidthMeters / Math.Max(0.1, Distance) * ScreenGeometry.PanelWidth / (2 * ScreenGeometry.TanHalfHorizontal(fovDiagonal)) * zoomPercent / 100);
 
     private static readonly int[] ScaleSteps = [100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500];
 
@@ -111,6 +116,11 @@ public sealed class Workspace
     public List<ScreenConfig> Screens { get; set; } = [];
     public SpaceSurface Surface { get; set; } = SpaceSurface.Cylinder;
 
+    public SpaceBackground Background { get; set; }
+    /// <summary>Панорама 360° для фона «своя картинка».</summary>
+    public string BackgroundImage { get; set; } = "";
+    public double BackgroundBrightness { get; set; } = 50;
+
     public FollowMode Follow { get; set; } = FollowMode.Anchored;
     public double Smoothing { get; set; } = 30;
     public double PredictionMs { get; set; } = 20;
@@ -123,6 +133,8 @@ public sealed class Workspace
 
     public StereoMode Stereo { get; set; } = StereoMode.Auto;
     public double IpdMm { get; set; } = 65;
+    /// <summary>Поменять кадры левого и правого глаза местами: так бывает, если очки или кабель их перепутали.</summary>
+    public bool SwapEyes { get; set; }
     /// <summary>Поле зрения по диагонали панели 16:10; у Beast — 58°.</summary>
     public double FovDiagonal { get; set; } = 58;
     public double Zoom { get; set; } = 100;
@@ -204,9 +216,24 @@ public sealed class GlassesConfig
     /// <summary>Калибровка, снятая с неподвижных очков; пусто — её ещё не было.</summary>
     public SavedGyro? Gyro { get; set; }
 
+    /// <summary>Поправки мастера калибровки: масштаб поворота и наклон датчика, градусы.</summary>
+    public float YawScale { get; set; } = 1;
+    public float RollDeg { get; set; }
+    [JsonIgnore] public SensorAdjustment Adjustment { get => new SensorAdjustment(YawScale, RollDeg).Normalized(); set => (YawScale, RollDeg) = (value.YawScale, value.RollDeg); }
+
+    /// <summary>Режим 2D, к которому вернуться после 3D.</summary>
+    public byte FlatMode { get; set; } = 0x33;
+    /// <summary>Чем закончились шаги мастера калибровки.</summary>
+    public List<CalibrationRecord> Calibrated { get; set; } = [];
+
     [JsonIgnore] public GyroCalibration Calibration => Gyro?.Read()
         ?? new(new(GyroBias[0], GyroBias[1], GyroBias[2]), default, 0, 0, 0, false);
 }
+
+public enum CalibrationStep { Gyro, Turn, View, Level, Motion, Depth }
+
+/// <summary>Итог шага мастера: когда измерено и что получилось.</summary>
+public sealed record CalibrationRecord(CalibrationStep Step, DateTime When, bool Good, string Text);
 
 public sealed class SavedGyro
 {
@@ -252,6 +279,7 @@ public enum HotkeyAction
     BrightnessUp, BrightnessDown, FilmDarker, FilmLighter, NextWorkspace, FocusScreenHere,
     GazeCursor, GazeMove, GazeLeft, GazeRight, GazeHold, GazeTouch,
     ScreensCloser, ScreensFarther, NextPreset,
+    Content3D, NextBackground,
 }
 
 public sealed class AppConfig
@@ -316,6 +344,8 @@ public sealed class AppConfig
         new() { Action = HotkeyAction.ScreensCloser, Keys = "Ctrl+Alt+Home" },
         new() { Action = HotkeyAction.ScreensFarther, Keys = "Ctrl+Alt+End" },
         new() { Action = HotkeyAction.NextPreset, Keys = "Ctrl+Alt+P" },
+        new() { Action = HotkeyAction.Content3D, Keys = "Ctrl+Alt+D" },
+        new() { Action = HotkeyAction.NextBackground, Keys = "Ctrl+Alt+B" },
     ];
 
     /// <summary>Приводит значения из файла к допустимым, чтобы повреждённый профиль не ломал запуск.</summary>
@@ -328,6 +358,9 @@ public sealed class AppConfig
         if (Glasses.GyroBias is not { Length: 3 } || Glasses.GyroBias.Any(v => !float.IsFinite(v) || Math.Abs(v) > 0.2f)) Glasses.GyroBias = [0, 0, 0];
         Glasses.ImuRateCode = Math.Clamp(Glasses.ImuRateCode, 0, VitureProtocol.ImuRates.Length - 1);
         if (VitureProtocol.VideoModes.All(m => m.Code != Glasses.VideoMode)) Glasses.VideoMode = 0x36;
+        if (VitureProtocol.VideoModes.All(m => m.Code != Glasses.FlatMode || m.Stereo)) Glasses.FlatMode = 0x33;
+        Glasses.Calibrated ??= [];
+        Glasses.Calibrated.RemoveAll(r => r?.Text is null || !Enum.IsDefined(r.Step));
         Audio ??= new();
         Audio.Normalize();
         Gaze ??= new();
@@ -351,6 +384,8 @@ public sealed class AppConfig
             w.Density = w.Density == 0 ? 0 : Clamp(w.Density, 1, 2, 0);
             w.PredictionMs = Clamp(w.PredictionMs, 0, 60, 20);
             w.Smoothing = Clamp(w.Smoothing, 0, 100, 30);
+            w.BackgroundBrightness = Clamp(w.BackgroundBrightness, 5, 100, 50);
+            w.BackgroundImage ??= "";
             foreach (var s in w.Screens)
             {
                 s.Width = Math.Clamp(s.Width, 640, 7680) & ~1;

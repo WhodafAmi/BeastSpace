@@ -1,120 +1,27 @@
-using System.Collections.Concurrent;
 using System.ComponentModel;
-using System.Diagnostics;
-using System.Numerics;
 using System.Runtime.InteropServices;
 using BeastSpace.Core;
 using Microsoft.Win32.SafeHandles;
 
 namespace BeastSpace.Platform;
 
-/// <summary>Снимок состояния очков для интерфейса.</summary>
-public sealed record GlassesState(string Firmware, int Brightness, int Volume, int Film, int DutyCycle, int Dof, int SideMode, int Size, int Distance, int VideoMode, bool? Worn);
-
-public readonly record struct HeadPose(Quaternion Orientation, Vector3 AngularVelocity, long Ticks, bool Valid);
-
-/// <summary>Очки, с которыми можно работать независимо от того, к какому компьютеру они подключены.</summary>
-public abstract class GlassesLink : IDisposable
-{
-    public abstract int ProductId { get; }
-    public abstract double ImuRate { get; }
-    public abstract bool ImuRunning { get; }
-    public abstract float Temperature { get; }
-    public abstract bool BiasReady { get; }
-    public abstract Vector3 GyroBias { get; }
-    public abstract HeadPose Pose { get; }
-
-    public event Action? Disconnected;
-    /// <summary>Изменение, сделанное кнопками на самих очках: id отчёта и новое значение.</summary>
-    public event Action<ushort, int>? Reported;
-    protected void OnDisconnected() => Disconnected?.Invoke();
-    protected void OnReported(ushort id, int value) => Reported?.Invoke(id, value);
-
-    public abstract Task<VitureFrame?> RequestAsync(ushort id, byte[] payload, int timeoutMs = 800);
-    public abstract Task<bool> StartImuAsync(int rateCode);
-    public abstract void Recalibrate();
-    public abstract void Dispose();
-
-    /// <summary>−1, если очки не ответили или не знают такой настройки.</summary>
-    public async Task<int> GetAsync(ushort id) => await RequestAsync(id, []) is { Status: 0 } r ? r.Value : -1;
-
-    /// <summary>Возвращает false, только если очки явно отказали: часть команд они выполняют без ответа.</summary>
-    public async Task<bool> SetAsync(ushort id, params byte[] payload)
-    {
-        var r = await RequestAsync(id, payload);
-        if (r is { Status: not 0 } bad) { Log.Warn($"Очки отклонили 0x{id:X4} [{string.Join(' ', payload)}]: код {bad.Status}."); return false; }
-        return true;
-    }
-
-    public async Task<GlassesState> ReadStateAsync()
-    {
-        var fw = await RequestAsync(VitureProtocol.GetFirmware, []);
-        int wear = await GetAsync(VitureProtocol.GetWear);
-        return new GlassesState(
-            fw is { Status: 0 } f ? VitureProtocol.ReadText(f) : "нет ответа",
-            await GetAsync(VitureProtocol.GetBrightness), await GetAsync(VitureProtocol.GetVolume),
-            await GetAsync(VitureProtocol.GetFilm), await GetAsync(VitureProtocol.GetDutyCycle),
-            await GetAsync(VitureProtocol.GetDof), await GetAsync(VitureProtocol.GetSideMode),
-            await GetAsync(VitureProtocol.GetSize), await GetAsync(VitureProtocol.GetDistance),
-            await GetAsync(VitureProtocol.GetNativeDisplayMode), wear < 0 ? null : wear == 1);
-    }
-}
-
-/// <summary>Прямая связь с Beast по USB HID, без фирменных библиотек. Датчики читаются отдельным потоком.</summary>
-public sealed class GlassesDevice : GlassesLink
+/// <summary>Прямая связь с Beast по USB HID в Windows, без фирменных библиотек.</summary>
+public sealed class GlassesDevice : HidGlasses
 {
     private readonly SafeFileHandle _handle;
     private readonly FileStream _stream;
-    private readonly Thread _reader;
-    private readonly ConcurrentDictionary<ushort, TaskCompletionSource<VitureFrame>> _waiting = new();
-    private readonly SemaphoreSlim _exchange = new(1, 1);
-    private readonly HeadFusion _fusion = new();
-    private readonly Lock _poseGate = new();
-    private HeadPose _pose;
-    private volatile bool _closed;
     private readonly List<SafeFileHandle> _watched = [];
-    private int _logged;
-    private float _nominalDt = 1f / 500;
-    private long _rateStart, _rateCount;
+    // Windows дописывает к отчёту байт номера; у Beast он всегда ноль.
+    private readonly byte[] _raw = new byte[VitureProtocol.ReportSize + 1];
 
-    private double _imuRate;
-    private bool _imuRunning;
-    private float _temperature;
-
-    public override int ProductId { get; }
-    public override double ImuRate => _imuRate;
-    public override bool ImuRunning => _imuRunning;
-    public override float Temperature => _temperature;
-    public override bool BiasReady => _fusion.BiasReady;
-    public override Vector3 GyroBias => _fusion.GyroBias;
-    private GyroCalibration _calibration;
-    /// <summary>Калибровка на последнюю секунду.</summary>
-    public GyroCalibration Calibration { get { lock (_poseGate) return _calibration; } }
-    private Vector3 _magneticMin = new(float.MaxValue), _magneticMax = new(float.MinValue);
-    /// <summary>Размах магнитометра с прошлого вопроса: по нему видно, отдаёт ли прошивка живые показания.</summary>
-    public (Vector3 Min, Vector3 Max) TakeMagnetic()
-    {
-        lock (_poseGate)
-        {
-            var range = (_magneticMin, _magneticMax);
-            (_magneticMin, _magneticMax) = (new(float.MaxValue), new(float.MinValue));
-            return range;
-        }
-    }
-
-    private GlassesDevice(SafeFileHandle handle, int productId, in GyroCalibration calibration)
+    private GlassesDevice(SafeFileHandle handle, int productId, in GyroCalibration calibration, SensorAdjustment adjustment) : base(productId, calibration, adjustment)
     {
         _handle = handle;
-        ProductId = productId;
-        _fusion.Calibration = calibration;
         _stream = new FileStream(handle, FileAccess.ReadWrite, 0, true);
-        _reader = new Thread(ReadLoop) { IsBackground = true, Name = "VITURE HID", Priority = ThreadPriority.Highest };
-        _reader.Start();
+        Start();
     }
 
-    public override HeadPose Pose { get { lock (_poseGate) return _pose; } }
-
-    public static GlassesDevice? TryOpen(GyroCalibration calibration)
+    public static GlassesDevice? TryOpen(GyroCalibration calibration, SensorAdjustment adjustment)
     {
         foreach (var (path, pid) in EnumerateHid())
         {
@@ -123,87 +30,33 @@ public sealed class GlassesDevice : GlassesLink
             if (handle.IsInvalid) { Log.Warn($"HID {pid:X4} не открылся: код {Marshal.GetLastWin32Error()}."); handle.Dispose(); continue; }
             if (!IsControlInterface(handle)) { handle.Dispose(); continue; }
             Log.Info($"Очки VITURE Beast подключены (35CA:{pid:X4}).");
-            var device = new GlassesDevice(handle, pid, calibration);
+            var device = new GlassesDevice(handle, pid, calibration, adjustment);
             device.WatchButtons();
             return device;
         }
         return null;
     }
 
-    public override async Task<VitureFrame?> RequestAsync(ushort id, byte[] payload, int timeoutMs = 800)
+    protected override int ReadReport(byte[] buffer)
     {
-        await _exchange.WaitAsync();
-        try
-        {
-            if (_closed) return null;
-            var tcs = new TaskCompletionSource<VitureFrame>(TaskCreationOptions.RunContinuationsAsynchronously);
-            ushort reply = (ushort)(id + VitureProtocol.ReplyOffset);
-            _waiting[reply] = tcs;
-            try
-            {
-                var report = new byte[VitureProtocol.ReportSize + 1];
-                VitureProtocol.Build(id, payload).CopyTo(report, 1);
-                await _stream.WriteAsync(report);
-                return await tcs.Task.WaitAsync(TimeSpan.FromMilliseconds(timeoutMs));
-            }
-            catch (TimeoutException) { return null; }
-            catch (IOException e) { Log.Warn($"HID 0x{id:X4}: {e.Message}"); return null; }
-            catch (ObjectDisposedException) { return null; }
-            finally { _waiting.TryRemove(reply, out _); }
-        }
-        finally { _exchange.Release(); }
+        int n = _stream.Read(_raw, 0, _raw.Length) - 1;
+        if (n > 0) _raw.AsSpan(1, n).CopyTo(buffer);
+        return n;
     }
 
-    /// <summary>Запускает поток IMU, снижая частоту, если прошивка отказала.</summary>
-    public override async Task<bool> StartImuAsync(int rateCode)
+    protected override async Task WriteReportAsync(byte[] report)
     {
-        for (int code = Math.Clamp(rateCode, 0, VitureProtocol.ImuRates.Length - 1); code >= 0; code--)
-        {
-            _nominalDt = 1f / VitureProtocol.ImuRates[code];
-            var r = await RequestAsync(VitureProtocol.ImuControl, [2, (byte)code]);
-            if (r is not { Status: 0 }) continue;
-            _imuRunning = true;
-            Log.Info($"IMU запущен: {VitureProtocol.ImuRates[code]} Гц.");
-            return true;
-        }
-        Log.Error("Очки не запустили поток IMU.");
-        return false;
+        var raw = new byte[report.Length + 1];
+        report.CopyTo(raw, 1);
+        await _stream.WriteAsync(raw);
     }
 
-    public async Task StopImuAsync()
+    protected override void CloseReports()
     {
-        _imuRunning = false;
-        await RequestAsync(VitureProtocol.ImuControl, [0, 0], 300);
-    }
-
-    public override void Recalibrate() => _fusion.Recalibrate();
-
-    private void ReadLoop()
-    {
-        var buffer = new byte[VitureProtocol.ReportSize + 1];
-        try
-        {
-            while (!_closed)
-            {
-                int n = _stream.Read(buffer, 0, buffer.Length);
-                if (n < 1 + VitureProtocol.HeaderSize || !VitureProtocol.TryParse(buffer.AsSpan(1, n - 1), out var frame)) continue;
-                if (VitureProtocol.TryParseImu(frame, out var sample)) OnSample(sample);
-                else if (_waiting.TryGetValue(frame.MessageId, out var tcs)) tcs.TrySetResult(frame);
-                else if (frame.MessageId >= 0x7000)
-                {
-                    if (_logged++ < 300) Log.Info($"Сообщение очков 0x{frame.MessageId:X4}: {Convert.ToHexString(frame.Payload)}");
-                    OnReported(frame.MessageId, frame.Payload.Length > 0 ? frame.Payload[0] : 0);
-                }
-            }
-        }
-        catch (Exception e) when (e is IOException or ObjectDisposedException or OperationCanceledException or UnauthorizedAccessException)
-        {
-            if (_closed) return;
-            Log.Warn($"Связь с очками потеряна: {e.Message}");
-            _closed = true;
-            lock (_poseGate) _pose = default;
-            OnDisconnected();
-        }
+        CancelIoEx(_handle, 0);
+        lock (_watched) foreach (var h in _watched) if (!h.IsClosed) CancelIoEx(h, 0);
+        _stream.Dispose();
+        _handle.Dispose();
     }
 
     /// <summary>
@@ -223,43 +76,11 @@ public sealed class GlassesDevice : GlassesLink
                 {
                     var buffer = new byte[Math.Max(1, (int)caps.InputReportByteLength)];
                     using var stream = new FileStream(handle, FileAccess.Read, 0, false);
-                    for (int i = 0, n; i < 200 && !_closed && (n = stream.Read(buffer, 0, buffer.Length)) > 0; i++) Log.Info($"Кнопки 35CA:{pid:X4}: {Convert.ToHexString(buffer.AsSpan(0, n))}");
+                    for (int i = 0, n; i < 200 && !Closed && (n = stream.Read(buffer, 0, buffer.Length)) > 0; i++) Log.Info($"Кнопки 35CA:{pid:X4}: {Convert.ToHexString(buffer.AsSpan(0, n))}");
                 }
                 catch (Exception e) when (e is IOException or ObjectDisposedException or OperationCanceledException or UnauthorizedAccessException or ArgumentException) { }
             }) { IsBackground = true, Name = "Кнопки очков" }.Start();
         }
-    }
-
-    private void OnSample(in ImuSample sample)
-    {
-        _fusion.Update(sample, _nominalDt);
-        _temperature = sample.TemperatureC;
-        long now = Stopwatch.GetTimestamp();
-        lock (_poseGate)
-        {
-            _pose = new HeadPose(_fusion.Orientation, _fusion.AngularVelocity, now, true);
-            _magneticMin = Vector3.Min(_magneticMin, sample.Magnetic);
-            _magneticMax = Vector3.Max(_magneticMax, sample.Magnetic);
-        }
-        _rateCount++;
-        if (_rateStart == 0) _rateStart = now;
-        double seconds = (now - _rateStart) / (double)Stopwatch.Frequency;
-        if (seconds < 1) return;
-        lock (_poseGate) _calibration = _fusion.Calibration;
-        _imuRate = _rateCount / seconds;
-        _rateCount = 0;
-        _rateStart = now;
-    }
-
-    public override void Dispose()
-    {
-        if (!_closed && ImuRunning) StopImuAsync().Wait(500);
-        _closed = true;
-        CancelIoEx(_handle, 0);
-        lock (_watched) foreach (var h in _watched) if (!h.IsClosed) CancelIoEx(h, 0);
-        _stream.Dispose();
-        _handle.Dispose();
-        if (Thread.CurrentThread != _reader) _reader.Join(1000);
     }
 
     /// <summary>Beast публикует несколько HID-интерфейсов; управляющий — с вендорской страницей 0xFF00 и отчётами 64 байта.</summary>

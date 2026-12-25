@@ -23,6 +23,9 @@ public sealed class GazeControl(Session session)
     private bool _held, _touching, _touchReady;
     private ScreenGrab? _grab;
 
+    /// <summary>Идёт калибровка: кнопка R1 подтверждает шаг, остальные кнопки ничего не делают.</summary>
+    public Action? Confirm { get; set { field = value; if (value is not null) SetMode(GazeMode.Off, quiet: true); } }
+
     public GazeMode Mode { get; private set; }
     /// <summary>Экран взят: положение надо обновлять часто.</summary>
     public bool Grabbing => _grab is not null;
@@ -45,7 +48,7 @@ public sealed class GazeControl(Session session)
     /// <summary>Сообщение очков, из любого потока.</summary>
     public void OnReport(ushort id, int value)
     {
-        if (!Config.Buttons || !session.Active || session.Engine is null) return;
+        if (!Config.Buttons && Confirm is null || !session.Active || session.Engine is null) return;
         ButtonPress? press;
         lock (_gate)
         {
@@ -55,6 +58,7 @@ public sealed class GazeControl(Session session)
         }
         if (press is not { } p) return;
         if (p.RestoreId != 0) _ = session.Glasses?.SetAsync(p.RestoreId, p.RestorePayload);
+        if (Confirm is { } confirm) { if (p.Button == GlassesButton.Mode) confirm(); return; }
         Log.Info($"Кнопка очков: {p.Button}, режим {Mode}.");
         switch (p.Button)
         {
