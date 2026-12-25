@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- VITURE Beast: 35CA:1201, 1211, 1221 -->
+<resources>
+  <usb-device vendor-id="13770" product-id="4609" />
+  <usb-device vendor-id="13770" product-id="4625" />
+  <usb-device vendor-id="13770" product-id="4641" />
+</resources>

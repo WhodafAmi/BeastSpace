@@ -1,6 +1,5 @@
 using System.Diagnostics;
 using System.Net;
-using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Security.Authentication;
@@ -91,7 +90,7 @@ public sealed class BridgeHost : IDisposable
         _ = AcceptLoop();
         _pump = new Thread(PumpLoop) { IsBackground = true, Name = "Мост: датчики", Priority = ThreadPriority.Highest };
         _pump.Start();
-        Log.Info($"Мост ждёт подключений на порту {Port}, адрес {LocalAddress()}.");
+        Log.Info($"Мост ждёт подключений на порту {Port}, адрес {_platform.LocalAddress()}.");
         CheckFirewall();
     }
 
@@ -120,7 +119,7 @@ public sealed class BridgeHost : IDisposable
     }
 
     /// <summary>Для подключения вручную, когда компьютеры не видят друг друга в списке.</summary>
-    public string Code => new BridgeCode(LocalAddress(), Port, _config.ShareSecret).ToString();
+    public string Code => new BridgeCode(_platform.LocalAddress(), Port, _config.ShareSecret).ToString();
 
     /// <summary>Забирает очки обратно. Сам тот компьютер их больше не вернёт, пока там не нажмут «Подключиться».</summary>
     public void Release()
@@ -128,15 +127,6 @@ public sealed class BridgeHost : IDisposable
         _kept = true;
         _client?.Dispose();
     }
-
-    /// <summary>Адрес в домашней сети: у интерфейса с шлюзом, а не у виртуальных адаптеров.</summary>
-    private static string LocalAddress() => NetworkInterface.GetAllNetworkInterfaces()
-        .Where(n => n.OperationalStatus == OperationalStatus.Up && n.NetworkInterfaceType != NetworkInterfaceType.Loopback)
-        .Select(n => (Interface: n, Ip: n.GetIPProperties()))
-        .Where(n => n.Ip.GatewayAddresses.Any(g => g.Address.AddressFamily == AddressFamily.InterNetwork && !g.Address.Equals(IPAddress.Any)))
-        // Провод быстрее и ровнее Wi-Fi.
-        .OrderBy(n => n.Interface.NetworkInterfaceType == NetworkInterfaceType.Ethernet ? 0 : 1)
-        .SelectMany(n => n.Ip.UnicastAddresses).FirstOrDefault(a => a.Address.AddressFamily == AddressFamily.InterNetwork)?.Address.ToString() ?? "127.0.0.1";
 
     private static X509Certificate2 CreateCertificate()
     {

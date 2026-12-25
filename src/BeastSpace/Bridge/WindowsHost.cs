@@ -1,3 +1,6 @@
+using System.Net;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using BeastSpace.Core;
 using BeastSpace.Platform;
@@ -12,6 +15,16 @@ public sealed class WindowsHost(Func<DisplayInfo?> findDisplay, bool windowed = 
     public void AllowIncoming() => Firewall.Allow();
     public (bool Blocked, string Problem) CheckIncoming() => (Firewall.IsBlocked, Firewall.Problem());
     public string Explain(IReadOnlyList<string> addresses, Exception e) => BridgeClient.Explain(addresses, e);
+
+    /// <summary>Адрес у интерфейса с шлюзом, а не у виртуальных адаптеров.</summary>
+    public string LocalAddress() => NetworkInterface.GetAllNetworkInterfaces()
+        .Where(n => n.OperationalStatus == OperationalStatus.Up && n.NetworkInterfaceType != NetworkInterfaceType.Loopback)
+        .Select(n => (Interface: n, Ip: n.GetIPProperties()))
+        .Where(n => n.Ip.GatewayAddresses.Any(g => g.Address.AddressFamily == AddressFamily.InterNetwork && !g.Address.Equals(IPAddress.Any)))
+        // Провод быстрее и ровнее Wi-Fi.
+        .OrderBy(n => n.Interface.NetworkInterfaceType == NetworkInterfaceType.Ethernet ? 0 : 1)
+        .SelectMany(n => n.Ip.UnicastAddresses).FirstOrDefault(a => a.Address.AddressFamily == AddressFamily.InterNetwork)?.Address.ToString() ?? "127.0.0.1";
+
     public HostDisplay? FindDisplay() => findDisplay() is { } d ? new(d.Width, d.Height, d.Hz, d) : null;
     public IBridgeViewer OpenViewer(HostDisplay display, BridgeVideo format, PoseTracker tracker, Action<int> shown) => new BridgeViewer((DisplayInfo)display.Native!, format, windowed, tracker, shown);
     public ITicker CreateTicker(double hz) => new PreciseTimer(hz);

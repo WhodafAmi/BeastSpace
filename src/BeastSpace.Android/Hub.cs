@@ -1,0 +1,338 @@
+using System.Text.Json;
+using Android.App;
+using Android.Content;
+using Android.Hardware.Usb;
+using Android.Media.Projection;
+using Android.Net.Wifi;
+using Android.OS;
+using BeastSpace.Bridge;
+using BeastSpace.Core;
+using BeastSpace.Platform;
+
+using OperationCanceledException = System.OperationCanceledException;
+
+namespace BeastSpace.Droid;
+
+public sealed class PhoneScreenConfig
+{
+    public double Distance { get; set; } = 2;
+    public double DiagonalInches { get; set; } = 60;
+    public double Curvature { get; set; }
+    public ScreenContent Content { get; set; }
+    public FollowMode Follow { get; set; }
+    public SpaceBackground Background { get; set; }
+    public double Fov { get; set; } = 58;
+    public double IpdMm { get; set; } = 65;
+    public double PredictionMs { get; set; } = 20;
+
+    /// <summary>Стоящий вертикально телефон с той же диагональю не поместился бы в очки по высоте: он ниже, чтобы был виден целиком.</summary>
+    public ScreenConfig ToScreen(int width, int height) => new() { Width = width, Height = height, Distance = Distance, DiagonalInches = DiagonalInches * (height > width ? 0.68 * Math.Sqrt(1 + (double)width * width / height / height) : 1), Curvature = Curvature, Content = Content };
+
+    public void Normalize()
+    {
+        static double Fix(double v, double min, double max, double usual) => double.IsFinite(v) ? Math.Clamp(v, min, max) : usual;
+        Distance = Fix(Distance, 0.5, 10, 2);
+        DiagonalInches = Fix(DiagonalInches, 10, 250, 60);
+        Curvature = Fix(Curvature, 0, 100, 0);
+        Fov = Fix(Fov, 30, 100, 58);
+        IpdMm = Fix(IpdMm, 50, 80, 65);
+        PredictionMs = Fix(PredictionMs, 0, 60, 20);
+        if (!Enum.IsDefined(Content)) Content = ScreenContent.Flat;
+        if (!Enum.IsDefined(Follow)) Follow = FollowMode.Anchored;
+        if (!Enum.IsDefined(Background) || Background == SpaceBackground.Photo) Background = SpaceBackground.None;
+    }
+}
+
+public sealed class PhoneConfig
+{
+    public BridgeConfig Bridge { get; set; } = new();
+    public GlassesConfig Glasses { get; set; } = new();
+    public PhoneScreenConfig Screen { get; set; } = new();
+
+    public static PhoneConfig Load(string path)
+    {
+        PhoneConfig c;
+        try { c = File.Exists(path) ? JsonSerializer.Deserialize<PhoneConfig>(File.ReadAllText(path), ConfigStore.Json) ?? new() : new(); }
+        catch (JsonException) { c = new(); }
+        c.Bridge ??= new();
+        c.Glasses ??= new();
+        c.Screen ??= new();
+        c.Glasses.GyroBias = c.Glasses.GyroBias is { Length: 3 } b ? b : [0, 0, 0];
+        c.Bridge.Normalize();
+        // Телефон очки только отдаёт.
+        c.Bridge.UseRemote = false;
+        c.Screen.Normalize();
+        return c;
+    }
+
+    public void Save(string path)
+    {
+        string temp = path + ".tmp";
+        File.WriteAllText(temp, JsonSerializer.Serialize(this, ConfigStore.Json));
+        File.Move(temp, path, true);
+    }
+}
+
+/// <summary>Вопрос «отдать очки этому компьютеру?», на который отвечает человек.</summary>
+public sealed class PairQuestion(PairRequest request)
+{
+    public PairRequest Request => request;
+    public TaskCompletionSource<bool> Answer { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+}
+
+/// <summary>Всё, что живёт дольше экрана приложения: очки, мост, список компьютеров, экран телефона в очках.</summary>
+public sealed class Hub : IBridgeOwner
+{
+    private const string Permission = "io.github.whodafami.beastspace.USB";
+    public static Hub? Current { get; private set; }
+
+    private readonly Context _app;
+    private readonly string _path;
+    private readonly UsbManager _usb;
+    private readonly Handler _ui = new(Looper.MainLooper!);
+    private readonly Receiver _receiver;
+    private readonly CancellationTokenSource _cancel = new();
+    private readonly WifiManager.MulticastLock? _multicast;
+    private readonly WifiManager.WifiLock? _wifi;
+    private readonly PowerManager.WakeLock? _awake;
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, DateTime> _callPause = new();
+    private readonly bool _demo;
+    private int _offering;
+    private bool _asked;
+    private volatile GlassesLink? _glasses;
+
+    public PhoneConfig Config { get; }
+    public GlassesLink? Glasses => _glasses;
+    public BridgeHost Host { get; }
+    public Discovery Network { get; }
+    public PhoneScene? Scene { get; private set; }
+    public string SceneError { get; private set; } = "";
+    /// <summary>Открытое приложение; null, когда его свернули насовсем.</summary>
+    public Activity? Activity { get; set; }
+    public PairQuestion? Question { get; private set; }
+    /// <summary>Из любого потока.</summary>
+    public event Action? Changed;
+    /// <summary>Очками сейчас пользуются: экран телефона гасить нельзя, вместе с ним погаснут и очки.</summary>
+    public bool Busy => Host.Client is not null || Scene is not null;
+
+    public static Hub Start(Context context, string? demo = null) => Current ??= new Hub(context.ApplicationContext!, demo);
+
+    private Hub(Context app, string? demo)
+    {
+        _app = app;
+        _path = Path.Combine(app.FilesDir!.AbsolutePath, "config.json");
+        Config = PhoneConfig.Load(_path);
+        BridgeHost.DefaultName = Build.Model is { Length: > 0 } model ? model : "Телефон";
+        Log.Info($"BeastSpace для Android {Version(app)}, Android {Build.VERSION.Release} (API {(int)Build.VERSION.SdkInt}), {Build.Manufacturer} {Build.Model}, показ поверх приложений: {(GlassesOutput.CanOverlay(app) ? "разрешён" : "нет")}.");
+        _usb = (UsbManager)app.GetSystemService(Context.UsbService)!;
+        if (app.GetSystemService(Context.WifiService) is WifiManager wifi)
+        {
+            // Без этого Android выбрасывает визитки компьютеров, а Wi-Fi засыпает между кадрами.
+            _multicast = wifi.CreateMulticastLock("BeastSpace")!;
+            _multicast.SetReferenceCounted(false);
+            _multicast.Acquire();
+#pragma warning disable CA1422 // до Android 10 другого режима нет
+            _wifi = wifi.CreateWifiLock(OperatingSystem.IsAndroidVersionAtLeast(29) ? Android.Net.WifiMode.FullLowLatency : Android.Net.WifiMode.FullHighPerf, "BeastSpace")!;
+#pragma warning restore CA1422
+            _wifi.SetReferenceCounted(false);
+        }
+        _awake = ((PowerManager)app.GetSystemService(Context.PowerService)!).NewWakeLock(WakeLockFlags.Partial, "BeastSpace:glasses");
+        _awake?.SetReferenceCounted(false);
+        _demo = demo is not null;
+        if (_demo) _glasses = new DemoGlasses(demo == "still");
+        var platform = new AndroidHost(app, () => Activity, KeepAwake);
+        Host = new BridgeHost(Config.Bridge, this, () => _glasses, platform);
+        // Мост только что придумал имя и код: без записи они менялись бы при каждом запуске.
+        Save();
+        Network = new Discovery(Beacon, AndroidHost.Networks);
+        Host.Changed += () => { Network.Announce(); Notify(); };
+        Network.Changed += Notify;
+        Network.Called += OnCalled;
+        _receiver = new Receiver(this);
+        var filter = new IntentFilter(UsbManager.ActionUsbDeviceDetached);
+        filter.AddAction(UsbManager.ActionUsbDeviceAttached);
+        filter.AddAction(Permission);
+        if (OperatingSystem.IsAndroidVersionAtLeast(33)) app.RegisterReceiver(_receiver, filter, ReceiverFlags.NotExported); else app.RegisterReceiver(_receiver, filter);
+        _ = Task.Run(WatchAsync);
+    }
+
+    public static string Version(Context c) => c.PackageManager!.GetPackageInfo(c.PackageName!, (Android.Content.PM.PackageInfoFlags)0)!.VersionName ?? "";
+
+    private void Notify() => Changed?.Invoke();
+    public void Save() { try { Config.Save(_path); } catch (IOException e) { Log.Warn($"Настройки не сохранились: {e.Message}"); } }
+
+    private BridgeBeacon Beacon() => new(BridgeBeacon.AppName, BridgeConfig.Protocol, Config.Bridge.Id, BridgeHost.DisplayName(Config.Bridge), Version(_app), Host?.Port ?? 0, _glasses is not null, Host?.Client is not null || Scene is not null, false, false);
+
+    private void KeepAwake(bool on)
+    {
+        if (on) { _awake?.Acquire(); _wifi?.Acquire(); }
+        else { if (_awake is { IsHeld: true }) _awake.Release(); if (_wifi is { IsHeld: true }) _wifi.Release(); }
+    }
+
+    // ───────────── Очки ─────────────
+
+    private async Task WatchAsync()
+    {
+        int seconds = 0;
+        while (!_cancel.IsCancellationRequested)
+        {
+            try
+            {
+                if (_glasses is null) await OpenGlassesAsync();
+                // Раз в пять минут: по этим строкам видно, отчего уходят экраны.
+                if (seconds++ % 300 == 60 && _glasses is HidGlasses g)
+                {
+                    SaveGyro();
+                    Log.Info($"Гироскоп: {g.Temperature:F1} °C, {g.ImuRate:F0} Гц, эталон {(g.BiasReady ? "есть" : "не снят")}, возможная ошибка {g.Calibration.Error * 180 / MathF.PI * 60:F1}°/мин.");
+                }
+            }
+            catch (Exception e) when (e is not OperationCanceledException) { Log.Error("Очки", e); }
+            try { await Task.Delay(1000, _cancel.Token); } catch (System.OperationCanceledException) { return; }
+        }
+    }
+
+    private async Task OpenGlassesAsync()
+    {
+        if (UsbGlasses.Find(_usb) is not { } device) { _asked = false; return; }
+        if (!_usb.HasPermission(device))
+        {
+            if (_asked) return;
+            _asked = true;
+            var intent = PendingIntent.GetBroadcast(_app, 0, new Intent(Permission).SetPackage(_app.PackageName), OperatingSystem.IsAndroidVersionAtLeast(31) ? PendingIntentFlags.Mutable : 0);
+            _ui.Post(() => _usb.RequestPermission(device, intent));
+            return;
+        }
+        if (UsbGlasses.TryOpen(_usb, device, Config.Glasses.Calibration, Config.Glasses.Adjustment) is not { } g) { await Task.Delay(3000); return; }
+        g.Disconnected += () => Drop(g);
+        g.Adjusted += () => { Config.Glasses.Adjustment = g.Adjustment!.Value; Save(); Notify(); };
+        _glasses = g;
+        await g.StartImuAsync(Config.Glasses.ImuRateCode);
+        // Встроенное слежение выключаем: картинку держит на месте программа.
+        await g.SetAsync(VitureProtocol.SetDof, 0);
+        Network.Announce();
+        Notify();
+    }
+
+    private void Drop(GlassesLink g)
+    {
+        if (!ReferenceEquals(_glasses, g)) return;
+        SaveGyro();
+        _glasses = null;
+        Task.Run(g.Dispose);
+        Network.Announce();
+        Notify();
+    }
+
+    public void SaveGyro()
+    {
+        if (_glasses is not HidGlasses { Calibration: { Measured: true } c }) return;
+        Config.Glasses.Gyro = SavedGyro.From(c);
+        Save();
+    }
+
+    private sealed class Receiver(Hub hub) : BroadcastReceiver
+    {
+        public override void OnReceive(Context? context, Intent? intent)
+        {
+            if (intent?.Action == UsbManager.ActionUsbDeviceDetached && hub._glasses is UsbGlasses g && UsbGlasses.Find(hub._usb) is null) hub.Drop(g);
+            hub.Notify();
+        }
+    }
+
+    // ───────────── Экран телефона в очках ─────────────
+
+    public void ShowPhone(MediaProjection projection)
+    {
+        HidePhone();
+        SceneError = "";
+        if (AndroidHost.GlassesDisplay(_app) is not { } display) { SceneError = "Дисплея очков не видно."; projection.Stop(); Notify(); return; }
+        if (Host.Client is not null) Host.Release();
+        var scene = new PhoneScene(_app, Activity, display, projection, () => _glasses, () => Config.Screen);
+        scene.Ended += reason => _ui.Post(() => { if (!ReferenceEquals(Scene, scene)) return; SceneError = reason; HidePhone(); });
+        Scene = scene;
+        KeepAwake(true);
+        Notify();
+    }
+
+    public void HidePhone()
+    {
+        var scene = Scene;
+        if (scene is null) return;
+        Scene = null;
+        scene.Dispose();
+        KeepAwake(Host.Client is not null);
+        Notify();
+    }
+
+    // ───────────── Мост ─────────────
+
+    async Task<bool> IBridgeOwner.ConfirmAsync(PairRequest request, CancellationToken cancel)
+    {
+        var question = new PairQuestion(request);
+        Question = question;
+        Notify();
+        if (Activity is null) GlassesService.Ask(_app, request.Name);
+        using (cancel.Register(() => question.Answer.TrySetResult(false)))
+        {
+            bool yes = await question.Answer.Task;
+            Question = null;
+            Notify();
+            return yes;
+        }
+    }
+
+    Task<bool> IBridgeOwner.GiveGlassesAsync(bool insist)
+    {
+        if (Scene is null) return Task.FromResult(true);
+        if (!insist) return Task.FromResult(false);
+        var done = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _ui.Post(() => { HidePhone(); done.TrySetResult(true); });
+        return done.Task;
+    }
+
+    void IBridgeOwner.SettingsChanged() => Save();
+    // Телефон чужих очков не берёт: рисовать для них ему нечего.
+    BridgeWish? IBridgeOwner.WishFor(string id) => null;
+    bool IBridgeOwner.CanReceive => false;
+    void IBridgeOwner.Received(BridgePeer peer, BridgeConnection link) => link.Dispose();
+    void IBridgeOwner.Refused(string id, BridgeAnswer answer) { }
+
+    /// <summary>Отдаёт очки компьютеру из списка.</summary>
+    public async Task GiveAsync(BridgeDevice device, Action<string> digits, CancellationToken cancel)
+    {
+        if (Interlocked.Exchange(ref _offering, 1) == 1) throw new InvalidOperationException("Подключение уже идёт.");
+        try { await Task.Run(() => Host.OfferAsync(device, true, digits, cancel), CancellationToken.None); }
+        finally { Volatile.Write(ref _offering, 0); }
+    }
+
+    /// <summary>Компьютер просит очки, а сам подключиться не может: подключаемся к нему.</summary>
+    private void OnCalled(BridgeDevice device)
+    {
+        if (Host.ClientId == device.Id || _callPause.TryGetValue(device.Id, out var until) && DateTime.UtcNow < until || Interlocked.Exchange(ref _offering, 1) == 1) return;
+        _ = Task.Run(async () =>
+        {
+            try { await Host.OfferAsync(device, false, null, CancellationToken.None); }
+            catch (Exception e)
+            {
+                Log.Warn($"Мост: просьба от {device.Addresses.FirstOrDefault()}: {e.Message}");
+                _callPause[device.Id] = DateTime.UtcNow.AddSeconds(8);
+            }
+            finally { Volatile.Write(ref _offering, 0); }
+        });
+    }
+
+    /// <summary>Полная остановка: очки свободны для других программ.</summary>
+    public void Stop()
+    {
+        Current = null;
+        _cancel.Cancel();
+        SaveGyro();
+        HidePhone();
+        _app.UnregisterReceiver(_receiver);
+        var glasses = _glasses;
+        _glasses = null;
+        KeepAwake(false);
+        if (_multicast is { IsHeld: true }) _multicast.Release();
+        Task.Run(() => { Network.Dispose(); Host.Dispose(); glasses?.Dispose(); Log.Info("Остановлено."); });
+    }
+}

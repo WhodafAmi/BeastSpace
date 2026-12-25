@@ -41,7 +41,7 @@ float Noise(float3 p)
 float3 Stars(float3 d, float px, float amount)
 {
     static const float K = 26;
-    float3 p = d * K, first = floor(p - 0.5), sum = 0;
+    float3 p = d * K, first = floor(p - 0.5), sum = float3(0, 0, 0);
     [loop] for (int i = 0; i < 8; i++)
     {
         float3 cell = first + float3(i & 1, (i >> 1) & 1, i >> 2);
@@ -135,7 +135,8 @@ float3 GridRoom(float3 d, float px)
         float2 at = d.xz / -d.y * 1.2;
         // Насколько клетка сжата перспективой: от этого зависит толщина линии в клетках.
         float far = length(at), wide = px * (1.44 + far * far) / 1.2;
-        float2 near = abs(frac(at - 0.5) - 0.5), rim = max(0.012, wide);
+        float2 near = abs(frac(at - 0.5) - 0.5);
+        float rim = max(0.012, wide);
         float2 on = smoothstep(rim + wide, rim - wide * 0.2, near) * saturate(0.03 / rim);
         c += float3(0.10, 0.42, 0.72) * max(on.x, on.y) * exp(-far * 0.16) * 0.8;
     }

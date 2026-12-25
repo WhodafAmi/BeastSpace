@@ -1,5 +1,5 @@
 ﻿# Публикует готовую сборку: создаёт публичный репозиторий при первом запуске, отправляет код и выпуск.
-# Сначала packaging\release.ps1 и коммит. При первом запуске попросит войти в GitHub в браузере.
+# Сначала packaging\release.ps1, packaging\android.ps1 и коммит. При первом запуске попросит войти в GitHub в браузере.
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 $repo = 'WhodafAmi/BeastSpace'
@@ -12,8 +12,8 @@ function Invoke-Checked([string]$what, [scriptblock]$action) { & $action; if ($L
 
 $version = ([xml](Get-Content 'src\BeastSpace\BeastSpace.csproj')).SelectSingleNode('//Version').InnerText
 $build = "dist\$version"
-$files = "$build\BeastSpace.exe", "$build\update.json", "dist\BeastSpace-$version-win-x64.zip"
-foreach ($f in $files) { if (-not (Test-Path $f)) { throw "Нет $f. Сначала соберите: packaging\release.ps1" } }
+$files = "$build\BeastSpace.exe", "$build\update.json", "dist\BeastSpace-$version-win-x64.zip", "dist\BeastSpace-$version-android.apk"
+foreach ($f in $files) { if (-not (Test-Path $f)) { throw "Нет $f. Сначала соберите: packaging\release.ps1 и packaging\android.ps1" } }
 if ((Get-Content "$build\update.json" -Raw | ConvertFrom-Json).sha256 -ne (Get-FileHash "$build\BeastSpace.exe").Hash) { throw 'update.json не от этого exe.' }
 if (git status --porcelain) { throw 'Есть незакоммиченные изменения.' }
 

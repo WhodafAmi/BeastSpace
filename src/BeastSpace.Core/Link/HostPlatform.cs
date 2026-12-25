@@ -39,6 +39,8 @@ public interface IHostPlatform
     void AllowIncoming();
     /// <summary>Что помешает подключиться сюда; пусто — помех не видно.</summary>
     (bool Blocked, string Problem) CheckIncoming();
+    /// <summary>Адрес этого устройства в домашней сети.</summary>
+    string LocalAddress();
     /// <summary>Почему до компьютера не достучаться, словами для человека.</summary>
     string Explain(IReadOnlyList<string> addresses, Exception e);
     /// <summary>Дисплей очков; вызывается раз в секунду из фонового потока, пока есть клиент.</summary>

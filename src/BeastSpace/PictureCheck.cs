@@ -119,6 +119,47 @@ internal static class PictureCheck
         return code;
     }
 
+    /// <summary>
+    /// --check-remote КОД ОТЧЁТ УЗОР (или АДРЕС:ПОРТ — сначала познакомиться): 20 секунд рисует в чужие очки — телефон или другой компьютер с поддельными очками.
+    /// УЗОР — имя PatternKind; Blank — обычные экраны. Снимок делают с той стороны.
+    /// </summary>
+    public static async Task<int> RemoteAsync(string code, string report, string pattern)
+    {
+        var t = new StringBuilder();
+        int result = 0;
+        try
+        {
+            string me = BridgeBeacon.NewId();
+            var peer = BridgeCode.Parse(code)?.ToPeer();
+            if (peer is null)
+            {
+                // Без секрета — знакомство: цифры пишем в отчёт, ответ дают с той стороны.
+                var at = System.Net.IPEndPoint.Parse(code);
+                using var limit = new CancellationTokenSource(30_000);
+                peer = await BridgeConnection.PairAsync([at.Address.ToString()], at.Port, new BridgeHello(BridgeRequest.Pair, me, "Проверка"), digits => t.AppendLine($"Цифры: {digits}"), limit.Token);
+                t.AppendLine($"Знакомство: разрешено, имя «{peer.Name}».");
+                (peer.Address, peer.Port) = (at.Address.ToString(), at.Port);
+            }
+            var shown = Session.Displays().First(d => d.Primary);
+            var ws = new Workspace { Background = SpaceBackground.Grid, Screens = [new ScreenConfig { Source = ScreenSource.Physical, SourceName = shown.DeviceName, Width = shown.Width, Height = shown.Height, Yaw = 6 }] };
+            using var client = await BridgeClient.ConnectAsync(peer, [peer.Address], peer.Port, new BridgeHello(BridgeRequest.Connect, me, "Проверка"), 40);
+            for (int i = 0; client.Display is null && i < 50; i++) await Task.Delay(100);
+            using var engine = new RenderEngine(client.Display ?? throw new InvalidOperationException("Та сторона не прислала дисплей."), new Scene(ws, [new(ws.Screens[0], shown.DeviceName, 0, shown)], false), () => client.Glasses?.Pose ?? default, client);
+            if (Enum.Parse<PatternKind>(pattern) is var kind and not PatternKind.Blank) engine.Pattern = new(kind);
+            double slowest = double.MaxValue;
+            for (int i = 0; i < 20; i++)
+            {
+                await Task.Delay(1000);
+                if (i > 4) slowest = Math.Min(slowest, engine.Stats?.DrawnFps ?? 0);
+                if (i % 5 == 4) t.AppendLine($"{i + 1} с: нарисовано {engine.Stats?.DrawnFps:F0}/с, мост {engine.Stats?.LinkMs:F0} мс, поворот {engine.Stats?.YawDeg:F1}°; та сторона {client.State?.Width}×{client.State?.Height}, {client.State?.Fps:F0} кадр/с, опозданий {client.State?.Stalls}, ошибка «{client.State?.Error}», звук «{client.State?.Audio}»; худший кадр {client.TakeWorstMs():F0} мс");
+            }
+            if (slowest < 5) { result = 1; t.AppendLine("ОШИБКА: кадры на ту сторону почти не доходят."); }
+        }
+        catch (Exception e) { t.AppendLine(e.ToString()); result = 1; }
+        File.WriteAllText(report, t.ToString());
+        return result;
+    }
+
     private static (FrameImage, double Ms, int Bytes, string Size) Pass(ID3D11Device device, ID3D11DeviceContext context, FrameImage source, bool clean, double detail)
     {
         var (w, h) = Reprojection.FrameSize(W, H, false, detail);

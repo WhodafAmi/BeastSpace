@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Сборка: packaging\android.ps1. В общее решение не входит: для ПК инструменты Android не нужны. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0-android</TargetFramework>
+    <SupportedOSPlatformVersion>28</SupportedOSPlatformVersion>
+    <OutputType>Exe</OutputType>
+    <RootNamespace>BeastSpace.Droid</RootNamespace>
+    <AssemblyName>BeastSpace.Droid</AssemblyName>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>preview</LangVersion>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <ApplicationId>io.github.whodafami.beastspace</ApplicationId>
+    <ApplicationTitle>BeastSpace</ApplicationTitle>
+    <!-- Версия общая с программой для ПК. -->
+    <Version>$([System.Text.RegularExpressions.Regex]::Match($([System.IO.File]::ReadAllText('$(MSBuildThisFileDirectory)../BeastSpace/BeastSpace.csproj')), '&lt;Version&gt;(.+?)&lt;').Groups[1].Value)</Version>
+    <ApplicationDisplayVersion>$(Version)</ApplicationDisplayVersion>
+    <ApplicationVersion>$([MSBuild]::Add($([MSBuild]::Multiply($([System.Version]::Parse('$(Version)').Minor), 100)), $([MSBuild]::Add($([MSBuild]::Multiply($([System.Version]::Parse('$(Version)').Major), 10000)), $([System.Version]::Parse('$(Version)').Build)))))</ApplicationVersion>
+    <RuntimeIdentifier Condition="'$(RuntimeIdentifier)' == ''">android-arm64</RuntimeIdentifier>
+    <AndroidPackageFormat>apk</AndroidPackageFormat>
+    <DebugType>embedded</DebugType>
+    <PathMap>$([System.IO.Path]::GetFullPath('$(MSBuildProjectDirectory)/../..'))=/_</PathMap>
+    <!-- Настройки и визитки читаются по именам полей. -->
+    <JsonSerializerIsReflectionEnabledByDefault>true</JsonSerializerIsReflectionEnabledByDefault>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\BeastSpace.Core\BeastSpace.Core.csproj" />
+    <EmbeddedResource Include="..\BeastSpace\Shaders\sky.hlsl" LogicalName="sky.hlsl" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,255 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Numerics;
+using System.Runtime.InteropServices;
+using Android.App;
+using Android.Content;
+using Android.Graphics;
+using Android.Media;
+using Android.OS;
+using Android.Opengl;
+using Android.Views;
+using BeastSpace.Bridge;
+using BeastSpace.Core;
+using BeastSpace.Platform;
+
+using Activity = Android.App.Activity;
+
+namespace BeastSpace.Droid;
+
+/// <summary>Кадры с компьютера: распаковывает их видеоблок телефона, а перед показом каждый доворачивается под свежую позу головы.</summary>
+public sealed class RemoteViewer : IBridgeViewer, IGlassesScene
+{
+    private readonly BridgeVideo _format;
+    private readonly PoseTracker _tracker;
+    private readonly Action<int> _shown;
+    private readonly double _hz;
+    private readonly GlassesOutput _output;
+    private readonly BlockingCollection<BridgePacket> _queue = new(16);
+    private readonly ConcurrentDictionary<int, FrameMeta> _metas = new();
+    private readonly float[] _place = new float[16];
+    private GlProgram? _program;
+    private SurfaceTexture? _texture;
+    private Surface? _surface;
+    private int _textureId, _waiting, _frames;
+    private volatile bool _stop;
+    private FrameMeta _meta;
+    private bool _has;
+    private long _decoded, _decodedAt, _statsAt = Stopwatch.GetTimestamp(), _drawnAt, _stalls;
+    private float _turn;
+    private volatile ViewerStats? _stats;
+
+    private volatile bool _hidden;
+    public bool Hidden { get => _hidden; set => _hidden = value; }
+    public ViewerStats? Stats => _stats;
+    public long Stalls => Interlocked.Read(ref _stalls);
+    public event Action<Exception>? Failed;
+
+    public RemoteViewer(Context app, Activity? activity, Display display, BridgeVideo format, PoseTracker tracker, Action<int> shown)
+    {
+        (_format, _tracker, _shown, _hz) = (format, tracker, shown, GlassesOutput.BestMode(display).RefreshRate);
+        _output = new GlassesOutput(app, activity, display, this, Fail);
+    }
+
+    private void Fail(Exception e) { if (!_stop) { _stop = true; Failed?.Invoke(e); } }
+
+    public void Push(BridgePacket packet)
+    {
+        try { if (!_stop && _queue.TryAdd(packet, 1000)) return; }
+        catch (InvalidOperationException) { }
+        packet.Dispose();
+    }
+
+    // ───────────── Распаковка ─────────────
+
+    private void Decode(Surface surface)
+    {
+        MediaCodec? codec = null;
+        try
+        {
+            codec = MediaCodec.CreateDecoderByType(MediaFormat.MimetypeVideoAvc)!;
+            // Без низкой задержки часть телефонов придерживает кадры, ожидая B-кадров, которых в потоке нет. А декодеры, где её нет, отвергают саму просьбу.
+            bool quick = OperatingSystem.IsAndroidVersionAtLeast(30) && codec.CodecInfo.GetCapabilitiesForType(MediaFormat.MimetypeVideoAvc) is { } able && able.IsFeatureSupported("low-latency");
+            var f = MediaFormat.CreateVideoFormat(MediaFormat.MimetypeVideoAvc, _format.Width, _format.Height)!;
+            f.SetInteger(MediaFormat.KeyMaxInputSize, 4 << 20);
+            f.SetInteger(MediaFormat.KeyPriority, 0);
+            f.SetInteger(MediaFormat.KeyOperatingRate, _format.Hz);
+            f.SetInteger(MediaFormat.KeyColorStandard, (int)ColorStandard.Bt709);
+            f.SetInteger(MediaFormat.KeyColorRange, (int)ColorRange.Limited);
+            f.SetInteger(MediaFormat.KeyColorTransfer, (int)ColorTransfer.SdrVideo);
+            if (quick && OperatingSystem.IsAndroidVersionAtLeast(30)) f.SetInteger(MediaFormat.KeyLowLatency, 1);
+            try { codec.Configure(f, surface, null, MediaCodecConfigFlags.None); }
+            catch (Java.Lang.IllegalStateException e)
+            {
+                // Всё, кроме размера, — пожелания: лучше показать без них, чем не показать ничего.
+                Log.Warn($"Мост: {codec.Name} не принял настройки ({e.Message}), пробую без них.");
+                codec.Release();
+                quick = false;
+                codec = MediaCodec.CreateDecoderByType(MediaFormat.MimetypeVideoAvc)!;
+                codec.Configure(MediaFormat.CreateVideoFormat(MediaFormat.MimetypeVideoAvc, _format.Width, _format.Height)!, surface, null, MediaCodecConfigFlags.None);
+            }
+            codec.Start();
+            Log.Info($"Мост: распаковка {codec.Name}, {_format.Width}×{_format.Height}@{_format.Hz}{(quick ? ", низкая задержка" : "")}.");
+            var ready = codec;
+            var output = new Thread(() => Drain(ready)) { IsBackground = true, Name = "Мост: распаковка" };
+            output.Start();
+            int head = Marshal.SizeOf<FrameMeta>();
+            foreach (var packet in _queue.GetConsumingEnumerable())
+                using (packet)
+                {
+                    if (_stop) continue;
+                    var meta = packet.Read<FrameMeta>();
+                    int index;
+                    while ((index = codec.DequeueInputBuffer(100_000)) < 0) if (_stop) break;
+                    if (_stop) continue;
+                    var buffer = codec.GetInputBuffer(index)!;
+                    int length = packet.Length - head;
+                    if (length > buffer.Capacity()) throw new InvalidOperationException($"Кадр {length} байт не помещается в декодер.");
+                    Marshal.Copy(packet.Buffer, head, buffer.GetDirectBufferAddress(), length);
+                    _metas[meta.Tag] = meta;
+                    codec.QueueInputBuffer(index, 0, length, meta.Tag, MediaCodecBufferFlags.None);
+                }
+            output.Join(2000);
+        }
+        catch (Exception e) { if (!_stop) { Log.Error("Мост: распаковка", e); Fail(new InvalidOperationException($"Видеодекодер телефона не справился: {e.Message}", e)); } }
+        finally
+        {
+            while (_queue.TryTake(out var left)) left.Dispose();
+            try { codec?.Stop(); } catch (Java.Lang.IllegalStateException) { }
+            codec?.Release();
+        }
+    }
+
+    private void Drain(MediaCodec codec)
+    {
+        Android.OS.Process.SetThreadPriority(Android.OS.ThreadPriority.Display);
+        var info = new MediaCodec.BufferInfo();
+        try
+        {
+            while (!_stop)
+            {
+                int index = codec.DequeueOutputBuffer(info, 100_000);
+                if (index < 0) continue;
+                codec.ReleaseOutputBuffer(index, true);
+                Interlocked.Increment(ref _decoded);
+                _shown((int)info.PresentationTimeUs);
+            }
+        }
+        catch (Java.Lang.IllegalStateException e) { if (!_stop) { Log.Error("Мост: распаковка", e); Fail(new InvalidOperationException($"Видеодекодер телефона не справился: {e.Message}", e)); } }
+    }
+
+    // ───────────── Показ ─────────────
+
+    void IGlassesScene.Created()
+    {
+        _program = new GlProgram(GlProgram.FullScreen, Reproject);
+        _textureId = GlProgram.ExternalTexture();
+        _texture = new SurfaceTexture(_textureId);
+        _texture.SetDefaultBufferSize(_format.Width, _format.Height);
+        _texture.FrameAvailable += (_, _) => Interlocked.Increment(ref _waiting);
+        _surface = new Surface(_texture);
+        var surface = _surface;
+        new Thread(() => Decode(surface)) { IsBackground = true, Name = "Мост: подача", Priority = System.Threading.ThreadPriority.AboveNormal }.Start();
+    }
+
+    void IGlassesScene.Draw(int width, int height)
+    {
+        // Декодер мог успеть больше одного кадра: показываем последний.
+        while (Volatile.Read(ref _waiting) > 0)
+        {
+            Interlocked.Decrement(ref _waiting);
+            _texture!.UpdateTexImage();
+            int tag = (int)(_texture.Timestamp / 1000);
+            if (!_metas.TryRemove(tag, out var meta)) continue;
+            (_meta, _has) = (meta, true);
+            foreach (int old in _metas.Keys) if (old < tag - 30) _metas.TryRemove(old, out _);
+        }
+        GLES30.GlClearColor(0, 0, 0, 1);
+        GLES30.GlClear(GLES30.GlColorBufferBit);
+        if (_has && !_hidden)
+        {
+            _texture!.GetTransformMatrix(_place);
+            // Поза берётся в последний момент: сеть и кодек не влияют на то, как экраны держатся на месте.
+            var head = _tracker.TryPredict(_meta, out var raw) ? Reprojection.Head(_meta, raw) : _meta.Head;
+            var delta = Reprojection.Delta(_meta, head);
+            _turn = 2 * MathF.Acos(Math.Clamp(MathF.Abs(delta.W), 0, 1)) * 180 / MathF.PI;
+            int eyes = _meta.Flags.HasFlag(FrameFlags.Stereo) ? 2 : 1;
+            _program!.Use();
+            GLES30.GlActiveTexture(GLES30.GlTexture0);
+            GLES30.GlBindTexture(GLES11Ext.GlTextureExternalOes, _textureId);
+            _program.Set("Source", 0);
+            _program.Set("Delta", Matrix4x4.CreateFromQuaternion(delta));
+            _program.Set("Place", _place);
+            _program.Set("View", _meta.TanX, _meta.TanY, _meta.OffsetX, _meta.OffsetY);
+            _program.Set("Size", _format.Width, _format.Height, 0, 0);
+            for (int eye = 0; eye < eyes; eye++)
+            {
+                GLES30.GlViewport(eye * width / eyes, 0, width / eyes, height);
+                _program.Set("Frame", _meta.MarginX, _meta.MarginY, eye, eyes);
+                GLES30.GlDrawArrays(GLES30.GlTriangles, 0, 3);
+            }
+        }
+        Count();
+    }
+
+    private void Count()
+    {
+        long now = Stopwatch.GetTimestamp();
+        if (_drawnAt != 0 && Stopwatch.GetElapsedTime(_drawnAt, now).TotalSeconds > 1.6 / _hz) Interlocked.Increment(ref _stalls);
+        _drawnAt = now;
+        _frames++;
+        double elapsed = Stopwatch.GetElapsedTime(_statsAt, now).TotalSeconds;
+        if (elapsed < 0.5) return;
+        long decoded = Interlocked.Read(ref _decoded);
+        _stats = new ViewerStats(_frames / elapsed, (decoded - _decodedAt) / elapsed, _turn, decoded);
+        (_frames, _decodedAt, _statsAt) = (0, decoded, now);
+    }
+
+    public void Dispose()
+    {
+        _stop = true;
+        _queue.CompleteAdding();
+        _output.Dispose();
+    }
+
+    /// <summary>То же, что reproject.hlsl на компьютере: доворот луча и бикубическая выборка.</summary>
+    private const string Reproject = """
+        #version 300 es
+        #extension GL_OES_EGL_image_external_essl3 : require
+        precision highp float;
+        uniform highp samplerExternalOES Source;
+        uniform mat4 Delta, Place;
+        uniform vec4 View, Frame, Size;
+        in vec2 Ndc;
+        out vec4 Color;
+
+        vec3 Fetch(vec2 uv, vec2 lo, vec2 hi)
+        {
+            uv = clamp(uv, lo, hi);
+            return texture(Source, (Place * vec4(uv.x, 1.0 - uv.y, 0.0, 1.0)).xy).rgb;
+        }
+
+        vec3 Bicubic(vec2 uv, vec2 lo, vec2 hi)
+        {
+            vec2 p = uv * Size.xy, c = floor(p - 0.5) + 0.5, f = p - c;
+            vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f)), w1 = 1.0 + f * f * (-2.5 + 1.5 * f), w2 = f * (0.5 + f * (2.0 - 1.5 * f)), w3 = f * f * (-0.5 + 0.5 * f);
+            vec2 w12 = w1 + w2, t0 = (c - 1.0) / Size.xy, t12 = (c + w2 / w12) / Size.xy, t3 = (c + 2.0) / Size.xy;
+            vec3 r = Fetch(vec2(t0.x, t0.y), lo, hi) * w0.x * w0.y + Fetch(vec2(t12.x, t0.y), lo, hi) * w12.x * w0.y + Fetch(vec2(t3.x, t0.y), lo, hi) * w3.x * w0.y
+                   + Fetch(vec2(t0.x, t12.y), lo, hi) * w0.x * w12.y + Fetch(t12, lo, hi) * w12.x * w12.y + Fetch(vec2(t3.x, t12.y), lo, hi) * w3.x * w12.y
+                   + Fetch(vec2(t0.x, t3.y), lo, hi) * w0.x * w3.y + Fetch(vec2(t12.x, t3.y), lo, hi) * w12.x * w3.y + Fetch(vec2(t3.x, t3.y), lo, hi) * w3.x * w3.y;
+            return clamp(r, 0.0, 1.0);
+        }
+
+        void main()
+        {
+            Color = vec4(0.0, 0.0, 0.0, 1.0);
+            vec3 ray = (Delta * vec4(Ndc * View.xy - View.zw, -1.0, 0.0)).xyz;
+            if (ray.z > -1e-4) return;
+            vec2 at = (ray.xy / -ray.z + View.zw) / (View.xy * Frame.xy);
+            if (abs(at.x) > 1.0 || abs(at.y) > 1.0) return;
+            vec2 uv = vec2(0.5 + 0.5 * at.x, 0.5 - 0.5 * at.y), rim = 0.5 / Size.xy;
+            uv.x = (uv.x + Frame.z) / Frame.w;
+            Color.rgb = Bicubic(uv, vec2(Frame.z / Frame.w, 0.0) + rim, vec2((Frame.z + 1.0) / Frame.w, 1.0) - rim);
+        }
+        """;
+}

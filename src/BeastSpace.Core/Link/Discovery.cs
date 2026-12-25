@@ -59,7 +59,7 @@ public sealed class Discovery : IDisposable
     {
         _me = me;
         _networks = networks ?? LocalNetwork.All;
-        NetworkChange.NetworkAddressChanged += OnNetworkChanged;
+        if (OperatingSystem.IsWindows()) NetworkChange.NetworkAddressChanged += OnNetworkChanged;
         _loop = Task.Run(LoopAsync);
     }
 
@@ -78,7 +78,8 @@ public sealed class Discovery : IDisposable
             try
             {
                 if (_listener is null) OpenListener();
-                if (_networkChanged) { _networkChanged = false; OpenLinks(); }
+                // О смене сети сообщает только Windows; в остальных системах сверяем список сами, это дёшево.
+                if (_networkChanged || !OperatingSystem.IsWindows()) { _networkChanged = false; OpenLinks(); }
                 bool sweep = _sweep;
                 _sweep = false;
                 Ask(Card(true), sweep);
@@ -178,7 +179,7 @@ public sealed class Discovery : IDisposable
     public void Dispose()
     {
         if (_cancel.IsCancellationRequested) return;
-        NetworkChange.NetworkAddressChanged -= OnNetworkChanged;
+        if (OperatingSystem.IsWindows()) NetworkChange.NetworkAddressChanged -= OnNetworkChanged;
         // Прощание: у других компьютеров строка исчезнет сразу, а не через десять секунд.
         try { Ask(_me() with { Port = 0, Ask = false }, false); } catch (ObjectDisposedException) { }
         _cancel.Cancel();

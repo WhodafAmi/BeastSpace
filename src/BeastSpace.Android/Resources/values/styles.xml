@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+  <style name="App" parent="@android:style/Theme.Material.NoActionBar">
+    <item name="android:windowBackground">#16191F</item>
+    <item name="android:colorAccent">#2D9CFF</item>
+    <item name="android:colorPrimary">#16191F</item>
+    <item name="android:statusBarColor">#16191F</item>
+    <item name="android:navigationBarColor">#16191F</item>
+  </style>
+  <style name="Glasses" parent="@android:style/Theme.Material.NoActionBar.Fullscreen">
+    <item name="android:windowBackground">@android:color/black</item>
+  </style>
+</resources>
