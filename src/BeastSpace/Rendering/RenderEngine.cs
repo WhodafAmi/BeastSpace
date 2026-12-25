@@ -193,7 +193,7 @@ public sealed class RenderEngine : IDisposable
         ID3D11RenderTargetView? target = null;
         int bufferWidth = 0, bufferHeight = 0;
         Scene? built = null;
-        long previous = Stopwatch.GetTimestamp(), statsAt = previous;
+        long previous = Stopwatch.GetTimestamp(), statsAt = previous, centered = 0;
         int frames = 0;
         double cpu = 0;
         string? focus = null;
@@ -302,7 +302,15 @@ public sealed class RenderEngine : IDisposable
                 view.FollowThresholdDeg = (float)ws.FollowThreshold;
                 view.FollowSpeed = (float)ws.FollowSpeed;
                 view.LockRoll = ws.LockRoll;
-                if (Interlocked.Exchange(ref _recenter, 0) == 1) { view.Recenter(raw, ws.RecenterPitch); window?.ResetDrag(); }
+                if (Interlocked.Exchange(ref _recenter, 0) == 1)
+                {
+                    // Центрируют обычно, глядя на один и тот же экран: разница с прошлым разом и есть увод.
+                    float turned = MathF.IEEERemainder(ViewController.YawPitch(raw).Yaw - ViewController.YawPitch(view.Reference).Yaw, 2 * MathF.PI) * 180 / MathF.PI;
+                    Log.Info($"Центр: {(centered == 0 ? "первый раз" : $"поворот от прежнего {-turned:F1}° за {Stopwatch.GetElapsedTime(centered, now).TotalMinutes:F1} мин")}.");
+                    centered = now;
+                    view.Recenter(raw, ws.RecenterPitch);
+                    window?.ResetDrag();
+                }
                 if (pose.Valid)
                 {
                     float ahead = (float)Stopwatch.GetElapsedTime(pose.Ticks, now).TotalSeconds + (float)(ws.PredictionMs + (video?.LatencyMs ?? 0)) / 1000;

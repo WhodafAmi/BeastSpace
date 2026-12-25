@@ -283,7 +283,7 @@ public sealed class MainWindow : Window
         _session.TickCursor();
         if (++_fastTicks % (_session.Gaze.Grabbing ? 8 : 2) != 0) return;
         var stats = _session.Engine?.Stats;
-        string sensors = _session.Glasses is { } g ? $"Beast: датчики {g.ImuRate:F0} Гц{(g.BiasReady ? "" : ", калибровка — подержите очки неподвижно секунду")}" : _session.Config.Bridge.UseRemote ? _session.Bridge is null ? "Мост: нет связи с компьютером очков" : "Мост: очки к тому компьютеру не подключены" : "Очки по USB не найдены";
+        string sensors = _session.Glasses is { } g ? $"Beast: датчики {g.ImuRate:F0} Гц{(g.BiasReady ? "" : ", экраны могут уплывать — положите очки на стол на 5 секунд")}" : _session.Config.Bridge.UseRemote ? _session.Bridge is null ? "Мост: нет связи с компьютером очков" : "Мост: очки к тому компьютеру не подключены" : "Очки по USB не найдены";
         _stats.Text = stats is null ? sensors : $"{sensors} · {stats.Width}×{stats.Height}{(stats.Stereo ? " 3D" : "")} · {stats.Fps:F0} кадр/с · {stats.CpuMs:F1} мс{(stats.LinkMs > 0 ? $" · мост {stats.LinkMs:F0} мс" : "")}{_session.Gaze.Mode switch { GazeMode.Cursor => " · курсор ведёт взгляд", GazeMode.Move => " · расстановка взглядом", _ => "" }}";
         _map.Gaze = stats is null ? null : (stats.YawDeg, stats.PitchDeg);
         if (_map.Parent is not null) _map.InvalidateVisual();
@@ -740,7 +740,7 @@ public sealed class MainWindow : Window
             Ui.Wrap(Ui.Button("Калибровать гироскоп", () =>
             {
                 if (_session.Glasses is not { } g) { MessageBox.Show(this, "Сначала подключите очки.", Title); return; }
-                MessageBox.Show(this, "Положите очки на стол, нажмите OK и не трогайте их две секунды.", Title);
+                MessageBox.Show(this, "Положите очки на стол, нажмите OK и не трогайте их пять секунд.\n\nЛучше делать это, когда очки уже прогрелись. Калибровка сохранится, повторять её каждый раз не нужно.", Title);
                 g.Recalibrate();
             })),
             Ui.Label("Экраны едут вслед за головой — увеличьте упреждение. Забегают вперёд — уменьшите. Дрожат в покое — добавьте сглаживание.", 12, color: Ui.Muted)));

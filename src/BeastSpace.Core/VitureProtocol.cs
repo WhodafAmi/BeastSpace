@@ -14,7 +14,8 @@ public readonly record struct VitureFrame(ushort MessageId, byte[] Payload)
 }
 
 /// <summary>Один отсчёт IMU уже в системе координат приложения: X вправо, Y вверх, Z назад.</summary>
-public readonly record struct ImuSample(long TimestampNs, Vector3 Gyro, Vector3 Accel, float TemperatureC);
+/// <param name="Magnetic">Магнитометр в осях датчика; в слиянии не участвует, только наблюдаем.</param>
+public readonly record struct ImuSample(long TimestampNs, Vector3 Gyro, Vector3 Accel, float TemperatureC, Vector3 Magnetic = default);
 
 /// <summary>
 /// Протокол HID очков VITURE Gen2. Отчёт 64 байта, little-endian:
@@ -133,7 +134,8 @@ public static class VitureProtocol
             millis * 1_000_000 + (micros - age) * 1000,
             new Vector3(gyro.X, -gyro.Y, -gyro.Z),
             new Vector3(accel.X, -accel.Y, -accel.Z),
-            BinaryPrimitives.ReadUInt16LittleEndian(p[8..]) * 0.2f);
+            BinaryPrimitives.ReadUInt16LittleEndian(p[8..]) * 0.2f,
+            ReadVector(p[34..]));
         return true;
     }
 

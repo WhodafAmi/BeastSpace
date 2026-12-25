@@ -102,7 +102,7 @@ public static class Diagnostics
         if (session.Network is { } network) t.AppendLine($"В сети: {(network.Devices.Count == 0 ? "никого" : string.Join("; ", network.Devices.Select(d => $"{string.Join(", ", d.Addresses)} версия {d.Version}{(d.Laptop ? ", ноутбук" : "")}{(d.Glasses ? ", очки" : "")}{(d.Busy ? ", занят" : "")}")))}");
         if (session.Host is { } host) t.AppendLine($"Приём подключений: порт {host.Port}, {host.Status}{(host.Obstacle.Length > 0 ? $", помеха: {host.Obstacle}" : "")}{(host.Viewer?.Stats is { } v ? $", показ {v.Fps:F0} кадр/с, приходит {v.DecodedFps:F0}" : "")}");
         if (session.Glasses is { } g)
-            t.AppendLine($"Датчики: {(g.ImuRunning ? $"{g.ImuRate:F0} Гц" : "остановлены")}, {g.Temperature:F1} °C, калибровка {(g.BiasReady ? "готова" : "идёт — положите очки неподвижно")}");
+            t.AppendLine($"Датчики: {(g.ImuRunning ? $"{g.ImuRate:F0} Гц" : "остановлены")}, {g.Temperature:F1} °C, калибровка {(g.BiasReady ? "готова" : "нужна — положите очки на стол на 5 секунд")}");
         if (session.Engine?.Stats is { } s)
             t.AppendLine($"Рендер{(s.LinkMs > 0 ? $" через мост, {s.LinkMs:F0} мс до очков" : "")}: {s.Width}×{s.Height}{(s.Stereo ? " стерео" : "")}, {s.Fps:F0} кадр/с (нарисовано {s.DrawnFps:F0}), {s.CpuMs:F2} мс на кадр\nЗахват: {s.Captures}");
         return t.ToString();

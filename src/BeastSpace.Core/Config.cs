@@ -199,7 +199,36 @@ public sealed class GlassesConfig
     public bool SetModeOnStart { get; set; } = true;
     public bool RestoreOnStop { get; set; } = true;
     public int ImuRateCode { get; set; } = 4;
+    /// <summary>Смещение из версий до 0.8.2: оно могло быть угадано на голове, поэтому служит лишь начальной догадкой.</summary>
     public float[] GyroBias { get; set; } = [0, 0, 0];
+    /// <summary>Калибровка, снятая с неподвижных очков; пусто — её ещё не было.</summary>
+    public SavedGyro? Gyro { get; set; }
+
+    [JsonIgnore] public GyroCalibration Calibration => Gyro?.Read()
+        ?? new(new(GyroBias[0], GyroBias[1], GyroBias[2]), default, 0, 0, 0, false);
+}
+
+public sealed class SavedGyro
+{
+    public float[] Bias { get; set; } = [0, 0, 0];
+    public float[] PerDegree { get; set; } = [0, 0, 0];
+    public float Temperature { get; set; }
+    public float Error { get; set; }
+    public float PerDegreeError { get; set; }
+
+    public static SavedGyro From(in GyroCalibration c) => new()
+    {
+        Bias = [c.Bias.X, c.Bias.Y, c.Bias.Z], PerDegree = [c.PerDegree.X, c.PerDegree.Y, c.PerDegree.Z],
+        Temperature = c.Temperature, Error = c.Error, PerDegreeError = c.PerDegreeError,
+    };
+
+    /// <summary>null — запись испорчена, верить ей нельзя.</summary>
+    public GyroCalibration? Read()
+    {
+        static bool Bad(float[]? v, float limit) => v is not { Length: 3 } || v.Any(x => !float.IsFinite(x) || Math.Abs(x) > limit);
+        if (Bad(Bias, 0.2f) || Bad(PerDegree, 0.01f) || Bad([Temperature, 0, 0], 120) || !(Error is >= 0 and < 0.01f) || !(PerDegreeError is >= 0 and < 0.01f)) return null;
+        return new(new(Bias[0], Bias[1], Bias[2]), new(PerDegree[0], PerDegree[1], PerDegree[2]), Temperature, Error, PerDegreeError, true);
+    }
 }
 
 public sealed class GazeConfig

@@ -182,7 +182,7 @@ public class FusionTests
         var f = new HeadFusion();
         var bias = new Vector3(-0.0042f, 0.0062f, -0.0099f);
         long ns = 0;
-        var q = Run(f, Quaternion.Identity, _ => Vector3.Zero, 2, bias, ref ns);
+        var q = Run(f, Quaternion.Identity, _ => Vector3.Zero, 5, bias, ref ns);
         Assert.True(f.BiasReady);
         Assert.True((f.GyroBias - bias).Length() < 1e-4f);
         float before = ViewController.YawPitch(f.Orientation).Yaw;

@@ -8,19 +8,18 @@ namespace BeastSpace.Core;
 /// </summary>
 public sealed class HeadFusion
 {
-    private const float StillGyro = 0.02f;
-    private const float StillSeconds = 1.0f;
-    private Vector3 _stillSum;
-    private Vector3 _stillMin, _stillMax;
-    private int _stillCount;
-    private float _stillTime;
+    private readonly GyroBiasEstimator _bias = new();
+    private Vector3 _lastGyro;
     private long _lastNs;
     private bool _hasLast, _aligned;
 
     public Quaternion Orientation { get; private set; } = Quaternion.Identity;
     public Vector3 AngularVelocity { get; private set; }
-    public Vector3 GyroBias { get; set; }
-    public bool BiasReady { get; private set; }
+    /// <summary>Смещение гироскопа. Записанное значение — калибровка прошлого запуска: с неё начинают и дальше уточняют.</summary>
+    public Vector3 GyroBias { get => _bias.Value; set => _bias.Restore(value); }
+    public bool BiasReady => _bias.Ready;
+    /// <summary>Полная калибровка с поправкой на нагрев — её и хранят между запусками.</summary>
+    public GyroCalibration Calibration { get => _bias.Calibration; set => _bias.Restore(value); }
     public float TiltGain { get; set; } = 0.6f;
     /// <summary>Скорость головы (рад/с), при которой поправка наклона по акселерометру ослаблена вдвое.</summary>
     private const float TiltFade = 0.1f;
@@ -31,28 +30,30 @@ public sealed class HeadFusion
     {
         Orientation = Quaternion.Identity;
         _aligned = _hasLast = false;
-        ClearStill();
+        _bias.ClearWindow();
     }
 
     /// <summary>Забывает калибровку: следующая секунда покоя задаст новое смещение.</summary>
-    public void Recalibrate()
-    {
-        BiasReady = false;
-        GyroBias = Vector3.Zero;
-        ClearStill();
-    }
+    public void Recalibrate() => _bias.Forget();
 
     public void Update(in ImuSample s, float nominalDt)
     {
         float dt = _hasLast ? (s.TimestampNs - _lastNs) * 1e-9f : nominalDt;
-        if (dt is < 0.0002f or > 0.05f) dt = nominalDt;
+        // Изредка отсчёт приходит с временем раньше предыдущего: этот промежуток уже учтён, второй раз его считать нельзя.
+        if (dt is <= 0 and > -0.05f) return;
+        // Пропуск в потоке не повод терять поворот: берём среднюю скорость до и после него.
+        bool gap = dt is > 0.05f and < 0.5f;
+        if (!gap && dt is < 0.0002f or >= 0.5f) dt = nominalDt;
+        var gyro = gap ? (s.Gyro + _lastGyro) / 2 : s.Gyro;
         _lastNs = s.TimestampNs;
+        _lastGyro = s.Gyro;
         _hasLast = true;
         Samples++;
 
-        TrackStillness(s, dt);
-        var w = s.Gyro - GyroBias;
-        AngularVelocity = w;
+        if (gap) _bias.ClearWindow();
+        else _bias.Add(s.Gyro, s.Accel, s.TemperatureC, dt);
+        var w = gyro - GyroBias;
+        AngularVelocity = s.Gyro - GyroBias;
 
         float g = s.Accel.Length();
         if (!_aligned && g is > 0.8f and < 1.2f)
@@ -90,28 +91,6 @@ public sealed class HeadFusion
         float angle = v.Length();
         return angle < 1e-9f ? Quaternion.Identity : Quaternion.CreateFromAxisAngle(v / angle, angle);
     }
-
-    private void TrackStillness(in ImuSample s, float dt)
-    {
-        if (_stillCount == 0) { _stillMin = _stillMax = s.Gyro; }
-        _stillMin = Vector3.Min(_stillMin, s.Gyro);
-        _stillMax = Vector3.Max(_stillMax, s.Gyro);
-        var spread = _stillMax - _stillMin;
-        float residual = (s.Gyro - GyroBias).Length();
-        bool moving = MathF.Max(spread.X, MathF.Max(spread.Y, spread.Z)) > StillGyro * 2
-            || residual > (BiasReady ? StillGyro : 0.15f);
-        if (moving) { ClearStill(); return; }
-        _stillSum += s.Gyro;
-        _stillCount++;
-        _stillTime += dt;
-        if (_stillTime < StillSeconds) return;
-        var mean = _stillSum / _stillCount;
-        GyroBias = BiasReady ? Vector3.Lerp(GyroBias, mean, 0.2f) : mean;
-        BiasReady = true;
-        ClearStill();
-    }
-
-    private void ClearStill() { _stillSum = Vector3.Zero; _stillCount = 0; _stillTime = 0; }
 
     private static Quaternion ShortestArc(Vector3 from, Vector3 to)
     {

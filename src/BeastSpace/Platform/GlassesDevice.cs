@@ -87,12 +87,26 @@ public sealed class GlassesDevice : GlassesLink
     public override float Temperature => _temperature;
     public override bool BiasReady => _fusion.BiasReady;
     public override Vector3 GyroBias => _fusion.GyroBias;
+    private GyroCalibration _calibration;
+    /// <summary>Калибровка на последнюю секунду.</summary>
+    public GyroCalibration Calibration { get { lock (_poseGate) return _calibration; } }
+    private Vector3 _magneticMin = new(float.MaxValue), _magneticMax = new(float.MinValue);
+    /// <summary>Размах магнитометра с прошлого вопроса: по нему видно, отдаёт ли прошивка живые показания.</summary>
+    public (Vector3 Min, Vector3 Max) TakeMagnetic()
+    {
+        lock (_poseGate)
+        {
+            var range = (_magneticMin, _magneticMax);
+            (_magneticMin, _magneticMax) = (new(float.MaxValue), new(float.MinValue));
+            return range;
+        }
+    }
 
-    private GlassesDevice(SafeFileHandle handle, int productId, Vector3 bias)
+    private GlassesDevice(SafeFileHandle handle, int productId, in GyroCalibration calibration)
     {
         _handle = handle;
         ProductId = productId;
-        _fusion.GyroBias = bias;
+        _fusion.Calibration = calibration;
         _stream = new FileStream(handle, FileAccess.ReadWrite, 0, true);
         _reader = new Thread(ReadLoop) { IsBackground = true, Name = "VITURE HID", Priority = ThreadPriority.Highest };
         _reader.Start();
@@ -100,7 +114,7 @@ public sealed class GlassesDevice : GlassesLink
 
     public override HeadPose Pose { get { lock (_poseGate) return _pose; } }
 
-    public static GlassesDevice? TryOpen(Vector3 bias)
+    public static GlassesDevice? TryOpen(GyroCalibration calibration)
     {
         foreach (var (path, pid) in EnumerateHid())
         {
@@ -109,7 +123,7 @@ public sealed class GlassesDevice : GlassesLink
             if (handle.IsInvalid) { Log.Warn($"HID {pid:X4} не открылся: код {Marshal.GetLastWin32Error()}."); handle.Dispose(); continue; }
             if (!IsControlInterface(handle)) { handle.Dispose(); continue; }
             Log.Info($"Очки VITURE Beast подключены (35CA:{pid:X4}).");
-            var device = new GlassesDevice(handle, pid, bias);
+            var device = new GlassesDevice(handle, pid, calibration);
             device.WatchButtons();
             return device;
         }
@@ -221,11 +235,17 @@ public sealed class GlassesDevice : GlassesLink
         _fusion.Update(sample, _nominalDt);
         _temperature = sample.TemperatureC;
         long now = Stopwatch.GetTimestamp();
-        lock (_poseGate) _pose = new HeadPose(_fusion.Orientation, _fusion.AngularVelocity, now, true);
+        lock (_poseGate)
+        {
+            _pose = new HeadPose(_fusion.Orientation, _fusion.AngularVelocity, now, true);
+            _magneticMin = Vector3.Min(_magneticMin, sample.Magnetic);
+            _magneticMax = Vector3.Max(_magneticMax, sample.Magnetic);
+        }
         _rateCount++;
         if (_rateStart == 0) _rateStart = now;
         double seconds = (now - _rateStart) / (double)Stopwatch.Frequency;
         if (seconds < 1) return;
+        lock (_poseGate) _calibration = _fusion.Calibration;
         _imuRate = _rateCount / seconds;
         _rateCount = 0;
         _rateStart = now;

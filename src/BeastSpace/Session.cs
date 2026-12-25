@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -131,8 +132,30 @@ public sealed class Session : IDisposable, IBridgeOwner
     public void RequestArrange() => _arrangeAt = DateTime.UtcNow.AddSeconds(1);
 
     /// <summary>Раз в секунду: подключение и отключение очков, их дисплея и захватываемых окон.</summary>
+    private long _driftLogged;
+    /// <summary>
+    /// Раз в пять минут пишет в журнал калибровку гироскопа и сохраняет её: по этим строкам видно, отчего уходят экраны,
+    /// а следующий запуск начинает не с нуля, даже если программу закрыли принудительно.
+    /// </summary>
+    private void WatchDrift()
+    {
+        if (Glasses is not { ImuRunning: true } g || _driftLogged != 0 && Stopwatch.GetElapsedTime(_driftLogged).TotalMinutes < 5) return;
+        _driftLogged = Stopwatch.GetTimestamp();
+        const float deg = 180 / MathF.PI;
+        var b = g.GyroBias * deg;
+        string own = "";
+        if (g is GlassesDevice d)
+        {
+            var (min, max) = d.TakeMagnetic();
+            own = $", возможная ошибка {d.Calibration.Error * deg * 60:F1}°/мин, поправка на градус {d.Calibration.PerDegree.Length() * deg:F4} °/с, магнитометр от {min:F1} до {max:F1}";
+            if (d.BiasReady) SettingsChanged?.Invoke();
+        }
+        Log.Info($"Гироскоп: {g.Temperature:F1} °C, смещение {b.X:F3} {b.Y:F3} {b.Z:F3} °/с, эталон {(g.BiasReady ? "есть" : "не снят")}{own}.");
+    }
+
     public async Task TickAsync()
     {
+        WatchDrift();
         if (!await _gate.WaitAsync(0)) return;
         try
         {
@@ -140,8 +163,8 @@ public sealed class Session : IDisposable, IBridgeOwner
             else DropBridge();
             if (Glasses is null && !Config.Bridge.UseRemote)
             {
-                var b = Config.Glasses.GyroBias;
-                Glasses = await Task.Run(() => (GlassesLink?)GlassesDevice.TryOpen(new Vector3(b[0], b[1], b[2])));
+                var saved = Config.Glasses.Calibration;
+                Glasses = await Task.Run(() => (GlassesLink?)GlassesDevice.TryOpen(saved));
                 if (Glasses is not null)
                 {
                     var opened = Glasses;
@@ -635,7 +658,7 @@ public sealed class Session : IDisposable, IBridgeOwner
 
     public void SaveConfig()
     {
-        if (Glasses is GlassesDevice { BiasReady: true } g) Config.Glasses.GyroBias = [g.GyroBias.X, g.GyroBias.Y, g.GyroBias.Z];
+        if (Glasses is GlassesDevice { Calibration: { Measured: true } c }) Config.Glasses.Gyro = SavedGyro.From(c);
         ConfigStore.Save(ConfigPath, Config);
     }
 
