@@ -1,3 +1,4 @@
+using BeastSpace.Core;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
 
@@ -145,7 +146,9 @@ public static unsafe class DisplayManager
         if (r != 0) throw new InvalidOperationException($"Windows не применила раскладку дисплеев (код {r}).");
     }
 
-    /// <summary>Выбирает на очках режим с наибольшей частотой при наибольшем разрешении.</summary>
+    public static readonly ModeKeeper Modes = new();
+
+    /// <summary>Выбирает на очках режим с наибольшей частотой при наибольшем разрешении. true — раскладка менялась, список дисплеев надо прочитать заново.</summary>
     public static bool UseBestMode(DisplayInfo display)
     {
         var best = NewMode();
@@ -157,9 +160,17 @@ public static unsafe class DisplayManager
                 > (long)best.dmPelsWidth * best.dmPelsHeight * 1000 + best.dmDisplayFrequency) best = m;
         }
         if (best.dmPelsWidth == 0 || (best.dmPelsWidth == display.Width && best.dmPelsHeight == display.Height && best.dmDisplayFrequency <= display.Hz + 1)) return false;
-        Stage(display.DeviceName, (int)best.dmPelsWidth, (int)best.dmPelsHeight, (int)best.dmDisplayFrequency, display.X, display.Y);
-        Commit();
-        return true;
+        string mode = $"{best.dmPelsWidth}×{best.dmPelsHeight}@{best.dmDisplayFrequency}";
+        int attempt = Modes.Try(display.DeviceName, mode, DateTime.UtcNow);
+        if (attempt == 0) return false;
+        Log.Info($"Дисплей очков: {display.Width}×{display.Height}@{display.Hz}, ставлю {mode}, попытка {attempt} из {ModeKeeper.Limit}.");
+        try
+        {
+            Stage(display.DeviceName, (int)best.dmPelsWidth, (int)best.dmPelsHeight, (int)best.dmDisplayFrequency, display.X, display.Y);
+            Commit();
+            return true;
+        }
+        catch (InvalidOperationException e) { Log.Warn($"Дисплей очков: {e.Message}"); return false; }
     }
 
     /// <summary>Переводит Windows из «Дублировать» в «Расширить».</summary>

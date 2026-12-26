@@ -32,6 +32,8 @@ public sealed class CalibrationWindow : Window, ICalibrationStage
     private double _distance = 3;
     private int _film = -1;
     private bool _changed;
+    /// <summary>3D включил мастер, а не человек: после мастера очки возвращаются в 2D.</summary>
+    internal bool OwnStereo;
 
     public CalibrationWindow(Session session)
     {
@@ -205,7 +207,7 @@ public sealed class CalibrationWindow : Window, ICalibrationStage
             _extra.Children.Add(Ui.Wrap(Ui.Button("Включить 3D в очках", async () =>
             {
                 IsEnabled = false;
-                try { await _session.SetStereoAsync(true); }
+                try { OwnStereo = true; await _session.SetStereoAsync(true); }
                 catch (Exception e) { Log.Error("Калибровка: 3D", e); }
                 for (int i = 0; i < 60 && _session.Engine?.Stats is not { Stereo: true }; i++) await Task.Delay(250);
                 IsEnabled = true;
@@ -304,6 +306,12 @@ public sealed class CalibrationWindow : Window, ICalibrationStage
         _session.Gaze.Confirm = null;
         if (_session.Engine is { } engine) { engine.Pattern = null; engine.ClearHint(); }
         if (_changed) _session.SaveConfig();
+        if (OwnStereo && VitureProtocol.IsStereoMode(_session.Config.Glasses.VideoMode) == true)
+        {
+            // Иначе очки остались бы на 60 Гц и после перезапуска, а мастер об этом уже не напомнит.
+            try { await _session.SetStereoAsync(false); }
+            catch (Exception e) { Log.Error("Калибровка: возврат в 2D", e); }
+        }
         if (_film > 0 && _session.Glasses is { } g) await g.SetAsync(VitureProtocol.SetFilm, (byte)_film);
     }
 }

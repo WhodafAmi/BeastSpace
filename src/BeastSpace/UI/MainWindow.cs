@@ -172,7 +172,11 @@ public sealed class MainWindow : Window
             for (int i = 0; i < 12 && wizard.Result.Length == 0; i++) { wizard.Confirm(); await Task.Delay(700); }
             Shot(wizard, "calibration-done.png");
             await File.WriteAllTextAsync(Path.Combine(folder, "calibration.txt"), wizard.Result);
+            // Мастер сам включил 3D — сам и возвращает прежний режим.
+            (_session.Config.Glasses.FlatMode, _session.Config.Glasses.VideoMode, wizard.OwnStereo) = (0x33, 0x37, true);
             wizard.Close();
+            for (int i = 0; i < 40 && _session.Config.Glasses.VideoMode != 0x33; i++) await Task.Delay(100);
+            await File.AppendAllTextAsync(Path.Combine(folder, "calibration.txt"), $"\nПосле мастера: 0x{_session.Config.Glasses.VideoMode:X2}, должно быть 0x33");
             await Task.Delay(300);
         }
         _session.Dispose();

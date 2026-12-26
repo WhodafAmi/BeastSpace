@@ -74,7 +74,13 @@ public sealed class Session : IDisposable, IBridgeOwner
         await _gate.WaitAsync();
         try
         {
-            if (Host?.Client is not null) throw new InvalidOperationException("Очками сейчас пользуется другой компьютер. Чтобы работать здесь, нажмите «Забрать очки» на странице «Мост».");
+            if (Host is { Client: not null } host)
+            {
+                if (host.Viewer is not null) throw new InvalidOperationException("Очками сейчас пользуется другой компьютер. Чтобы работать здесь, нажмите «Забрать очки» на странице «Мост».");
+                // Тот компьютер подключился сам и ничего не показывает: очки нужнее там, где нажали «В очки».
+                if (!preview) { Log.Info("Мост: другой компьютер ничего не показывал, очки остаются здесь."); host.Release(); }
+            }
+            DisplayManager.Modes.Forget();
             await StopCoreAsync(keepMonitors: true);
             if (!preview && Config.Bridge.UseRemote) await ConnectBridgeAsync(force: true);
             _wantGlasses = !preview;
@@ -803,6 +809,7 @@ public sealed class Session : IDisposable, IBridgeOwner
 
     private static async Task<bool> TryVideoModeAsync(GlassesLink g, byte mode)
     {
+        DisplayManager.Modes.Forget();
         await g.SetAsync(VitureProtocol.SetNativeDisplayMode, mode);
         await Task.Delay(3000);
         int now = await g.GetAsync(VitureProtocol.GetNativeDisplayMode);
@@ -867,7 +874,7 @@ public sealed class Session : IDisposable, IBridgeOwner
         SetStatus(Running(target));
     }
 
-    private string Running(DisplayInfo? target) => target is null ? "Предпросмотр запущен" : $"Вывод в очки{(Bridge is null ? "" : " через мост")}: {target.Width}×{target.Height} · {target.Hz} Гц";
+    private string Running(DisplayInfo? target) => target is null ? "Предпросмотр запущен" : $"Вывод в очки{(Bridge is null ? "" : " через мост")}: {target.Width}×{target.Height} · {target.Hz} Гц{(target.Width >= target.Height * 3 ? " · режим 3D" : "")}";
 
     private AudioRouter? _audio;
     public void RefreshAudio()
