@@ -204,6 +204,7 @@ public sealed class RenderEngine : IDisposable
         string? focus = null;
         long sentAt = 0;
         int still = 0;
+        var keeper = new PoseKeeper();
 
         try
         {
@@ -217,7 +218,8 @@ public sealed class RenderEngine : IDisposable
                     window.SetVisible(!_hidden);
                 }
                 video?.SetHidden(_hidden);
-                if (_hidden) { Thread.Sleep(50); previous = Stopwatch.GetTimestamp(); continue; }
+                // Очки могли переподключиться и за время, пока картинка скрыта.
+                if (_hidden) { keeper.Take(_poseSource(), view, _scene.Workspace.RecenterPitch); Thread.Sleep(50); previous = Stopwatch.GetTimestamp(); continue; }
                 if (video is not null)
                 {
                     pacer!.Wait();
@@ -297,11 +299,11 @@ public sealed class RenderEngine : IDisposable
                 // Позу берём последней, чтобы задержка от движения до картинки была минимальной.
                 var ws = scene.Workspace;
                 var pattern = Pattern;
-                var pose = _poseSource();
+                var pose = keeper.Take(_poseSource(), view, ws.RecenterPitch);
                 long now = Stopwatch.GetTimestamp();
                 float dt = Math.Clamp((float)Stopwatch.GetElapsedTime(previous, now).TotalSeconds, 0.0005f, 0.1f);
                 previous = now;
-                var raw = pose.Valid ? pose.Orientation : Quaternion.Identity;
+                var raw = pose.Orientation;
                 view.Mode = pattern is null ? ws.Follow : FollowMode.Anchored;
                 // Через мост поза приходит уже сглаженной.
                 view.Smoothing = video is null ? (float)ws.Smoothing / 100 : 0;

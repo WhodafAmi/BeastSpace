@@ -117,10 +117,14 @@ public enum GrabAction { Move, Tilt, Distance }
 /// <summary>Экран, взятый взглядом: движение головы переносит его, наклоняет или отодвигает.</summary>
 public sealed class ScreenGrab(ScreenConfig screen, double yaw, double pitch)
 {
-    private readonly ScreenConfig _start = screen.Clone();
+    private readonly ScreenConfig _start = screen.Clone(), _origin = screen.Clone();
     private double _yaw = yaw, _pitch = pitch;
     public ScreenConfig Screen { get; } = screen;
     public GrabAction Action { get; private set; }
+
+    /// <summary>Возвращает экран туда, где его взяли.</summary>
+    public void Cancel() =>
+        (Screen.Yaw, Screen.Pitch, Screen.TiltX, Screen.TiltY, Screen.Distance, Screen.DiagonalInches) = (_origin.Yaw, _origin.Pitch, _origin.TiltX, _origin.TiltY, _origin.Distance, _origin.DiagonalInches);
 
     public void Next(double yaw, double pitch)
     {

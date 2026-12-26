@@ -134,6 +134,67 @@ public sealed class Session : IDisposable, IBridgeOwner
     /// <summary>Передаёт рендеру новые положения и параметры изображения. Дёшево, можно вызывать на каждое движение ползунка.</summary>
     public void UpdateScene() => Engine?.SetScene(BuildScene(Engine.Target, _displays));
 
+    /// <summary>Новый центр там, куда человек смотрит. Из потока интерфейса.</summary>
+    public void Recenter()
+    {
+        Gaze.LetGo();
+        Engine?.Recenter();
+    }
+
+    /// <summary>Все экраны снова в пространстве, ровными рядами, первый — прямо перед глазами. Возвращает прежнюю расстановку для отмены.</summary>
+    public (List<ScreenConfig> Screens, FollowMode Follow) RestorePlaces()
+    {
+        Gaze.LetGo();
+        var ws = Workspace;
+        var before = (ws.Screens.Select(s => s.Clone()).ToList(), ws.Follow);
+        ws.Follow = FollowMode.Anchored;
+        SpaceLayout.Restore(ws.Screens, ws.Surface, ws.FovDiagonal);
+        UpdateScene();
+        RequestArrange();
+        Engine?.Recenter();
+        Log.Info("Экраны возвращены на места.");
+        return before;
+    }
+
+    private readonly Lock _wearGate = new();
+    private WearWatch _worn = new();
+    private long _checkedAt;
+    private int _checking;
+
+    /// <summary>Раз в пять секунд во время вывода: встроенный 3DoF очков выключен, а центр взят на голове, а не на столе.</summary>
+    private void WatchGlasses()
+    {
+        if (Engine?.Target is null || Glasses is not { } g || Stopwatch.GetElapsedTime(_checkedAt).TotalSeconds < 5 || Interlocked.Exchange(ref _checking, 1) == 1) return;
+        _checkedAt = Stopwatch.GetTimestamp();
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await g.HoldDofOffAsync();
+                int worn = await g.GetAsync(VitureProtocol.GetWear);
+                if (worn >= 0) OnWorn(worn == 1);
+            }
+            catch (Exception e) when (e is not OutOfMemoryException) { Log.Error("Проверка очков", e); }
+            finally { Volatile.Write(ref _checking, 0); }
+        });
+    }
+
+    private void OnWorn(bool worn)
+    {
+        lock (_wearGate) if (!_worn.Update(worn, Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency)) return;
+        Log.Info("Очки надели, беру новый центр.");
+        // Сразу после надевания голова и очки ещё движутся.
+        _ = Task.Delay(1200).ContinueWith(_ => System.Windows.Application.Current?.Dispatcher.BeginInvoke(() => { if (Engine is { Pattern: null }) Recenter(); }), TaskScheduler.Default);
+    }
+
+    /// <summary>Строка для разбора жалоб: где стоят экраны и что с ними делают настройки.</summary>
+    private void LogPlaces()
+    {
+        var ws = Workspace;
+        var a = Glasses?.Adjustment ?? SensorAdjustment.None;
+        Log.Info($"Экраны: {string.Join("; ", ws.Screens.Where(s => s.Enabled).Select((s, i) => $"{i + 1} {s.Source} {s.Yaw:F0}/{s.Pitch:F0}{(s.Roll != 0 || s.TiltX != 0 || s.TiltY != 0 ? $" наклон {s.Roll:F0}/{s.TiltX:F0}/{s.TiltY:F0}" : "")}{(s.HeadLocked ? " ПЕРЕД ГЛАЗАМИ" : "")}"))}. Слежение {ws.Follow}, поправки ×{a.YawScale:F4} {a.RollDeg:F1}°.");
+    }
+
     /// <summary>Экраны переставили: через секунду покоя рабочий стол Windows повторит новую расстановку.</summary>
     public void RequestArrange() => _arrangeAt = DateTime.UtcNow.AddSeconds(1);
 
@@ -162,6 +223,8 @@ public sealed class Session : IDisposable, IBridgeOwner
     public async Task TickAsync()
     {
         WatchDrift();
+        WatchGlasses();
+        if (Glasses is HidGlasses hid) _ = hid.ReviveImuAsync();
         if (!await _gate.WaitAsync(0)) return;
         try
         {
@@ -176,7 +239,7 @@ public sealed class Session : IDisposable, IBridgeOwner
                     var opened = Glasses;
                     opened.Disconnected += () => { if (ReferenceEquals(Glasses, opened)) { Glasses = null; opened.Dispose(); } Changed?.Invoke(); };
                     if (opened is HidGlasses own) own.Adjusted += () => { Config.Glasses.Adjustment = own.Adjustment!.Value; SettingsChanged?.Invoke(); };
-                    opened.Reported += (id, value) => GlassesReported?.Invoke(id, value);
+                    opened.Reported += OnReported;
                     await opened.StartImuAsync(Config.Glasses.ImuRateCode);
                     Network?.Announce();
                     Changed?.Invoke();
@@ -222,6 +285,12 @@ public sealed class Session : IDisposable, IBridgeOwner
         }
         catch (Exception e) when (e is not OutOfMemoryException) { Log.Error("Проверка состояния", e); }
         finally { _gate.Release(); }
+    }
+
+    private void OnReported(ushort id, int value)
+    {
+        if (id == VitureProtocol.ReportWear && Engine?.Target is not null) OnWorn(value == 1);
+        GlassesReported?.Invoke(id, value);
     }
 
     private DateTime _rateAt;
@@ -341,7 +410,7 @@ public sealed class Session : IDisposable, IBridgeOwner
         if (g is not null)
         {
             g.Disconnected += () => { if (ReferenceEquals(Glasses, g)) Glasses = null; Changed?.Invoke(); };
-            g.Reported += (id, value) => GlassesReported?.Invoke(id, value);
+            g.Reported += OnReported;
             if (!g.ImuRunning) await g.StartImuAsync(Config.Glasses.ImuRateCode);
         }
         Changed?.Invoke();
@@ -868,6 +937,8 @@ public sealed class Session : IDisposable, IBridgeOwner
         engine.GazeMoved = Gaze.OnGaze;
         Engine = engine;
         _missing = 0;
+        lock (_wearGate) _worn = new();
+        LogPlaces();
         Gaze.Start();
         SetThreadExecutionState(0x80000003);
         RefreshAudio();

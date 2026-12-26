@@ -190,6 +190,40 @@ public static class SpaceLayout
         }
     }
 
+    /// <summary>
+    /// «Вернуть экраны на места»: каждый экран снова стоит в пространстве, ровно и чётко, рядами по три; первый — прямо перед глазами,
+    /// настоящие экраны компьютера — снизу. Прежние места не учитываются: они могли сбиться.
+    /// </summary>
+    public static void Restore(IReadOnlyList<ScreenConfig> all, SpaceSurface surface, double fovDiagonal)
+    {
+        var screens = all.Where(s => s.Enabled).ToList();
+        foreach (var s in screens)
+        {
+            (s.HeadLocked, s.Yaw, s.Pitch, s.Roll, s.TiltX, s.TiltY, s.Distance) = (false, 0, 0, 0, 0, 0, 2);
+            s.SetPixelPerfect(fovDiagonal);
+        }
+        var host = screens.Where(s => s.Source == ScreenSource.Physical).ToList();
+        var own = screens.Except(host).ToList();
+        var rows = new List<IReadOnlyList<ScreenConfig>>();
+        for (int i = 0; i < own.Count;)
+        {
+            var row = new List<ScreenConfig>();
+            double width = 0;
+            for (; i < own.Count && row.Count < 3; i++)
+            {
+                double w = BoxOf(own[i], surface).HalfU * 2;
+                if (row.Count > 0 && width + w > 200) break;
+                width += w;
+                row.Add(own[i]);
+            }
+            // Первый экран ряда — в середине, как в готовой раскладке «Три в ряд».
+            if (row.Count == 3) (row[0], row[1]) = (row[1], row[0]);
+            rows.Insert(0, row);
+        }
+        Stack(rows, rows.Count - 1, surface);
+        Layouts.AddHost(own, host, surface, fovDiagonal);
+    }
+
     /// <summary>«Расставить ровно»: сохраняет порядок экранов, но собирает их в прямые ряды без щелей и пересечений.</summary>
     public static void Tidy(IEnumerable<ScreenConfig> all, SpaceSurface surface)
     {

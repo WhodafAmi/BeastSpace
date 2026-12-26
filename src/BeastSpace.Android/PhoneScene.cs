@@ -26,6 +26,7 @@ public sealed class PhoneScene : IGlassesScene, IDisposable
     private readonly GlassesOutput _output;
     private readonly Callback _callback;
     private readonly ViewController _view = new();
+    private readonly PoseKeeper _keeper = new();
     private readonly float[] _place = new float[16];
     private GlProgram? _panel, _sky;
     private bool _noSky;
@@ -106,8 +107,8 @@ public sealed class PhoneScene : IGlassesScene, IDisposable
         long now = Stopwatch.GetTimestamp();
         float dt = Math.Clamp((float)Stopwatch.GetElapsedTime(_last, now).TotalSeconds, 0.0005f, 0.1f);
         _last = now;
-        var pose = _glasses()?.Pose ?? default;
-        var raw = pose.Valid ? HeadFusion.Predict(pose.Orientation, pose.AngularVelocity, HeadFusion.Lead(pose.AngularVelocity.Length(), Math.Clamp((float)Stopwatch.GetElapsedTime(pose.Ticks, now).TotalSeconds + (float)c.PredictionMs / 1000, 0, 0.08f))) : Quaternion.Identity;
+        var pose = _keeper.Take(_glasses()?.Pose ?? default, _view, true);
+        var raw = pose.Valid ? HeadFusion.Predict(pose.Orientation, pose.AngularVelocity, HeadFusion.Lead(pose.AngularVelocity.Length(), Math.Clamp((float)Stopwatch.GetElapsedTime(pose.Ticks, now).TotalSeconds + (float)c.PredictionMs / 1000, 0, 0.08f))) : pose.Orientation;
         _view.Mode = c.Follow;
         if (Interlocked.Exchange(ref _recenter, 0) == 1) _view.Recenter(raw, true);
         var head = _view.Update(raw, pose.AngularVelocity.Length(), dt);

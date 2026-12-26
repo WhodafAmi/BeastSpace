@@ -27,6 +27,13 @@ public sealed class GazeControl(Session session)
     public Action? Confirm { get; set { field = value; if (value is not null) SetMode(GazeMode.Off, quiet: true); } }
 
     public GazeMode Mode { get; private set; }
+    /// <summary>
+    /// Сколько секунд без нажатий экран может ходить за головой и сколько длится сам режим расстановки. Кнопки в нём те же, что меняют
+    /// яркость, поэтому экран легко взять нечаянно: дальше он оставался бы перед глазами при любом виде слежения.
+    /// </summary>
+    internal double HoldSeconds { get; set; } = 20;
+    internal double IdleSeconds { get; set; } = 60;
+    private double _usedAt, _toldAt;
     /// <summary>Экран взят: положение надо обновлять часто.</summary>
     public bool Grabbing => _grab is not null;
     /// <summary>Подсказка для показа в очках. Вызывается из потока интерфейса.</summary>
@@ -43,12 +50,21 @@ public sealed class GazeControl(Session session)
     public void Start() { lock (_gate) { _buttons.Clear(); _buttons.SetRest(VitureProtocol.ReportDof, 0); } }
 
     /// <summary>Отпускает всё зажатое и возвращает очкам прежние настройки.</summary>
-    public void Stop() { Release(); SetMode(GazeMode.Off, quiet: true); }
+    public void Stop() { Release(); SetMode(GazeMode.Off, quiet: true); _ui.Post(_ => Drop(), null); }
+
+    /// <summary>Ставит взятый экран на место: дальше сменится точка отсчёта, и он прыгнул бы. Из потока интерфейса.</summary>
+    public void LetGo() => Drop();
 
     /// <summary>Сообщение очков, из любого потока.</summary>
     public void OnReport(ushort id, int value)
     {
-        if (!Config.Buttons && Confirm is null || !session.Active || session.Engine is null) return;
+        if (!session.Active || session.Engine is null) return;
+        if (!Config.Buttons && Confirm is null)
+        {
+            // Кнопки не наши, но встроенное слежение поверх нашего двигало бы экраны дважды.
+            if (id == VitureProtocol.ReportDof && value != 0) _ = session.Glasses?.SetAsync(VitureProtocol.SetDof, 0);
+            return;
+        }
         ButtonPress? press;
         lock (_gate)
         {
@@ -60,10 +76,11 @@ public sealed class GazeControl(Session session)
         if (p.RestoreId != 0) _ = session.Glasses?.SetAsync(p.RestoreId, p.RestorePayload);
         if (Confirm is { } confirm) { if (p.Button == GlassesButton.Mode) confirm(); return; }
         Log.Info($"Кнопка очков: {p.Button}, режим {Mode}.");
+        _usedAt = Now;
         switch (p.Button)
         {
             case GlassesButton.Mode: SetMode((GazeMode)(((int)Mode + 1) % 3)); break;
-            case GlassesButton.Recenter: session.Engine?.Recenter(); break;
+            case GlassesButton.Recenter: _ui.Post(_ => session.Recenter(), null); break;
             case GlassesButton.LeftPlus when Mode == GazeMode.Cursor: Click(Config.SwapClicks); break;
             case GlassesButton.LeftMinus when Mode == GazeMode.Cursor: Click(!Config.SwapClicks); break;
             case GlassesButton.RightPlus when Mode == GazeMode.Cursor: ToggleHold(); break;
@@ -84,6 +101,7 @@ public sealed class GazeControl(Session session)
         Release();
         _ui.Post(_ => Drop(), null);
         Mode = mode;
+        _usedAt = Now;
         lock (_gate) { _cursor.Reset(); (_placed, _manual) = (null, null); }
         if (session.Engine is { } e) e.Highlight = mode == GazeMode.Move ? ScreenHighlight.Gaze : ScreenHighlight.None;
         if (session.Glasses is { } g)
@@ -215,22 +233,33 @@ public sealed class GazeControl(Session session)
 
     public void ToggleGrab() => _ui.Post(_ =>
     {
+        _usedAt = Now;
         if (_grab is { } done)
         {
             Drop();
             Say($"{done.Screen.Name}: на месте");
             return;
         }
+        // Режим могли сменить, пока нажатие шло сюда: такой экран некому было бы отпустить.
+        if (Mode != GazeMode.Move) return;
         if (_gaze is not { ScreenId: { } id } g || session.Workspace.Screens.FirstOrDefault(s => s.Id == id) is not { } screen) { Say("Посмотрите на экран"); return; }
+        if (screen.HeadLocked)
+        {
+            // Закреплённый перед глазами встаёт в пространство там, где его сейчас видно.
+            double max = SpaceLayout.MaxPitch(session.Workspace.Surface);
+            (screen.HeadLocked, screen.Yaw, screen.Pitch) = (false, Math.Round(Math.IEEERemainder(screen.Yaw + g.YawDeg, 360), 2), Math.Round(Math.Clamp(screen.Pitch + g.PitchDeg, -max, max), 2));
+        }
         _grab = new ScreenGrab(screen, g.YawDeg, g.PitchDeg);
+        Log.Info("Экран взят взглядом.");
         if (session.Engine is { } e) e.Highlight = new(screen.Id, true);
-        Say($"{screen.Name}: взят, ведите головой");
+        Tell();
     }, null);
 
     private void Drop()
     {
         if (_grab is not { } grab) return;
         _grab = null;
+        Log.Info("Экран поставлен.");
         SpaceLayout.Resolve(grab.Screen, session.Workspace.Screens, session.Workspace.Surface);
         session.UpdateScene();
         if (session.Engine is { } e) e.Highlight = Mode == GazeMode.Move ? ScreenHighlight.Gaze : ScreenHighlight.None;
@@ -239,10 +268,11 @@ public sealed class GazeControl(Session session)
 
     public void NextAction() => _ui.Post(_ =>
     {
+        _usedAt = Now;
         if (_grab is { } g && _gaze is { } gaze)
         {
             g.Next(gaze.YawDeg, gaze.PitchDeg);
-            Say(g.Action switch { GrabAction.Tilt => "Голова наклоняет экран", GrabAction.Distance => "Вверх — дальше, вниз — ближе", _ => "Голова двигает экран" });
+            Tell();
         }
         else if (Under() is { } s)
         {
@@ -254,6 +284,7 @@ public sealed class GazeControl(Session session)
 
     private void Resize(double factor) => _ui.Post(_ =>
     {
+        _usedAt = Now;
         if ((_grab?.Screen ?? Under()) is not { } s) return;
         s.DiagonalInches = Math.Round(Math.Clamp(s.DiagonalInches * factor, 5, 600), 1);
         if (_grab is null) Finish(s, $"{s.DiagonalInches:F0}″"); else session.UpdateScene();
@@ -272,9 +303,33 @@ public sealed class GazeControl(Session session)
     /// <summary>Из потока интерфейса, примерно 60 раз в секунду, пока экран взят.</summary>
     public void TickGrab()
     {
+        if (Mode != GazeMode.Move && _grab is null) return;
+        double idle = Now - _usedAt;
+        if (_grab is { } gone && !session.Workspace.Screens.Contains(gone.Screen)) _grab = null;
+        if (_grab is { } forgotten && idle > HoldSeconds)
+        {
+            _grab = null;
+            forgotten.Cancel();
+            session.UpdateScene();
+            SetMode(GazeMode.Off, quiet: true);
+            Log.Info("Взятый экран никто не поставил, возвращаю его на прежнее место.");
+            Placed?.Invoke(forgotten.Screen);
+            Say($"{forgotten.Screen.Name}: вернулся на прежнее место\nРасстановка выключена, кнопки снова обычные");
+            return;
+        }
+        if (_grab is null && idle > IdleSeconds) { SetMode(GazeMode.Off); return; }
         if (_grab is not { } grab || _gaze is not { } g) return;
+        // Подсказка не гаснет, пока экран в руке: иначе непонятно, почему он ходит за головой.
+        if (Now - _toldAt > 3) Tell();
         grab.Update(g.YawDeg, g.PitchDeg, session.Workspace.Surface);
         session.UpdateScene();
+    }
+
+    private void Tell()
+    {
+        if (_grab is not { } g) return;
+        _toldAt = Now;
+        Say($"{g.Screen.Name} у вас в руке: {g.Action switch { GrabAction.Tilt => "голова его наклоняет", GrabAction.Distance => "вверх — дальше, вниз — ближе", _ => "голова его двигает" }}\nL+ поставить · L− {g.Action switch { GrabAction.Move => "наклон", GrabAction.Tilt => "расстояние", _ => "место" }} · R1 выйти");
     }
 
     private void Say(string text) { if (Config.Hints) _ui.Post(_ => Hint?.Invoke(text), null); }

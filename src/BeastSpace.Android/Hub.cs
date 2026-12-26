@@ -179,6 +179,9 @@ public sealed class Hub : IBridgeOwner
             try
             {
                 if (_glasses is null) await OpenGlassesAsync();
+                if (_glasses is HidGlasses own) await own.ReviveImuAsync();
+                // Пока очками пользуется компьютер, за встроенным 3DoF следит он.
+                if (Scene is not null && _glasses is { } mine && seconds % 5 == 0) await mine.HoldDofOffAsync();
                 // Раз в пять минут: по этим строкам видно, отчего уходят экраны.
                 if (seconds++ % 300 == 60 && _glasses is HidGlasses g)
                 {
@@ -204,6 +207,7 @@ public sealed class Hub : IBridgeOwner
         }
         if (UsbGlasses.TryOpen(_usb, device, Config.Glasses.Calibration, Config.Glasses.Adjustment) is not { } g) { await Task.Delay(3000); return; }
         g.Disconnected += () => Drop(g);
+        g.Reported += (id, value) => OnReport(g, id, value);
         g.Adjusted += () => { Config.Glasses.Adjustment = g.Adjustment!.Value; Save(); Notify(); };
         _glasses = g;
         await g.StartImuAsync(Config.Glasses.ImuRateCode);
@@ -212,6 +216,15 @@ public sealed class Hub : IBridgeOwner
         Network.Announce();
         Notify();
     }
+
+    /// <summary>Кнопка R1 на очках: коротко — встроенный 3DoF, он мешал бы нашему; долго — центр.</summary>
+    private void OnReport(GlassesLink g, ushort id, int value)
+    {
+        if (id == VitureProtocol.ReportDof && value != 0) _ = g.SetAsync(VitureProtocol.SetDof, 0);
+        else if (id == VitureProtocol.ReportRecenter) Scene?.Recenter();
+        else if (id == VitureProtocol.ReportWear && _worn.Update(value == 1, System.Environment.TickCount64 / 1000.0)) Scene?.Recenter();
+    }
+    private readonly WearWatch _worn = new();
 
     private void Drop(GlassesLink g)
     {

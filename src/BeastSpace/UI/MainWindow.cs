@@ -63,7 +63,7 @@ public sealed class MainWindow : Window
         _update.Visibility = Visibility.Collapsed;
         _take = Ui.Button("", () => { if (_offered is { } d) ConnectTo(d); }, true);
         _take.Visibility = Visibility.Collapsed;
-        var buttons = Ui.Wrap(_take, _start, _preview, _stop, Ui.Button("Центр", () => _session.Engine?.Recenter()), Ui.Button("Отправить логи", SendLogs), _apply, _update);
+        var buttons = Ui.Wrap(_take, _start, _preview, _stop, Ui.Button("Центр", _session.Recenter), Ui.Button("Отправить логи", SendLogs), _apply, _update);
         var info = new StackPanel { Margin = new Thickness(0, 6, 0, 0) };
         info.Children.Add(_status);
         info.Children.Add(_stats);
@@ -178,6 +178,14 @@ public sealed class MainWindow : Window
             for (int i = 0; i < 40 && _session.Config.Glasses.VideoMode != 0x33; i++) await Task.Delay(100);
             await File.AppendAllTextAsync(Path.Combine(folder, "calibration.txt"), $"\nПосле мастера: 0x{_session.Config.Glasses.VideoMode:X2}, должно быть 0x33");
             await Task.Delay(300);
+            // Возврат в 2D закрыл прежний вывод.
+            using var again = new RenderEngine(engine.Target, new Scene(Ws, [], false), () => glasses.Pose);
+            _session.Attach(glasses, again);
+            await File.WriteAllTextAsync(Path.Combine(folder, "places.txt"), await CheckPlacesAsync());
+            _nav.SelectedIndex = 0;
+            ShowPage();
+            await Task.Delay(300);
+            Shot(this, "places.png");
         }
         _session.Dispose();
 
@@ -197,6 +205,63 @@ public sealed class MainWindow : Window
             using var file = File.Create(Path.Combine(folder, name));
             encoder.Save(file);
         }
+    }
+
+    /// <summary>Экран не должен оставаться «в руке»: ни после остановки, ни после центра, ни если о нём забыли. Нажатия поддельные, настройки не сохраняются.</summary>
+    private async Task<string> CheckPlacesAsync()
+    {
+        var t = new System.Text.StringBuilder();
+        void Check(bool good, string text) => t.AppendLine($"{(good ? "верно " : "ОШИБКА")} {text}");
+        var gaze = _session.Gaze;
+        Ws.Follow = FollowMode.Anchored;
+        var s = new ScreenConfig { Name = "Проверочный", Source = ScreenSource.Window, Yaw = 150, Pitch = 3 };
+        Ws.Screens.Add(s);
+        async Task Look(double yaw, double pitch) { gaze.OnGaze(new GazePoint(s.Id, default, null, yaw, pitch)); await Task.Delay(200); }
+        async Task Take() { await Look(150, 3); gaze.Toggle(GazeMode.Move); gaze.ToggleGrab(); await Look(150, 3); }
+
+        await Take();
+        await Look(120, 10);
+        Check(gaze.Grabbing && s.Yaw == 120, $"взятый экран идёт за головой: {s.Yaw}");
+        _session.Recenter();
+        await Look(0, 0);
+        Check(!gaze.Grabbing && Math.Abs(s.Yaw) > 90, $"центр отпускает экран, и он не прыгает: {s.Yaw}");
+        gaze.Stop();
+
+        (s.Yaw, s.Pitch) = (150, 3);
+        await Take();
+        gaze.Stop();
+        await Look(20, 0);
+        Check(!gaze.Grabbing && s.Yaw > 90 && gaze.Mode == GazeMode.Off, $"остановка отпускает экран: {s.Yaw}");
+        gaze.ToggleGrab();
+        await Look(30, 0);
+        Check(!gaze.Grabbing, "вне режима расстановки экран не берётся");
+
+        (s.Yaw, s.Pitch) = (150, 3);
+        double hold = gaze.HoldSeconds;
+        gaze.HoldSeconds = 1;
+        await Take();
+        gaze.NextAction();
+        await Task.Delay(100);
+        await Look(100, -10);
+        Check(s.TiltY != 0, $"в действии «наклон» экран крутится: {s.TiltY}");
+        await Task.Delay(1500);
+        gaze.HoldSeconds = hold;
+        Check(!gaze.Grabbing && gaze.Mode == GazeMode.Off && (s.Yaw, s.Pitch, s.TiltX, s.TiltY) == (150, 3, 0, 0), $"забытый экран вернулся сам: {s.Yaw}/{s.Pitch}, наклон {s.TiltX}/{s.TiltY}");
+
+        (s.HeadLocked, s.TiltY, Ws.Follow) = (true, 40, FollowMode.SmoothFollow);
+        Check(WhyNotInPlace() is not null, "окно объясняет, почему экраны ходят за головой");
+        _placesBefore = (Ws, _session.RestorePlaces());
+        Check(Ws.Follow == FollowMode.Anchored && Ws.Screens.All(x => !x.Enabled || x is { HeadLocked: false, TiltX: 0, TiltY: 0, Roll: 0 }) && WhyNotInPlace() is null, "все экраны снова на местах");
+        UndoPlaces();
+        Check(s.HeadLocked && s.TiltY == 40 && Ws.Follow == FollowMode.SmoothFollow, "отмена вернула прежнюю расстановку");
+        _placesBefore = (Ws, _session.RestorePlaces());
+        Ws.Screens.Remove(s);
+
+        await _session.Glasses!.SetAsync(VitureProtocol.SetDof, 1);
+        await _session.TickAsync();
+        for (int i = 0; i < 20 && await _session.Glasses.GetAsync(VitureProtocol.GetDof) != 0; i++) await Task.Delay(100);
+        Check(await _session.Glasses.GetAsync(VitureProtocol.GetDof) == 0, "встроенный 3DoF очков выключается сам");
+        return t.ToString();
     }
 
     /// <summary>Тихая проверка раз в шесть часов: без сети программа работает как обычно.</summary>
@@ -323,9 +388,9 @@ public sealed class MainWindow : Window
         {
             switch (action)
             {
-                case HotkeyAction.Recenter: _session.Engine?.Recenter(); break;
+                case HotkeyAction.Recenter: _session.Recenter(); break;
                 case HotkeyAction.ToggleOutput: if (_session.Engine is { } e) e.Hidden = !e.Hidden; break;
-                case HotkeyAction.CycleFollow: Ws.Follow = (FollowMode)(((int)Ws.Follow + 1) % 3); SceneChanged(); if (_nav.SelectedIndex == 2) ShowPage(); break;
+                case HotkeyAction.CycleFollow: _session.Gaze.LetGo(); Ws.Follow = (FollowMode)(((int)Ws.Follow + 1) % 3); SceneChanged(); if (_nav.SelectedIndex == 2) ShowPage(); break;
                 case HotkeyAction.CursorToGaze: _session.CursorToGaze(); break;
                 case HotkeyAction.FocusScreenHere: if (_session.BringCursorScreenHere() is not null) { _saveNeeded = true; if (_nav.SelectedIndex == 0) ShowPage(); } break;
                 case HotkeyAction.GazeCursor: _session.Gaze.Toggle(GazeMode.Cursor); break;
@@ -404,11 +469,14 @@ public sealed class MainWindow : Window
             Ui.Row("Чёткость текста", Ui.Combo([(0d, $"Авто — по видеокарте и расстоянию{(_session is { Active: true } && Ws.Density == 0 ? $" (не выше ×{_session.Density:0.#})" : "")}"), (1d, "Обычная ×1 — для слабой видеокарты"), (1.5, "Высокая, до ×1,5"), (2d, "Максимальная, до ×2 — без лесенки на буквах")], Ws.Density, SetDensity)),
             Ui.Check("Показывать и настоящие экраны этого компьютера", config.ShowHostScreens, ShowHost)));
         page.Children.Add(_map);
-        page.Children.Add(Ui.Wrap(
+        if (WhyNotInPlace() is { } why) page.Children.Add(Ui.Label(why, 13, color: Ui.Warn));
+        page.Children.Add(Ui.Wrap([
+            Ui.Button("Вернуть экраны на места", () => { _placesBefore = (Ws, _session.RestorePlaces()); SceneChanged(); ShowPage(); }),
             Ui.Button("Расставить ровно", () => { SpaceLayout.Tidy(Ws.Screens, Ws.Surface); SceneMoved(); ShowPage(); }, true),
             Ui.Button("Сделать все чёткими", MakeSharp),
             Ui.Button("Крупнее буквы, экраны на месте", EnlargeText),
-            Ui.Label("Перетаскивайте экраны мышью: они прилипают краями. Alt — ставить свободно.", 12, color: Ui.Muted)));
+            .. _placesBefore is { } b && b.Space == Ws ? new UIElement[] { Ui.Button("Вернуть, как было", UndoPlaces) } : [],
+            Ui.Label("Перетаскивайте экраны мышью: они прилипают краями. Alt — ставить свободно.", 12, color: Ui.Muted)]));
         page.Children.Add(Ui.Wrap(
             Ui.Button("+ Монитор", () => AddScreen(new ScreenConfig { Source = ScreenSource.Virtual })),
             Ui.Button("+ Физический экран", () => AddScreen(new ScreenConfig { Source = ScreenSource.Physical, Name = "Экран ПК", SourceName = UnusedHost() })),
@@ -417,6 +485,29 @@ public sealed class MainWindow : Window
             Ui.Button("Удалить экран", () => { if (_selected is { } s) { Ws.Screens.Remove(s); _selected = null; ModesChanged(); _session.UpdateScene(); _session.RequestArrange(); ShowPage(); } })));
         if (_selected is { } screen) page.Children.Add(ScreenEditor(screen));
         return page;
+    }
+
+    private (Workspace Space, (List<ScreenConfig> Screens, FollowMode Follow) Was)? _placesBefore;
+
+    private void UndoPlaces()
+    {
+        if (_placesBefore is not { } b || b.Space != Ws) return;
+        _placesBefore = null;
+        // Экраны, удалённые после, не возвращаются, а добавленные остаются.
+        foreach (var was in b.Was.Screens)
+            if (Ws.Screens.FirstOrDefault(s => s.Id == was.Id) is { } s)
+                (s.Yaw, s.Pitch, s.Roll, s.TiltX, s.TiltY, s.Distance, s.DiagonalInches, s.HeadLocked) = (was.Yaw, was.Pitch, was.Roll, was.TiltX, was.TiltY, was.Distance, was.DiagonalInches, was.HeadLocked);
+        Ws.Follow = b.Was.Follow;
+        SceneMoved();
+        ShowPage();
+    }
+
+    /// <summary>Почему экран ходит за головой: обычно это настройка, о которой забыли.</summary>
+    private string? WhyNotInPlace()
+    {
+        var locked = Ws.Screens.Where(s => s is { Enabled: true, HeadLocked: true }).Select(s => s.Name).ToList();
+        if (Ws.Follow != FollowMode.Anchored) return "Экраны следуют за головой: так выбрано на странице «Слежение» или клавишей. «Вернуть экраны на места» закрепит их.";
+        return locked.Count > 0 ? $"Всегда перед глазами: {string.Join(", ", locked)}. «Вернуть экраны на места» поставит {(locked.Count == 1 ? "его" : "их")} в пространство." : null;
     }
 
     private UIElement ScreenEditor(ScreenConfig s)
@@ -815,7 +906,7 @@ public sealed class MainWindow : Window
         var page = new StackPanel();
         page.Children.Add(CalibrationSection());
         page.Children.Add(Ui.Section("Поведение экранов",
-            Ui.Row("Режим", Ui.Combo([(FollowMode.Anchored, "Закреплены в пространстве (3DoF)"), (FollowMode.SmoothFollow, "Плавно следуют за взглядом"), (FollowMode.HeadLocked, "Жёстко перед глазами")], w.Follow, v => { w.Follow = v; SceneChanged(); })),
+            Ui.Row("Режим", Ui.Combo([(FollowMode.Anchored, "Закреплены в пространстве (3DoF)"), (FollowMode.SmoothFollow, "Плавно следуют за взглядом"), (FollowMode.HeadLocked, "Жёстко перед глазами")], w.Follow, v => { _session.Gaze.LetGo(); w.Follow = v; SceneChanged(); })),
             Row("Начинать следовать после", 2, 60, 1, w.FollowThreshold, "°", v => w.FollowThreshold = v),
             Row("Скорость следования", 0.5, 12, 0.1, w.FollowSpeed, "", v => w.FollowSpeed = v),
             Ui.Check("Центрировать и по высоте", w.RecenterPitch, v => { w.RecenterPitch = v; SceneChanged(); }),
@@ -944,7 +1035,8 @@ public sealed class MainWindow : Window
         page.Children.Add(Ui.Section("Расстановка экранов взглядом",
             Text("L+ — взять экран, на который смотрите, и поставить его. Экраны не заезжают друг на друга и прилипают краями."),
             Text("L−, пока экран взят, — что меняет голова: место, наклон, расстояние. Без взятого экрана — выровнять его и сделать чётким."),
-            Text("R+ и R− — крупнее и мельче.")));
+            Text("R+ и R− — крупнее и мельче."),
+            Text("Если взятый экран 20 секунд не ставят, он возвращается на прежнее место, а кнопки снова становятся обычными.")));
         page.Children.Add(Ui.Section("Без кнопок очков",
             Text("То же самое делают горячие клавиши, их можно сменить на странице «Клавиши»."),
             Ui.Check("Показывать подсказки в очках", c.Hints, v => { c.Hints = v; _saveNeeded = true; }),

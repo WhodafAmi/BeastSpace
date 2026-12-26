@@ -187,10 +187,10 @@ public sealed class CalibrationWindow : Window, ICalibrationStage
     {
         var w = _session.Workspace;
         ((ICalibrationStage)this).Show(PatternKind.Anchor);
-        _session.Engine!.Recenter();
+        _session.Recenter();
         Say("Задержка", "Встаньте напротив вертикального края, подвигайтесь, чтобы зелёная линия легла на него (клавиша «Центр» ставит её прямо перед вами). Качайте головой влево-вправо примерно раз в секунду и следите за линией. Отстаёт от края вслед за головой — прибавьте упреждение, забегает вперёд — убавьте. Когда линия стоит на краю, подтвердите.");
         void Apply(Action<Workspace> set) { foreach (var space in _session.Config.Workspaces) set(space); _session.UpdateScene(); }
-        _extra.Children.Add(Ui.Wrap(Ui.Button("Центр", () => _session.Engine?.Recenter())));
+        _extra.Children.Add(Ui.Wrap(Ui.Button("Центр", _session.Recenter)));
         _extra.Children.Add(new NumberRow("Расстояние до края", 0.5, 10, 0.1, _distance, "м", v => { _distance = v; ((ICalibrationStage)this).Show(PatternKind.Anchor); }));
         _extra.Children.Add(new NumberRow("Упреждение движения", 0, 60, 1, w.PredictionMs, "мс", v => Apply(s => s.PredictionMs = v)));
         _extra.Children.Add(new NumberRow("Сглаживание дрожания", 0, 100, 1, w.Smoothing, "%", v => Apply(s => s.Smoothing = v)));

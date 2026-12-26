@@ -13,6 +13,7 @@ public readonly record struct HeadPose(Quaternion Orientation, Vector3 AngularVe
 /// <summary>Очки, с которыми можно работать независимо от того, к какому компьютеру они подключены.</summary>
 public abstract class GlassesLink : IDisposable
 {
+    private int _dofWarnings;
     public abstract int ProductId { get; }
     public abstract double ImuRate { get; }
     public abstract bool ImuRunning { get; }
@@ -46,6 +47,19 @@ public abstract class GlassesLink : IDisposable
         return true;
     }
 
+    /// <summary>
+    /// Выключает встроенное слежение, если его включили кнопкой или сами очки: вместе с нашим оно двигало бы картинку дважды,
+    /// и экраны ехали бы и крутились вслед за головой.
+    /// </summary>
+    public async Task<bool> HoldDofOffAsync()
+    {
+        if (await GetAsync(VitureProtocol.GetDof) <= 0) return false;
+        await SetAsync(VitureProtocol.SetDof, 0);
+        // Если очки не слушаются, журнал не должен заполниться одной строкой.
+        if (_dofWarnings++ < 10) Log.Warn("Встроенный 3DoF очков был включён, выключаю: картинку держит программа.");
+        return true;
+    }
+
     public async Task<GlassesState> ReadStateAsync()
     {
         var fw = await RequestAsync(VitureProtocol.GetFirmware, []);
@@ -75,6 +89,8 @@ public abstract class HidGlasses : GlassesLink
     private long _rateStart, _rateCount;
     private double _imuRate;
     private bool _imuRunning;
+    private long _imuAsked;
+    private int _imuRateCode;
     private float _temperature;
     private Vector3 _magneticMin = new(float.MaxValue), _magneticMax = new(float.MinValue);
     private GyroCalibration _calibration;
@@ -144,6 +160,7 @@ public abstract class HidGlasses : GlassesLink
     /// <summary>Запускает поток IMU, снижая частоту, если прошивка отказала.</summary>
     public override async Task<bool> StartImuAsync(int rateCode)
     {
+        (_imuAsked, _imuRateCode) = (Stopwatch.GetTimestamp(), rateCode);
         for (int code = Math.Clamp(rateCode, 0, VitureProtocol.ImuRates.Length - 1); code >= 0; code--)
         {
             _nominalDt = 1f / VitureProtocol.ImuRates[code];
@@ -155,6 +172,14 @@ public abstract class HidGlasses : GlassesLink
         }
         Log.Error("Очки не запустили поток IMU.");
         return false;
+    }
+
+    /// <summary>Поток датчиков мог оборваться, например при смене видеорежима: без него экраны застыли бы перед глазами.</summary>
+    public async Task ReviveImuAsync()
+    {
+        if (!_imuRunning || _closed || Stopwatch.GetElapsedTime(Math.Max(Pose.Ticks, _imuAsked)).TotalSeconds < 5) return;
+        Log.Warn("Датчики очков замолчали, запускаю заново.");
+        await StartImuAsync(_imuRateCode);
     }
 
     public async Task StopImuAsync()

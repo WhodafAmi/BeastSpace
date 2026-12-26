@@ -159,6 +159,14 @@ public sealed class ViewController
         _following = false;
     }
 
+    /// <summary>Датчик начал отсчёт заново: центр поворачивается вместе с ним, и экраны остаются там, где были.</summary>
+    public void Carry(Quaternion before, Quaternion after)
+    {
+        var (yaw, pitch) = YawPitch(_reference);
+        _reference = Quaternion.CreateFromYawPitchRoll(yaw + YawPitch(after).Yaw - YawPitch(before).Yaw, pitch, 0);
+        _smoother.Reset();
+    }
+
     public Quaternion Update(Quaternion head, float speedRad, float dt)
     {
         if (Mode == FollowMode.HeadLocked) return Quaternion.Identity;
