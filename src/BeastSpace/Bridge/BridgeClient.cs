@@ -85,6 +85,22 @@ public sealed class BridgeClient : IDisposable
     }
 
     internal BridgeConnection Link => _link;
+    private TaskCompletionSource<byte[]>? _trace;
+
+    public async Task<byte[]> CaptureTraceAsync()
+    {
+        var request = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (Interlocked.CompareExchange(ref _trace, request, null) != null) throw new InvalidOperationException("Замер уже идёт.");
+        try
+        {
+            if (!Send(() => _link.Send(BridgeMessage.TraceRequest, []))) throw new IOException("Нет соединения.");
+            var data = await request.Task.WaitAsync(TimeSpan.FromSeconds(20));
+            if (data.Length == 0) throw new IOException("Нет кадров. Проверьте вывод и версию на ноутбуке.");
+            return data;
+        }
+        catch (TimeoutException) { throw new IOException("Нет ответа. Обновите BeastSpace на ноутбуке до 0.9.7 или новее."); }
+        finally { Interlocked.CompareExchange(ref _trace, null, request); }
+    }
 
     public BridgeVideoStream OpenVideo(ID3D11Device device, ID3D11DeviceContext context, int width, int height, int hz) =>
         _stream = new BridgeVideoStream(this, device, context, new BridgeVideo { Width = width, Height = height, Hz = hz }, _bitrate);
@@ -98,6 +114,7 @@ public sealed class BridgeClient : IDisposable
                 using var packet = _link.Receive();
                 switch (packet.Type)
                 {
+                    case BridgeMessage.TraceResult: _trace?.TrySetResult(packet.Data.ToArray()); break;
                     case BridgeMessage.Pose: Glasses?.SetPose(packet.Read<BridgePose>()); break;
                     case BridgeMessage.VideoAck: _stream?.Acknowledge(packet.Read<int>()); break;
                     case BridgeMessage.HidReply when packet.Length >= 5: Glasses?.SetReply(packet.Data); break;
@@ -111,6 +128,7 @@ public sealed class BridgeClient : IDisposable
             if (!Closed) Log.Warn($"Мост: связь с компьютером очков прервана: {e.Message}");
         }
         Closed = true;
+        _trace?.TrySetCanceled();
         _ping.Dispose();
         _link.Dispose();
         Display = null;

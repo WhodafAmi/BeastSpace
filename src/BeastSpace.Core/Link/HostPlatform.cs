@@ -20,6 +20,7 @@ public interface IBridgeViewer : IDisposable
     event Action<Exception>? Failed;
     /// <summary>Забирает пакет себе. Кадр: FrameMeta, затем данные H.264.</summary>
     void Push(BridgePacket packet);
+    Task<byte[]> CaptureTraceAsync() => Task.FromResult(Array.Empty<byte>());
 }
 
 /// <summary>Звук другого компьютера: порции по 10 мс, см. <see cref="AudioMix"/>.</summary>
@@ -62,9 +63,11 @@ public sealed class PoseTracker(Func<GlassesLink?> glasses)
     private Quaternion _pose = Quaternion.Identity;
     public float Smoothing { get; set; } = 0.3f;
 
-    public HeadPose Update()
+    public HeadPose Update() => Update(out _);
+
+    private HeadPose Update(out HeadPose sample)
     {
-        var pose = glasses()?.Pose ?? default;
+        var pose = sample = glasses()?.Pose ?? default;
         lock (_gate)
         {
             if (!pose.Valid) { _smoother.Reset(); _last = 0; return default; }
@@ -78,10 +81,12 @@ public sealed class PoseTracker(Func<GlassesLink?> glasses)
         }
     }
 
-    public bool TryPredict(in FrameMeta meta, out Quaternion pose)
+    public bool TryPredict(in FrameMeta meta, out Quaternion pose) => TryPredict(meta, out pose, out _, out _);
+
+    public bool TryPredict(in FrameMeta meta, out Quaternion pose, out HeadPose sample, out HeadPose smooth)
     {
         Smoothing = meta.Smoothing;
-        var p = Update();
+        var p = smooth = Update(out sample);
         pose = p.Valid ? HeadFusion.Predict(p.Orientation, p.AngularVelocity, HeadFusion.Lead(p.AngularVelocity.Length(), Math.Clamp((float)Stopwatch.GetElapsedTime(p.Ticks).TotalSeconds + meta.PredictionSeconds, 0, 0.08f))) : default;
         return p.Valid;
     }

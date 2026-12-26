@@ -653,9 +653,11 @@ public sealed class MainWindow : Window
         ShowPage();
     }
 
-    private void Calibrate()
+    private void Calibrate() => OpenCalibration(null);
+
+    private void OpenCalibration(CalibrationStep? step)
     {
-        new CalibrationWindow(_session) { Owner = this }.ShowDialog();
+        new CalibrationWindow(_session, step) { Owner = this }.ShowDialog();
         _saveNeeded = true;
         ShowPage();
     }
@@ -858,7 +860,7 @@ public sealed class MainWindow : Window
         page.Children.Add(Ui.Section("Фон", [.. around]));
         page.Children.Add(Ui.Section("Оптика",
             Ui.Row("Режим 3D", Ui.Combo([(StereoMode.Auto, "Авто — по видеорежиму очков"), (StereoMode.Mono, "2D — одна картинка на оба глаза"), (StereoMode.SideBySide, "3D — стереопара рядом")], w.Stereo, v => { w.Stereo = v; SceneChanged(); })),
-            Ui.Wrap(Ui.Button(_session.IsStereoOn ? "Вернуть 2D (120 Гц)" : "Включить 3D в очках (60 Гц)", () => SetStereo(!_session.IsStereoOn)), Ui.Button("Измерить поле зрения и 3D…", Calibrate)),
+            Ui.Wrap(Ui.Button(_session.IsStereoOn ? "Вернуть 2D (120 Гц)" : "Включить 3D в очках (60 Гц)", () => SetStereo(!_session.IsStereoOn)), Ui.Button("Тест IPD и глубины…", () => OpenCalibration(CalibrationStep.Depth)), Ui.Button("Мастер калибровки…", Calibrate)),
             Row("Поле зрения (диагональ)", 30, 100, 0.1, w.FovDiagonal, "°", v => w.FovDiagonal = v),
             Row("Расстояние между зрачками", 50, 80, 0.5, w.IpdMm, "мм", v => w.IpdMm = v),
             Ui.Check("Поменять левый и правый глаз местами (в 3D)", w.SwapEyes, v => { w.SwapEyes = v; SceneChanged(); }),
@@ -1347,6 +1349,18 @@ public sealed class MainWindow : Window
         page.Children.Add(Ui.Section("Диагностика", _report, new Border { Height = 10 }, Ui.Wrap(
             Ui.Button("Скопировать", () => Clipboard.SetText(Diagnostics.Report(_session))),
             Ui.Button("Открыть журнал", () => { if (File.Exists(Log.FilePath)) Process.Start(new ProcessStartInfo(Log.FilePath) { UseShellExecute = true }); }),
+            Ui.Button("Записать дрожание · 10 с", () => Run(async () =>
+            {
+                if (_session.Bridge is not { } link || _session.Engine?.Target is null)
+                    throw new InvalidOperationException("Включите вывод через мост на ноутбук с BeastSpace 0.9.7 или новее.");
+                if (MessageBox.Show(this, "Сохранятся три снимка изображения в очках и данные движения. Спрячьте личные данные. Смотрите прямо, не двигая головой. Файл останется на ПК.", "Замер дрожания", MessageBoxButton.OKCancel) != MessageBoxResult.OK) return;
+                var data = await link.CaptureTraceAsync();
+                var dir = Path.Combine(Log.Folder, "Motion");
+                Directory.CreateDirectory(dir);
+                string path = Path.Combine(dir, $"BeastSpace-{DateTime.Now:yyyyMMdd-HHmmss}.zip");
+                await File.WriteAllBytesAsync(path, data);
+                MessageBox.Show(this, $"Готово. Архив содержит снимки, не публикуйте его.\n{path}", "Замер дрожания");
+            })),
             Ui.Button("Снимок кадра…", () => Run(async () =>
             {
                 if (_session.Engine is not { } engine) throw new InvalidOperationException("Сначала запустите вывод или предпросмотр.");

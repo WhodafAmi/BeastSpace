@@ -26,7 +26,7 @@ public readonly record struct PatternBar(float X, float Y, float HalfWidth, floa
 /// Узор мастера калибровки. Рисуется в точках самой картинки, минуя поле зрения и масштаб: иначе измерение зависело бы от того, что измеряют.
 /// </summary>
 /// <param name="Distance">Для Anchor и Depth — на каком расстоянии стоит метка, м.</param>
-public sealed record CalibrationPattern(PatternKind Kind, double Distance = 2)
+public sealed record CalibrationPattern(PatternKind Kind, double Distance = 2, double? PreviewIpd = null, bool? PreviewSwap = null)
 {
     /// <summary>Где стоят линии поля зрения. У самого края картинка в линзах мутнеет, ближе к центру растёт ошибка угла.</summary>
     public const float Line = 0.6f;
@@ -52,7 +52,7 @@ public sealed record CalibrationPattern(PatternKind Kind, double Distance = 2)
             case PatternKind.Anchor: return [new(0, 0, 0.0012f, 0.22f, Bright), new(-0.12f, 0, 0.0012f, 0.08f, Dim), new(0.12f, 0, 0.0012f, 0.08f, Dim)];
             case PatternKind.Eyes: return [new(-0.35f, 0, 0.09f, 0.09f * aspect, Red, 0), new(0.35f, 0, 0.09f, 0.09f * aspect, Green, 1), new(0, 0, 0.03f, level, White), new(0, 0, thin, 0.03f * aspect, White)];
             case PatternKind.Depth:
-                float shift = (float)(ipdMm / 2000 / Math.Max(0.3, Distance)) / tanX;
+                float shift = (float)((PreviewIpd ?? ipdMm) / 2000 / Math.Max(0.3, Distance)) / tanX;
                 return [new(shift, -0.25f, 0.006f, 0.25f, Bright, 0), new(-shift, -0.25f, 0.006f, 0.25f, Bright, 1)];
             default: return [];
         }

@@ -103,6 +103,13 @@ internal static class PictureCheck
                     // Узор калибровки обязан лечь на те же точки очков, что и без моста, даже если голова повёрнута.
                     engine.Pattern = new(PatternKind.LeftLine);
                     await Task.Delay(700);
+                    if (detail == 1)
+                    {
+                        var bytes = await client.CaptureTraceAsync();
+                        using var zip = new System.IO.Compression.ZipArchive(new MemoryStream(bytes));
+                        if (zip.GetEntry("frames.csv") is null || zip.Entries.Count(e => e.Name.EndsWith(".jpg")) != 3) code = 1;
+                        await File.WriteAllBytesAsync(Path.Combine(folder, "trace.zip"), bytes);
+                    }
                     double line = SpaceCheck.Column(await viewer.SnapshotAsync().WaitAsync(TimeSpan.FromSeconds(3)), 0, W);
                     bool exact = Math.Abs(line - 384) < 0.7;
                     if (!exact) code = 1;

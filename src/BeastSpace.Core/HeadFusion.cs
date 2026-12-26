@@ -129,7 +129,9 @@ public sealed class PoseSmoother
         if (!_has || smoothing <= 0) { _value = pose; _has = true; return pose; }
         float cutoff = 1f + (1f - smoothing) * 14f + speedRad * 60f;
         _value = Quaternion.Normalize(Quaternion.Slerp(_value, pose, 1f - MathF.Exp(-2f * MathF.PI * cutoff * dt)));
-        float lag = 2 * MathF.Acos(Math.Min(1f, MathF.Abs(Quaternion.Dot(_value, pose))));
+        // Для малых углов dot округляется до 1 раньше, чем достигается порог в пикселях.
+        var delta = Quaternion.Conjugate(_value) * pose;
+        float lag = 2 * MathF.Atan2(new Vector3(delta.X, delta.Y, delta.Z).Length(), MathF.Abs(delta.W));
         float limit = smoothing * MaxLagDeg * MathF.PI / 180;
         if (lag > limit) _value = Quaternion.Normalize(Quaternion.Slerp(_value, pose, 1 - limit / lag));
         return _value;

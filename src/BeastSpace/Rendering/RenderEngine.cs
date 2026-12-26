@@ -388,7 +388,7 @@ public sealed class RenderEngine : IDisposable
                 {
                     context.RSSetViewport(new Viewport(eye * eyeWidth, 0, eyeWidth, bufferHeight));
                     // Номер глаза, для которого рисуем, и место его кадра обычно совпадают.
-                    int side = eyes == 2 && ws.SwapEyes ? 1 - eye : eye;
+                    int side = eyes == 2 && (pattern?.PreviewSwap ?? ws.SwapEyes) ? 1 - eye : eye;
                     float offset = eyes == 2 ? (side == 0 ? -0.5f : 0.5f) * (float)ws.IpdMm / 1000 : 0;
                     var world = ScreenGeometry.View(head, offset, ws.NeckModel) * projection;
                     var locked = ScreenGeometry.View(Quaternion.Identity, offset) * projection;

@@ -35,7 +35,7 @@ public sealed class CalibrationWindow : Window, ICalibrationStage
     /// <summary>3D включил мастер, а не человек: после мастера очки возвращаются в 2D.</summary>
     internal bool OwnStereo;
 
-    public CalibrationWindow(Session session)
+    public CalibrationWindow(Session session, CalibrationStep? initial = null)
     {
         _session = session;
         foreach (var r in session.Config.Glasses.Calibrated) _done[r.Step] = r;
@@ -70,7 +70,7 @@ public sealed class CalibrationWindow : Window, ICalibrationStage
         };
         _session.Gaze.Confirm = () => Dispatcher.BeginInvoke(Confirm);
         Closed += async (_, _) => await FinishAsync();
-        Loaded += (_, _) => Begin(Steps.Select(s => s.Step).FirstOrDefault(s => _done.GetValueOrDefault(s) is not { Good: true }));
+        Loaded += (_, _) => Begin(initial ?? Steps.Select(s => s.Step).FirstOrDefault(s => _done.GetValueOrDefault(s) is not { Good: true }));
     }
 
     // ───────────── Ход шага ─────────────
@@ -79,6 +79,7 @@ public sealed class CalibrationWindow : Window, ICalibrationStage
     internal async void Begin(CalibrationStep step)
     {
         _cancel.Cancel();
+        if (_step == CalibrationStep.Depth && _session.Engine is { } current) current.Pattern = null;
         _cancel = new CancellationTokenSource();
         var cancel = _cancel.Token;
         _step = step;
@@ -127,9 +128,10 @@ public sealed class CalibrationWindow : Window, ICalibrationStage
         _progress.Text = "";
         _title.Text = Steps.First(s => s.Step == step).Title;
         _text.Text = Steps.First(s => s.Step == step).Why;
-        _result.Text = $"{(r.Good ? "✓ Верно." : "✗ Не принято.")} {r.Text}";
+        var verdict = !r.Good ? "Не принято" : step == CalibrationStep.Depth ? "Сохранено" : "Верно";
+        _result.Text = $"{(r.Good ? "✓" : "✗")} {verdict}. {r.Text}";
         _result.Foreground = r.Good ? Good : Ui.Warn;
-        if (_session.Engine is { Target: not null } engine) engine.ShowHint(HintImage.Draw($"{(r.Good ? "Верно" : "Не принято")}\n{Fold(r.Text)}"), 3600);
+        if (_session.Engine is { Target: not null } engine) engine.ShowHint(HintImage.Draw($"{verdict}\n{Fold(r.Text)}"), 3600);
         ShowList();
         ShowButtons(false);
     }
@@ -210,6 +212,7 @@ public sealed class CalibrationWindow : Window, ICalibrationStage
                 try { OwnStereo = true; await _session.SetStereoAsync(true); }
                 catch (Exception e) { Log.Error("Калибровка: 3D", e); }
                 for (int i = 0; i < 60 && _session.Engine?.Stats is not { Stereo: true }; i++) await Task.Delay(250);
+                if (cancel.IsCancellationRequested) return;
                 IsEnabled = true;
                 Begin(CalibrationStep.Depth);
             }, true)));
@@ -222,18 +225,36 @@ public sealed class CalibrationWindow : Window, ICalibrationStage
         int seen = await answer.Task.WaitAsync(cancel);
         _extra.Children.Clear();
         if (seen == 2) return new(0, false, "Очки показывают обоим глазам одно и то же: режим 3D не включился. Выберите видеорежим «3D стерео» на странице «Очки» и повторите.");
-        if (seen == 1) { foreach (var s in _session.Config.Workspaces) s.SwapEyes = !s.SwapEyes; _session.UpdateScene(); }
-
-        ((ICalibrationStage)this).Show(PatternKind.Depth);
-        Say("Глубина", "Откройте оба глаза. Встаньте напротив края на известном расстоянии и посмотрите на сам край: зелёная метка под ним не должна двоиться. Двоится — двигайте «Расстояние между зрачками», пока край и метка не станут одиночными вместе. Начните со своего настоящего значения: его пишут в рецепте на очки.");
-        _extra.Children.Add(new NumberRow("Расстояние до края", 0.5, 10, 0.1, _distance, "м", v => { _distance = v; ((ICalibrationStage)this).Show(PatternKind.Depth); }));
-        _extra.Children.Add(new NumberRow("Между зрачками", 50, 80, 0.5, w.IpdMm, "мм", v =>
+        bool swap = w.SwapEyes ^ (seen == 1);
+        double ipd = w.IpdMm;
+        var engine = _session.Engine!;
+        void Preview(double distance) => engine.Pattern = new(PatternKind.Depth, distance, ipd, swap);
+        try
         {
-            foreach (var s in _session.Config.Workspaces) s.IpdMm = v;
+            double near = 1.5, far = 3;
+            Say("IPD · 1 из 2", "Введите PD для дали из рецепта. Если указаны два числа, сложите их. Это проверка виртуальной глубины, не измерение зрачков. Смотрите на вертикальный край прямо перед собой. Укажите расстояние от глаз до края. Если метка двоится или неприятно смотреть, остановитесь.");
+            Preview(near);
+            _extra.Children.Add(new NumberRow("До ближнего края", 1, 2, 0.05, near, "м", v => Preview(near = v)));
+            _extra.Children.Add(new NumberRow("IPD для дали", 50, 80, 0.1, ipd, "мм", v => { ipd = v; Preview(near); }));
+            _extra.Children.Add(Ui.Label("Подтвердите, только если зелёная линия продолжает край без двоения. До конца проверки можно закрыть окно без сохранения.", 13));
+            await PressAsync(cancel);
+            cancel.ThrowIfCancellationRequested();
+            _extra.Children.Clear();
+            Say($"IPD {ipd:0.#} мм · 2 из 2", "Проверьте тот же параметр на другом крае в 2,5–6 м. Укажите фактическое расстояние. Если край и метка совпали, подтвердите для сохранения в текущем пространстве. Иначе повторите шаг или закройте окно.");
+            Preview(far);
+            _extra.Children.Add(new NumberRow("До дальнего края", 2.5, 6, 0.1, far, "м", v => Preview(far = v)));
+            await PressAsync(cancel);
+            cancel.ThrowIfCancellationRequested();
+            if (_session.Engine != engine || engine.Stats is not { Stereo: true } || _session.Workspace != w)
+                return new(0, false, "Вывод изменился. Повторите проверку.");
+            (w.IpdMm, w.SwapEyes) = (ipd, swap);
             _session.UpdateScene();
-        }));
-        await PressAsync(cancel);
-        return new(w.IpdMm, true, $"{(seen == 1 ? "Глаза были перепутаны, исправлено. " : "Каждый глаз видит свой кадр. ")}Между зрачками {w.IpdMm:0.#} мм.");
+            return new(ipd, true, $"IPD {ipd:0.#} мм, проверено визуально на {near:0.##} и {far:0.#} м. Пространство «{w.Name}».");
+        }
+        finally
+        {
+            if (!cancel.IsCancellationRequested) engine.Pattern = null;
+        }
     }
 
     // ───────────── ICalibrationStage ─────────────

@@ -117,6 +117,7 @@ public sealed class VideoEncoder : IDisposable
     private readonly int _hz;
     private int _next, _credits;
     private volatile bool _stop;
+    private readonly TaskCompletionSource _drained = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     public string Name { get; }
     /// <summary>Кодировщик освободился и готов взять кадр.</summary>
@@ -226,6 +227,7 @@ public sealed class VideoEncoder : IDisposable
             while (!_stop)
             {
                 using var e = events.GetEvent(0);
+                if (e.EventType == MediaEventTypes.TransformDrainComplete) { _drained.TrySetResult(); return; }
                 if (e.EventType == MediaEventTypes.TransformNeedInput) { Interlocked.Increment(ref _credits); CanSubmit?.Invoke(); }
                 else if (e.EventType == MediaEventTypes.TransformHaveOutput) Drain();
             }
@@ -257,6 +259,15 @@ public sealed class VideoEncoder : IDisposable
 
     public void Dispose()
     {
+        // Дождаться последнего кадра до ShutdownObject: у MFT остаются фоновые задачи.
+        try
+        {
+            _transform.ProcessMessage(TMessageType.MessageNotifyEndOfStream, 0);
+            _transform.ProcessMessage(TMessageType.MessageCommandDrain, 0);
+            if (!_drained.Task.Wait(1200)) _transform.ProcessMessage(TMessageType.MessageCommandFlush, 0);
+            _transform.ProcessMessage(TMessageType.MessageNotifyEndStreaming, 0);
+        }
+        catch (Exception e) { Log.Warn($"Остановка кодировщика: {e.GetType().Name}"); }
         _stop = true;
         // Прерывает ожидание события в потоке кодировщика.
         _activate.ShutdownObject();

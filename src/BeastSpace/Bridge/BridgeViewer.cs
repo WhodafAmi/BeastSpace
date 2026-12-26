@@ -69,6 +69,20 @@ public sealed class BridgeViewer : IBridgeViewer
         return tcs.Task;
     }
 
+    private MotionTrace? _trace;
+
+    public async Task<byte[]> CaptureTraceAsync()
+    {
+        var trace = new MotionTrace();
+        if (Interlocked.CompareExchange(ref _trace, trace, null) != null) return [];
+        try
+        {
+            await trace.Done.Task.WaitAsync(TimeSpan.FromSeconds(13));
+            return await Task.Run(trace.Archive);
+        }
+        finally { Interlocked.CompareExchange(ref _trace, null, trace); }
+    }
+
     private void Run()
     {
         try { Loop(); }
@@ -129,14 +143,18 @@ public sealed class BridgeViewer : IBridgeViewer
                 lock (_gate) { index = _reading = _latest; meta = index >= 0 ? _metas[index] : default; }
                 float turn = 0;
                 var head = meta.Head;
+                HeadPose sample = default, smooth = default;
+                var trace = Volatile.Read(ref _trace);
+                bool visible = index >= 0 && !Hidden;
+                FrameImage? shot = null;
                 // Поток распаковки пользуется тем же контекстом: состояние конвейера нельзя перемешивать.
                 lock (context)
                 {
                     context.ClearRenderTargetView(target, new Color4(0, 0, 0, 1));
-                    if (index >= 0 && !Hidden)
+                    if (visible)
                     {
                         // Поза берётся в последний момент: сеть и кодек не влияют на то, как экраны держатся на месте.
-                        if (_tracker.TryPredict(meta, out var raw)) head = Reprojection.Head(meta, raw);
+                        if (_tracker.TryPredict(meta, out var raw, out sample, out smooth)) head = Reprojection.Head(meta, raw);
                         var delta = Reprojection.Delta(meta, head);
                         turn = 2 * MathF.Acos(Math.Clamp(MathF.Abs(delta.W), 0, 1)) * 180 / MathF.PI;
                         int eyes = meta.Flags.HasFlag(FrameFlags.Stereo) ? 2 : 1;
@@ -160,10 +178,12 @@ public sealed class BridgeViewer : IBridgeViewer
                         }
                         context.PSSetShaderResource(0, (ID3D11ShaderResourceView?)null!);
                     }
+                    if (visible && trace?.NeedImage == true) shot = RenderEngine.ReadBack(device, context, back);
                     if (Interlocked.Exchange(ref _snapshot, null) is { } request) { SnapshotPose = (meta, head); request.TrySetResult(RenderEngine.ReadBack(device, context, back)); }
                 }
                 swap.Present(1, PresentFlags.None).CheckError();
                 long present = Stopwatch.GetTimestamp();
+                if (visible) trace?.Add(present, meta, sample, smooth, head, shot, _display.Width, _display.Hz);
                 if (shownAt != 0 && Stopwatch.GetElapsedTime(shownAt, present).TotalSeconds > 1.6 / _display.Hz) Interlocked.Increment(ref _stalls);
                 shownAt = present;
                 frames++;

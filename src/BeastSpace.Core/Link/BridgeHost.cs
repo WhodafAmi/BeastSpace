@@ -416,6 +416,9 @@ public sealed class BridgeHost : IDisposable
                             ushort sequence = MemoryMarshal.Read<ushort>(packet.Data), id = MemoryMarshal.Read<ushort>(packet.Data[2..]);
                             _ = AnswerAsync(c, sequence, id, packet.Data[4..].ToArray());
                             break;
+                        case BridgeMessage.TraceRequest when packet.Length == 0:
+                            if (Interlocked.CompareExchange(ref _tracing, 1, 0) == 0) _ = ReplyTraceAsync(c);
+                            break;
                         case BridgeMessage.VideoStart: OpenViewer(c, packet.Read<BridgeVideo>()); break;
                         case BridgeMessage.VideoStop: CloseViewer(); audio?.Dispose(); audio = null; _audio = ""; break;
                         case BridgeMessage.AudioStop: audio?.Dispose(); audio = null; _audio = ""; break;
@@ -447,6 +450,22 @@ public sealed class BridgeHost : IDisposable
         lock (_gate) { if (!ReferenceEquals(_client, c)) return; _client = null; }
         CloseViewer();
         SetStatus(Waiting);
+    }
+
+    private int _tracing;
+    private async Task ReplyTraceAsync(BridgeConnection c)
+    {
+        try
+        {
+            byte[] data = [];
+            try
+            {
+                if (_viewer is { } viewer) data = await viewer.CaptureTraceAsync().WaitAsync(TimeSpan.FromSeconds(16));
+            }
+            catch (Exception e) { Log.Warn($"Диагностика показа: {e.GetType().Name}"); }
+            if (ReferenceEquals(_client, c)) TrySend(c, () => c.Send(BridgeMessage.TraceResult, data.AsSpan()));
+        }
+        finally { Volatile.Write(ref _tracing, 0); }
     }
 
     private async Task AnswerAsync(BridgeConnection c, ushort sequence, ushort id, byte[] payload)
