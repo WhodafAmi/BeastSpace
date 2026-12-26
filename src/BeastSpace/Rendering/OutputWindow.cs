@@ -12,6 +12,7 @@ public sealed unsafe class OutputWindow : IDisposable
     [ThreadStatic] private static OutputWindow? _current;
     private int _dragX, _dragY;
     private bool _dragging;
+    private readonly bool _preview;
 
     public nint Handle { get; private set; }
     public int Width { get; private set; }
@@ -24,6 +25,7 @@ public sealed unsafe class OutputWindow : IDisposable
 
     public OutputWindow(bool preview, int x, int y, int width, int height)
     {
+        _preview = preview;
         _ = ClassAtom.Value;
         _current = this;
         uint style = preview ? WS_OVERLAPPEDWINDOW : WS_POPUP;
@@ -35,6 +37,7 @@ public sealed unsafe class OutputWindow : IDisposable
         SetWindowDisplayAffinity(Handle, WDA_EXCLUDEFROMCAPTURE);
         ShowWindow(Handle, preview ? 1 : SW_SHOWNOACTIVATE);
         UpdateSize();
+        HideOutputCursor();
     }
 
     public void SetVisible(bool visible)
@@ -42,6 +45,13 @@ public sealed unsafe class OutputWindow : IDisposable
         if (Visible == visible) return;
         Visible = visible;
         ShowWindow(Handle, visible ? SW_SHOWNOACTIVATE : 0);
+        if (visible) HideOutputCursor();
+    }
+
+    private void HideOutputCursor()
+    {
+        if (!_preview && GetCursorPos(out var point) && WindowFromPoint(point) == Handle)
+            SetCursor(0);
     }
 
     public void MoveTo(int x, int y) => SetWindowPos(Handle, 0, x, y, 0, 0, 0x0415);
@@ -70,6 +80,10 @@ public sealed unsafe class OutputWindow : IDisposable
             int x = (short)(l & 0xFFFF), y = (short)(l >> 16 & 0xFFFF);
             switch (msg)
             {
+                // WM_SETCURSOR / HTCLIENT: локальная мышь ноутбука поверх видеопотока.
+                case 0x0020 when !self._preview && x == 1:
+                    SetCursor(0);
+                    return 1;
                 case 0x0010: self.CloseRequested = true; return 0;
                 case 0x0005: if (self.Handle != 0) self.UpdateSize(); return 0;
                 case 0x0014: return 1;
@@ -133,6 +147,9 @@ public sealed unsafe class OutputWindow : IDisposable
     [DllImport("user32")] private static extern bool TranslateMessage(MSG* m);
     [DllImport("user32")] private static extern nint DispatchMessageW(MSG* m);
     [DllImport("user32")] private static extern nint DefWindowProcW(nint hwnd, uint msg, nint w, nint l);
+    [DllImport("user32")] private static extern nint SetCursor(nint cursor);
+    [DllImport("user32")] private static extern bool GetCursorPos(out System.Drawing.Point point);
+    [DllImport("user32")] private static extern nint WindowFromPoint(System.Drawing.Point point);
     [DllImport("user32")] private static extern nint LoadCursorW(nint instance, nint name);
     [DllImport("user32")] private static extern nint SetCapture(nint hwnd);
     [DllImport("user32")] private static extern bool ReleaseCapture();
