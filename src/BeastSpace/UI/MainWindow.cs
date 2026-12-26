@@ -89,6 +89,7 @@ public sealed class MainWindow : Window
         _map.SelectionChanged += s => { _selected = s; ShowPage(); };
         _map.Moved += _ => SceneChanged();
         _map.Dropped += _ => { SceneMoved(); ShowPage(); };
+        _session.Gaze.FollowRequested += () => SetFollow(Ws.Follow == FollowMode.HeadLocked ? FollowMode.Anchored : FollowMode.HeadLocked);
         _session.Gaze.Hint += text => { if (_session.Engine is { } e) e.ShowHint(HintImage.Draw(text), 3.5); };
         _session.Gaze.Placed += s => { _selected = s; SceneMoved(); if (_nav.SelectedIndex == 0) ShowPage(); };
         _session.Changed += () => Dispatcher.BeginInvoke(Refresh);
@@ -221,11 +222,17 @@ public sealed class MainWindow : Window
             settings.Buttons = enabled;
             gaze.OnReport(VitureProtocol.ReportDof, 1);
             gaze.OnReport(VitureProtocol.ReportBrightness, 6);
+            gaze.OnReport(VitureProtocol.ReportDof, 2);
+            gaze.OnReport(VitureProtocol.ReportDof, 0);
+            await Task.Delay(420);
+            Check(Ws.Follow == (enabled ? FollowMode.Anchored : FollowMode.HeadLocked), $"R1 переключает привязку один раз, кнопки {enabled}");
             Check(gaze.Mode == GazeMode.Off, $"R1 не включает курсор, кнопки {enabled}");
         }
         settings.Buttons = false;
         gaze.Toggle(GazeMode.Cursor);
         gaze.OnReport(VitureProtocol.ReportDof, 1);
+        await Task.Delay(150);
+        Ws.Follow = FollowMode.Anchored;
         Check(gaze.Mode == GazeMode.Cursor, "R1 не переключает курсор в расстановку");
         gaze.Toggle(GazeMode.Cursor);
         Check(gaze.Mode == GazeMode.Off, "повторное сочетание выключает курсор");
@@ -420,7 +427,7 @@ public sealed class MainWindow : Window
             {
                 case HotkeyAction.Recenter: _session.Recenter(); break;
                 case HotkeyAction.ToggleOutput: if (_session.Engine is { } e) e.Hidden = !e.Hidden; break;
-                case HotkeyAction.CycleFollow: _session.Gaze.LetGo(); Ws.Follow = (FollowMode)(((int)Ws.Follow + 1) % 3); SceneChanged(); if (_nav.SelectedIndex == 2) ShowPage(); break;
+                case HotkeyAction.CycleFollow: SetFollow((FollowMode)(((int)Ws.Follow + 1) % 3)); break;
                 case HotkeyAction.CursorToGaze: _session.CursorToGaze(); break;
                 case HotkeyAction.FocusScreenHere: if (_session.BringCursorScreenHere() is not null) { _saveNeeded = true; if (_nav.SelectedIndex == 0) ShowPage(); } break;
                 case HotkeyAction.GazeCursor: _session.Gaze.Toggle(GazeMode.Cursor); break;
@@ -895,6 +902,7 @@ public sealed class MainWindow : Window
         var rows = new List<UIElement>
         {
             Ui.Row("Передавать", Ui.Combo([(AudioMode.Off, "Выключено"), (AudioMode.All, "Весь звук"), (AudioMode.Apps, "Выбранные приложения")], a.Mode, v => { a.Mode = v; Apply(); ShowPage(); })),
+            new NumberRow("Громкость передачи", 0, 100, 1, a.Volume, "%", v => { _session.SetAudioVolume(v); _saveNeeded = true; }),
             (_audioStatus = Ui.Label(_session.AudioStatus, 12, color: Ui.Muted)),
         };
         if (a.Mode == AudioMode.All) rows.Add(Ui.Check("Не играть в колонках этого компьютера, пока звук идёт в наушники", a.Silence, v => { a.Silence = v; Apply(); }));
@@ -929,6 +937,25 @@ public sealed class MainWindow : Window
         return Ui.Section("Маршрутизация звука", [.. rows]);
     }
 
+    private void SetFollow(FollowMode mode)
+    {
+        _session.Gaze.LetGo();
+        Ws.Follow = mode;
+        if (mode != FollowMode.HeadLocked)
+            foreach (var screen in Ws.Screens.Where(s => s.Enabled)) screen.HeadLocked = false;
+        SceneChanged();
+        if (mode != FollowMode.HeadLocked) _session.Recenter();
+        string label = mode switch
+        {
+            FollowMode.HeadLocked => "Перед глазами",
+            FollowMode.Anchored => "Закреплено в пространстве",
+            _ => "Плавное следование"
+        };
+        Log.Info($"Слежение: {label}.");
+        _session.Engine?.ShowHint(HintImage.Draw(label), 1.5);
+        if (_nav.SelectedIndex is 0 or 2) Dispatcher.BeginInvoke(ShowPage);
+    }
+
     private UIElement TrackingPage()
     {
         var w = Ws;
@@ -936,7 +963,7 @@ public sealed class MainWindow : Window
         var page = new StackPanel();
         page.Children.Add(CalibrationSection());
         page.Children.Add(Ui.Section("Поведение экранов",
-            Ui.Row("Режим", Ui.Combo([(FollowMode.Anchored, "Закреплены в пространстве (3DoF)"), (FollowMode.SmoothFollow, "Плавно следуют за взглядом"), (FollowMode.HeadLocked, "Жёстко перед глазами")], w.Follow, v => { _session.Gaze.LetGo(); w.Follow = v; SceneChanged(); })),
+            Ui.Row("Режим", Ui.Combo([(FollowMode.Anchored, "Закреплены в пространстве (3DoF)"), (FollowMode.SmoothFollow, "Плавно следуют за взглядом"), (FollowMode.HeadLocked, "Жёстко перед глазами")], w.Follow, SetFollow)),
             Row("Начинать следовать после", 2, 60, 1, w.FollowThreshold, "°", v => w.FollowThreshold = v),
             Row("Скорость следования", 0.5, 12, 0.1, w.FollowSpeed, "", v => w.FollowSpeed = v),
             Ui.Check("Центрировать и по высоте", w.RecenterPitch, v => { w.RecenterPitch = v; SceneChanged(); }),
@@ -1055,7 +1082,7 @@ public sealed class MainWindow : Window
         page.Children.Add(Ui.Section("Управление с клавиатуры",
             Text($"{keys.Key(HotkeyAction.GazeCursor)} — курсор вкл/выкл · {keys.Key(HotkeyAction.GazeMove)} — расстановка вкл/выкл"),
             Text($"{keys.Key(HotkeyAction.GazeLeft)} — левый щелчок · {keys.Key(HotkeyAction.GazeRight)} — правый · {keys.Key(HotkeyAction.GazeHold)} — зажать · {keys.Key(HotkeyAction.GazeTouch)} — касание"),
-            Text("Долгое R1 — центрировать даже без кнопок мыши. Короткое R1 не включает курсор. При снятии очков режим выключается.")));
+            Text("Долгое R1 — центрировать даже без кнопок мыши. Короткое R1 переключает все экраны между привязкой к месту и режимом перед глазами. При снятии очков режим выключается.")));
         page.Children.Add(Ui.Section("Дополнительно · кнопки очков",
             Ui.Check("Управлять мышью и экранами кнопками очков", c.Buttons, v => { _session.Gaze.Stop(); c.Buttons = v; _saveNeeded = true; }),
             Ui.Label("L+ и L− — кнопки яркости и громкости, R+ и R− — затемнения линз, R1 — встроенного 3DoF.", 12, color: Ui.Muted),

@@ -9,6 +9,7 @@ public sealed class AudioRouter : IDisposable
 {
     private readonly CancellationTokenSource _cancel = new();
     private readonly Thread _thread;
+    public volatile float Gain;
 
     private readonly Action<string> _muted;
     /// <summary>Что сейчас со звуком, словами для пользователя.</summary>
@@ -22,8 +23,8 @@ public sealed class AudioRouter : IDisposable
         var mode = config.Mode;
         var apps = config.Apps.ToArray();
         var output = config.Output;
-        var volume = (float)(config.Volume / 100);
-        _thread = new Thread(() => Run(mode, apps, output, volume, silence, bridge)) { IsBackground = true, Name = "Звук", Priority = ThreadPriority.AboveNormal };
+        Gain = (float)(config.Volume / 100);
+        _thread = new Thread(() => Run(mode, apps, output, silence, bridge)) { IsBackground = true, Name = "Звук", Priority = ThreadPriority.AboveNormal };
         _thread.Start();
     }
 
@@ -59,7 +60,7 @@ public sealed class AudioRouter : IDisposable
     [DllImport("kernel32", EntryPoint = "Process32NextW", CharSet = CharSet.Unicode)]
     private static extern bool Process32Next(Microsoft.Win32.SafeHandles.SafeFileHandle snapshot, ref ProcessSnapshot entry);
 
-    private void Run(AudioMode mode, string[] apps, string output, float volume, bool silence, BridgeClient? bridge)
+    private void Run(AudioMode mode, string[] apps, string output, bool silence, BridgeClient? bridge)
     {
         var captures = new Dictionary<uint, Wasapi.Capture>();
         var mix = new AudioMix();
@@ -108,7 +109,7 @@ public sealed class AudioRouter : IDisposable
                     }
                 }
                 foreach (var (id, capture) in captures) capture.Read(s => mix.Add(id, s));
-                while (mix.Take(samples, volume))
+                while (mix.Take(samples, Gain))
                 {
                     if (remote)
                     {

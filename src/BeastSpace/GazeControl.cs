@@ -37,6 +37,8 @@ public sealed class GazeControl(Session session)
     public bool Grabbing => _grab is not null;
     /// <summary>Подсказка для показа в очках. Вызывается из потока интерфейса.</summary>
     public event Action<string>? Hint;
+    public event Action? FollowRequested;
+    private long _lastR1 = -1000;
     /// <summary>Экран поставлен на новое место.</summary>
     public event Action<ScreenConfig>? Placed;
 
@@ -78,7 +80,20 @@ public sealed class GazeControl(Session session)
         if (Confirm is null && (!Config.Buttons || id == VitureProtocol.ReportDof))
         {
             // Кнопки не наши, но встроенное слежение поверх нашего двигало бы экраны дважды.
-            if (id == VitureProtocol.ReportDof && value != 0) _ = session.Glasses?.PostAsync(VitureProtocol.SetDof, [0]);
+            if (id == VitureProtocol.ReportDof && value != 0)
+            {
+                _ = session.Glasses?.PostAsync(VitureProtocol.SetDof, [0]);
+                // Ноль — эхо сброса 3DoF. Объединяем повторные сообщения одного нажатия.
+                if (value is not (1 or 2)) return;
+                var now = Environment.TickCount64;
+                var last = Interlocked.Read(ref _lastR1);
+                if (now - last < 350 || Interlocked.CompareExchange(ref _lastR1, now, last) != last) return;
+                var engine = session.Engine;
+                _ui.Post(_ =>
+                {
+                    if (Confirm is null && session.Active && session.Engine == engine) FollowRequested?.Invoke();
+                }, null);
+            }
             return;
         }
         if (_levels.OnReport(session.Glasses, id, value) is not { } p) return;

@@ -952,6 +952,12 @@ public sealed class Session : IDisposable, IBridgeOwner
     private string Running(DisplayInfo? target) => target is null ? "Предпросмотр запущен" : $"Вывод в очки{(Bridge is null ? "" : " через мост")}: {target.Width}×{target.Height} · {target.Hz} Гц{(target.Width >= target.Height * 3 ? " · режим 3D" : "")}";
 
     private AudioRouter? _audio;
+    public void SetAudioVolume(double volume)
+    {
+        Config.Audio.Volume = volume;
+        if (_audio is { } router) router.Gain = (float)(volume / 100);
+    }
+
     public void RefreshAudio()
     {
         _audio?.Dispose();
