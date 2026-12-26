@@ -1,0 +1,65 @@
+﻿<!doctype html><html lang="ru"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>BeastSpace · iPad</title>
+<style>
+body{background:#080e19;color:white;text-align:center;font:20px system-ui;margin:12vh auto}
+button,input{padding:16px;border:0;border-radius:12px;font:inherit;max-width:70vw}
+button{background:#7cf3cf;color:#082322;cursor:pointer}
+video{position:fixed;inset:0;width:100%;height:100%;background:black;object-fit:contain}
+</style>
+<h1>BeastSpace</h1><p><!--address--></p>
+<input inputmode="numeric" placeholder="Код с ПК" maxlength="8">
+<button>Подключиться</button><p id="msg"></p>
+<video hidden playsinline controls></video>
+<script>
+const host=location.protocol==='http:', input=document.querySelector('input'),
+ btn=document.querySelector('button'), video=document.querySelector('video'),
+ msg=document.querySelector('#msg')
+input.hidden=host
+if(host) btn.textContent='Выбрать экран'
+const sleep=()=>new Promise(resolve=>setTimeout(resolve,300))
+async function signal(body){
+ const res=await fetch(body?'/send':'/read',{method:body?'POST':'GET',body,
+ headers:{'X-Pad':host?'local':input.value}})
+ if(!res.ok) throw Error(res.status===403?'Проверь код':'Перезапусти BeastSpace.Pad')
+ return res.text()
+}
+let pc,stream
+btn.onclick=async()=>{
+ btn.disabled=true
+ try{
+  pc=new RTCPeerConnection({iceServers:[]})
+  pc.onconnectionstatechange=()=>msg.textContent=pc.connectionState
+  if(host){
+   stream=await navigator.mediaDevices.getDisplayMedia({video:{frameRate:60,width:1920,height:1080},audio:true})
+   for(const track of stream.getTracks()) pc.addTrack(track,stream)
+   stream.getVideoTracks()[0].onended=()=>{pc.close(); stream.getTracks().forEach(t=>t.stop())}
+  }else{
+   pc.ontrack=e=>{
+    video.srcObject=e.streams[0]
+    video.hidden=false
+    video.play().catch(()=>{ /* кнопка воспроизведения Safari */ })
+   }
+  }
+  async function receive(){
+   msg.textContent='Ожидаю второе устройство…'
+   for(let i=0;i<600;i++){
+    const data=await signal()
+    if(data) return pc.setRemoteDescription(JSON.parse(data))
+    await sleep()
+   }
+   throw Error('Время вышло. Перезапусти BeastSpace.Pad')
+  }
+  if(!host) await receive()
+  await pc.setLocalDescription(host?await pc.createOffer():await pc.createAnswer())
+  for(let i=0;i<20 && pc.iceGatheringState!=='complete';i++) await sleep()
+  await signal(JSON.stringify(pc.localDescription))
+  if(host) await receive()
+ }catch(e){
+  stream?.getTracks().forEach(t=>t.stop())
+  pc?.close()
+  msg.textContent=e.message
+  btn.disabled=false
+ }
+}
+</script></html>
