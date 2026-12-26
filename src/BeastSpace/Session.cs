@@ -752,6 +752,7 @@ public sealed class Session : IDisposable, IBridgeOwner
     {
         var ws = Workspace.Clone();
         displays ??= Displays();
+        DesktopPlan.ResolveHosts(ws, displays, target?.DeviceName ?? LocalGlasses(displays));
         var screens = new List<ResolvedScreen>();
         foreach (var s in ws.Screens.Where(s => s.Enabled))
         {

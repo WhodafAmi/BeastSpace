@@ -58,9 +58,15 @@ public static class DesktopPlan
         ? displays.FirstOrDefault(d => d.DeviceName == name && d.DeviceName != glasses)
         : displays.Where(d => d.IsHost && d.DeviceName != glasses).OrderByDescending(d => d.Primary).ThenBy(d => d.X).FirstOrDefault();
 
+    public static void ResolveHosts(Workspace ws, IReadOnlyList<DisplayInfo> displays, string? glasses) =>
+        PhysicalSources.Resolve(ws.Screens, displays.Where(d => d.IsHost && d.DeviceName != glasses)
+            .OrderByDescending(d => d.Primary).ThenBy(d => d.X).Select(d => d.DeviceName).ToArray());
+
     /// <param name="arrange">false — только режимы виртуальных мониторов, места остаются прежними.</param>
     public static List<Placement> Build(Workspace workspace, IReadOnlyList<DisplayInfo> displays, string? glasses, bool arrange)
     {
+        workspace = workspace.Clone();
+        ResolveHosts(workspace, displays, glasses);
         var items = new List<(ScreenConfig Screen, DisplayInfo Display)>();
         var space = new List<ScreenConfig>();
         foreach (var s in workspace.Screens.Where(s => s.Enabled && s.Source != ScreenSource.Window))
