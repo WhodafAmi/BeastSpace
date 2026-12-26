@@ -1,0 +1,45 @@
+﻿<!doctype html>
+<html lang="ru"><meta charset="utf-8">
+<title>BeastSpace · Проверка глубины · Half SBS</title>
+<style>
+body{margin:0;background:#091425;color:white;font:22px system-ui;text-align:center}
+main{width:100vw;height:100vh;display:flex;align-items:center;justify-content:center}
+canvas{width:min(100vw,177.77778vh);height:auto}
+section{position:absolute;background:#11243b;padding:32px;max-width:680px;border-radius:20px}
+button{font:inherit;background:#88efd6;border:none;border-radius:8px;padding:12px 24px}
+:fullscreen section{display:none}
+main:fullscreen{cursor:none}
+</style>
+<main><canvas width="1920" height="1080"></canvas>
+<section><h2>Проверка глубины</h2>
+<p>Только после полного исчезновения дискомфорта. При его возвращении сразу сними очки.</p>
+<p>В BeastSpace включи 3D в очках. Разверни тест на основном мониторе и нажми Ctrl+Alt+D один раз из режима «Обычная картинка».</p>
+<p>Бирюзовое кольцо должно быть ближе белого креста, оранжевое — дальше. Для выхода нажми Esc и верни «Обычную картинку».</p>
+<button>Открыть стереопару</button></section></main>
+<script>
+const ctx=document.querySelector('canvas').getContext('2d')
+document.querySelector('button').onclick=()=>document.querySelector('main').requestFullscreen()
+for(const eye of [0,1]){
+ ctx.save()
+ ctx.translate(eye*960,0)
+ ctx.scale(.5,1)
+ ctx.fillStyle='#091425'
+ ctx.fillRect(0,0,1920,1080)
+ ctx.lineWidth=2
+ ctx.strokeStyle='#23364e'
+ for(let i=-9;i<=9;i++)ctx.strokeRect(960+i*96,108,0,864)
+ for(let i=-4;i<=4;i++)ctx.strokeRect(96,540+i*96,1728,0)
+ // Positive crossed disparity brings the near ring in front of the screen.
+ for(const [x,shift,color] of [[565,7,'#77eed4'],[1355,-7,'#ffb46f']]){
+  ctx.beginPath()
+  ctx.arc(x+(eye?-shift:shift),540,150,0,2*Math.PI)
+  ctx.strokeStyle=color
+  ctx.lineWidth=14
+  ctx.stroke()
+ }
+ ctx.fillStyle='white'
+ ctx.fillRect(914,536,92,8)
+ ctx.fillRect(956,494,8,92)
+ ctx.restore()
+}
+</script></html>
