@@ -263,10 +263,14 @@ public static class Diagnostics
         await Task.Delay(400);
         var back = Cursor();
         var gaze = session.Gaze;
+        bool savedButtons = session.Config.Gaze.Buttons;
+        session.Config.Gaze.Buttons = true;
         async Task Report(ushort id, int value) { gaze.OnReport(id, value); await Task.Delay(350); }
         try
         {
             await Report(VitureProtocol.ReportDof, 1);
+            if (gaze.Mode != GazeMode.Off) throw new InvalidOperationException("R1 включил курсор");
+            gaze.Toggle(GazeMode.Cursor);
             seen.Add($"режим {gaze.Mode}");
             // Первое сообщение задаёт исходный уровень: настоящие очки читаются при входе в режим.
             await Report(VitureProtocol.ReportBrightness, 5);
@@ -282,16 +286,16 @@ public static class Diagnostics
             await Report(VitureProtocol.ReportFilm, 5);
             await Report(VitureProtocol.ReportFilm, 3);
             await Report(VitureProtocol.ReportFilm, 3);
-            await Report(VitureProtocol.ReportDof, 1);
+            gaze.Toggle(GazeMode.Move);
             seen.Add($"режим {gaze.Mode}");
             await Report(VitureProtocol.ReportBrightness, 6);
             seen.Add(gaze.Grabbing ? "экран взят" : "ЭКРАН НЕ ВЗЯТ");
             await Report(VitureProtocol.ReportBrightness, 6);
             seen.Add(gaze.Grabbing ? "ЭКРАН НЕ ОТПУЩЕН" : "экран поставлен");
-            await Report(VitureProtocol.ReportDof, 1);
+            gaze.Toggle(GazeMode.Move);
             seen.Add($"режим {gaze.Mode}");
         }
-        finally { gaze.Stop(); window.Close(); SetCursorPos(back.X, back.Y); Log.Info($"Проверка взгляда: {string.Join(", ", seen)}"); }
+        finally { gaze.Stop(); session.Config.Gaze.Buttons = savedButtons; window.Close(); SetCursorPos(back.X, back.Y); Log.Info($"Проверка взгляда: {string.Join(", ", seen)}"); }
     }
 
     private struct POINT { public int X, Y; public override readonly string ToString() => $"{X},{Y}"; }

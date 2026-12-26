@@ -214,6 +214,22 @@ public sealed class MainWindow : Window
         void Check(bool good, string text) => t.AppendLine($"{(good ? "верно " : "ОШИБКА")} {text}");
         var gaze = _session.Gaze;
         Ws.Follow = FollowMode.Anchored;
+        var settings = _session.Config.Gaze;
+        bool old = settings.Buttons;
+        foreach (bool enabled in new[] { false, true })
+        {
+            settings.Buttons = enabled;
+            gaze.OnReport(VitureProtocol.ReportDof, 1);
+            gaze.OnReport(VitureProtocol.ReportBrightness, 6);
+            Check(gaze.Mode == GazeMode.Off, $"R1 не включает курсор, кнопки {enabled}");
+        }
+        settings.Buttons = false;
+        gaze.Toggle(GazeMode.Cursor);
+        gaze.OnReport(VitureProtocol.ReportDof, 1);
+        Check(gaze.Mode == GazeMode.Cursor, "R1 не переключает курсор в расстановку");
+        gaze.Toggle(GazeMode.Cursor);
+        Check(gaze.Mode == GazeMode.Off, "повторное сочетание выключает курсор");
+        settings.Buttons = old;
         var s = new ScreenConfig { Name = "Проверочный", Source = ScreenSource.Window, Yaw = 150, Pitch = 3 };
         Ws.Screens.Add(s);
         async Task Look(double yaw, double pitch) { gaze.OnGaze(new GazePoint(s.Id, default, null, yaw, pitch)); await Task.Delay(200); }
@@ -1033,10 +1049,15 @@ public sealed class MainWindow : Window
         var page = new StackPanel();
         string left = c.SwapClicks ? "правый щелчок" : "левый щелчок", right = c.SwapClicks ? "левый щелчок" : "правый щелчок";
         TextBlock Text(string t) { var l = Ui.Label(t, 13); l.Margin = new Thickness(0, 2, 0, 2); return l; }
-        page.Children.Add(Ui.Section("Кнопки очков, пока идёт вывод",
+        var keys = _session.Gaze;
+        page.Children.Add(Ui.Section("Управление с клавиатуры",
+            Text($"{keys.Key(HotkeyAction.GazeCursor)} — курсор вкл/выкл · {keys.Key(HotkeyAction.GazeMove)} — расстановка вкл/выкл"),
+            Text($"{keys.Key(HotkeyAction.GazeLeft)} — левый щелчок · {keys.Key(HotkeyAction.GazeRight)} — правый · {keys.Key(HotkeyAction.GazeHold)} — зажать · {keys.Key(HotkeyAction.GazeTouch)} — касание"),
+            Text("При снятии очков режим выключается. R1 не включает курсор.")));
+        page.Children.Add(Ui.Section("Дополнительно · кнопки очков",
             Ui.Check("Управлять мышью и экранами кнопками очков", c.Buttons, v => { _session.Gaze.Stop(); c.Buttons = v; _saveNeeded = true; }),
             Ui.Label("L+ и L− — кнопки яркости и громкости, R+ и R− — затемнения линз, R1 — встроенного 3DoF.", 12, color: Ui.Muted),
-            Text("R1 — по кругу: режим курсора, расстановка экранов, обычный режим. Долгое R1 — центрировать.")));
+            Text("Включайте только для щелчков с очков. Яркость и громкость могут на миг измениться.")));
         page.Children.Add(Ui.Section("Режим курсора: мышь идёт за взглядом",
             Text($"L+ — {left}. L− — {right}. Два быстрых нажатия — двойной щелчок."),
             Text("R+ — зажать левую кнопку, ещё раз — отпустить: так переносят окна и выделяют текст."),

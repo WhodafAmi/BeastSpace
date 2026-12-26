@@ -9,7 +9,7 @@ namespace BeastSpace;
 /// <summary>
 /// Мышь и расстановка экранов без рук на столе: направление задаёт голова, нажатия — кнопки очков или горячие клавиши.
 /// Режим курсора: L+ — левая кнопка, L− — правая, R+ — зажать и отпустить, R− — палец на экране (прокрутка).
-/// Режим экранов: L+ — взять и поставить, L− — что меняет голова, R+ и R− — размер. R1 переключает режимы, долгое R1 центрирует.
+/// Режим экранов: L+ — взять и поставить, L− — что меняет голова, R+ и R− — размер. Режимы переключаются горячими клавишами.
 /// </summary>
 public sealed class GazeControl(Session session)
 {
@@ -49,7 +49,10 @@ public sealed class GazeControl(Session session)
     public void Start() => _ = _levels.StartAsync(session.Glasses);
 
     /// <summary>Яркость, громкость или затемнение поменяли из программы.</summary>
-    public void OnSent(GlassesLink g, ushort id, int value) => _levels.OnSent(g, id, value);
+    public void OnSent(GlassesLink g, ushort id, int value)
+    {
+        if (Config.Buttons) _levels.OnSent(g, id, value);
+    }
 
     /// <summary>Отпускает всё зажатое и возвращает очкам прежние настройки.</summary>
     public void Stop() { Release(); SetMode(GazeMode.Off, quiet: true); _ui.Post(_ => Drop(), null); }
@@ -61,7 +64,7 @@ public sealed class GazeControl(Session session)
     public void OnReport(ushort id, int value)
     {
         if (!session.Active || session.Engine is null) return;
-        if (!Config.Buttons && Confirm is null)
+        if (Confirm is null && (!Config.Buttons || id == VitureProtocol.ReportDof))
         {
             // Кнопки не наши, но встроенное слежение поверх нашего двигало бы экраны дважды.
             if (id == VitureProtocol.ReportDof && value != 0) _ = session.Glasses?.PostAsync(VitureProtocol.SetDof, [0]);
@@ -75,7 +78,7 @@ public sealed class GazeControl(Session session)
         _usedAt = Now;
         switch (p.Button)
         {
-            case GlassesButton.Mode: SetMode((GazeMode)(((int)Mode + 1) % 3)); break;
+            case GlassesButton.Mode: return;
             case GlassesButton.Recenter: _ui.Post(_ => session.Recenter(), null); break;
             case GlassesButton.LeftPlus when Mode == GazeMode.Cursor: Click(Config.SwapClicks); break;
             case GlassesButton.LeftMinus when Mode == GazeMode.Cursor: Click(!Config.SwapClicks); break;
@@ -88,7 +91,12 @@ public sealed class GazeControl(Session session)
         }
     }
 
-    public void Toggle(GazeMode mode) => SetMode(Mode == mode ? GazeMode.Off : mode);
+    public string Key(HotkeyAction action) => session.Config.Hotkeys.FirstOrDefault(h => h.Action == action)?.Keys ?? "—";
+
+    public void Toggle(GazeMode mode)
+    {
+        if (Confirm is null) SetMode(Mode == mode ? GazeMode.Off : mode);
+    }
 
     private void SetMode(GazeMode mode, bool quiet = false)
     {
@@ -109,6 +117,8 @@ public sealed class GazeControl(Session session)
         Log.Info($"Режим взгляда: {mode}.");
         Say(mode switch
         {
+            GazeMode.Cursor when !Config.Buttons => $"Курсор взглядом · {Key(HotkeyAction.GazeCursor)} выйти\n{Key(HotkeyAction.GazeLeft)} левый · {Key(HotkeyAction.GazeRight)} правый",
+            GazeMode.Move when !Config.Buttons => $"Расстановка · {Key(HotkeyAction.GazeMove)} выйти\n{Key(HotkeyAction.GazeLeft)} взять / поставить · {Key(HotkeyAction.GazeRight)} действие",
             GazeMode.Cursor => $"Курсор ведёт взгляд\nL+ {(Config.SwapClicks ? "правая" : "левая")} · L− {(Config.SwapClicks ? "левая" : "правая")} · R+ зажать · R− палец",
             GazeMode.Move => "Расстановка экранов\nL+ взять / поставить · L− наклон, расстояние · R± размер",
             _ => "Обычный режим",
@@ -297,7 +307,7 @@ public sealed class GazeControl(Session session)
     {
         if (_grab is not { } g) return;
         _toldAt = Now;
-        Say($"{g.Screen.Name} у вас в руке: {g.Action switch { GrabAction.Tilt => "голова его наклоняет", GrabAction.Distance => "вверх — дальше, вниз — ближе", _ => "голова его двигает" }}\nL+ поставить · L− {g.Action switch { GrabAction.Move => "наклон", GrabAction.Tilt => "расстояние", _ => "место" }} · R1 выйти");
+        Say($"{g.Screen.Name} у вас в руке: {g.Action switch { GrabAction.Tilt => "голова его наклоняет", GrabAction.Distance => "вверх — дальше, вниз — ближе", _ => "голова его двигает" }}\n{(Config.Buttons ? "L+" : Key(HotkeyAction.GazeLeft))} поставить · {(Config.Buttons ? "L−" : Key(HotkeyAction.GazeRight))} {g.Action switch { GrabAction.Move => "наклон", GrabAction.Tilt => "расстояние", _ => "место" }} · {Key(HotkeyAction.GazeMove)} выйти");
     }
 
     private void Say(string text) { if (Config.Hints) _ui.Post(_ => Hint?.Invoke(text), null); }

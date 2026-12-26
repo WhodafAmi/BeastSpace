@@ -261,7 +261,9 @@ public sealed class SavedGyro
 public sealed class GazeConfig
 {
     /// <summary>Кнопки очков управляют курсором и экранами.</summary>
-    public bool Buttons { get; set; } = true;
+    // Legacy Buttons=true was automatic. Require explicit opt-in.
+    [JsonPropertyName("UseGlassesClicks")]
+    public bool Buttons { get; set; }
     public bool SwapClicks { get; set; }
     public double Smoothing { get; set; } = 50;
     public bool Hints { get; set; } = true;

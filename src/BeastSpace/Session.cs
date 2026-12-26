@@ -181,6 +181,7 @@ public sealed class Session : IDisposable, IBridgeOwner
 
     private void OnWorn(bool worn)
     {
+        if (!worn && Gaze.Mode != GazeMode.Off) Gaze.Stop();
         lock (_wearGate) if (!_worn.Update(worn, Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency)) return;
         Log.Info("Очки надели, беру новый центр.");
         // Сразу после надевания голова и очки ещё движутся.
