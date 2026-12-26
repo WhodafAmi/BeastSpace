@@ -618,6 +618,8 @@ public static class Diagnostics
         }
         public override Task<bool> StartImuAsync(int rateCode) => Task.FromResult(true);
         public override void Recalibrate() { }
+        public bool Held { get; private set; }
+        public override Task HoldButtonsAsync(bool on) { Held = on; return Task.CompletedTask; }
         private SensorAdjustment _adjustment = SensorAdjustment.None;
         public override SensorAdjustment? Adjustment => _adjustment;
         public override Task<bool> AdjustAsync(SensorAdjustment adjustment) { _adjustment = adjustment.Normalized(); return Task.FromResult(true); }

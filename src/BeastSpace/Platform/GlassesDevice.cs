@@ -51,8 +51,24 @@ public sealed class GlassesDevice : HidGlasses
         await _stream.WriteAsync(raw);
     }
 
+    private readonly Lock _keysGate = new();
+    private VolumeKeys? _keys;
+    private long _consumerAt;
+
+    public override Task HoldButtonsAsync(bool on)
+    {
+        lock (_keysGate)
+        {
+            if (on == _keys is not null || on && Closed) return Task.CompletedTask;
+            _keys?.Dispose();
+            _keys = on ? new VolumeKeys(() => Interlocked.Read(ref _consumerAt), up => OnReported(VitureProtocol.SystemVolume, up ? 1 : 0)) : null;
+        }
+        return Task.CompletedTask;
+    }
+
     protected override void CloseReports()
     {
+        HoldButtonsAsync(false);
         CancelIoEx(_handle, 0);
         lock (_watched) foreach (var h in _watched) if (!h.IsClosed) CancelIoEx(h, 0);
         _stream.Dispose();
@@ -60,8 +76,8 @@ public sealed class GlassesDevice : HidGlasses
     }
 
     /// <summary>
-    /// Кнопки громкости очки дублируют отдельным устройством (Consumer Control). Пишем его отчёты в журнал:
-    /// по ним видно, сообщает ли прошивка об отпускании кнопки.
+    /// Кнопки громкости очки дублируют отдельным устройством (Consumer Control), и Windows меняет громкость сама. По времени его
+    /// отчётов <see cref="VolumeKeys"/> отличает очки от настоящей клавиатуры. Первые отчёты попадают в журнал.
     /// </summary>
     private void WatchButtons()
     {
@@ -76,7 +92,11 @@ public sealed class GlassesDevice : HidGlasses
                 {
                     var buffer = new byte[Math.Max(1, (int)caps.InputReportByteLength)];
                     using var stream = new FileStream(handle, FileAccess.Read, 0, false);
-                    for (int i = 0, n; i < 200 && !Closed && (n = stream.Read(buffer, 0, buffer.Length)) > 0; i++) Log.Info($"Кнопки 35CA:{pid:X4}: {Convert.ToHexString(buffer.AsSpan(0, n))}");
+                    for (int i = 0, n; !Closed && (n = stream.Read(buffer, 0, buffer.Length)) > 0; i++)
+                    {
+                        Interlocked.Exchange(ref _consumerAt, System.Diagnostics.Stopwatch.GetTimestamp());
+                        if (i < 200) Log.Info($"Кнопки 35CA:{pid:X4}: {Convert.ToHexString(buffer.AsSpan(0, n))}");
+                    }
                 }
                 catch (Exception e) when (e is IOException or ObjectDisposedException or OperationCanceledException or UnauthorizedAccessException or ArgumentException) { }
             }) { IsBackground = true, Name = "Кнопки очков" }.Start();

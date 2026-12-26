@@ -28,7 +28,14 @@ public abstract class GlassesLink : IDisposable
     protected void OnDisconnected() => Disconnected?.Invoke();
     protected void OnReported(ushort id, int value) => Reported?.Invoke(id, value);
 
+    /// <summary>Настройку поменяла сама программа по просьбе человека: команда и значение.</summary>
+    public event Action<ushort, int>? Sent;
+
     public abstract Task<VitureFrame?> RequestAsync(ushort id, byte[] payload, int timeoutMs = 800);
+    /// <summary>Команда без ожидания ответа: возврат настройки не должен стоять в очереди за прошлым.</summary>
+    public virtual Task PostAsync(ushort id, byte[] payload) => RequestAsync(id, payload);
+    /// <summary>Кнопки очков заняты программой: система, к которой они подключены, не должна отзываться на них сама.</summary>
+    public virtual Task HoldButtonsAsync(bool on) => Task.CompletedTask;
     public abstract Task<bool> StartImuAsync(int rateCode);
     public abstract void Recalibrate();
     /// <summary>Поправки, измеренные мастером калибровки. false — очки подключены к старой версии программы, которая их не знает.</summary>
@@ -42,6 +49,7 @@ public abstract class GlassesLink : IDisposable
     /// <summary>Возвращает false, только если очки явно отказали: часть команд они выполняют без ответа.</summary>
     public async Task<bool> SetAsync(ushort id, params byte[] payload)
     {
+        if (payload.Length > 0) Sent?.Invoke(id, payload[0]);
         var r = await RequestAsync(id, payload);
         if (r is { Status: not 0 } bad) { Log.Warn($"Очки отклонили 0x{id:X4} [{string.Join(' ', payload)}]: код {bad.Status}."); return false; }
         return true;
@@ -79,7 +87,7 @@ public abstract class HidGlasses : GlassesLink
 {
     private readonly Thread _reader;
     private readonly ConcurrentDictionary<ushort, TaskCompletionSource<VitureFrame>> _waiting = new();
-    private readonly SemaphoreSlim _exchange = new(1, 1);
+    private readonly SemaphoreSlim _exchange = new(1, 1), _write = new(1, 1);
     private readonly HeadFusion _fusion = new();
     private readonly Lock _poseGate = new();
     private HeadPose _pose;
@@ -146,7 +154,7 @@ public abstract class HidGlasses : GlassesLink
             _waiting[reply] = tcs;
             try
             {
-                await WriteReportAsync(VitureProtocol.Build(id, payload));
+                await WriteAsync(id, payload);
                 return await tcs.Task.WaitAsync(TimeSpan.FromMilliseconds(timeoutMs));
             }
             catch (TimeoutException) { return null; }
@@ -155,6 +163,21 @@ public abstract class HidGlasses : GlassesLink
             finally { _waiting.TryRemove(reply, out _); }
         }
         finally { _exchange.Release(); }
+    }
+
+    private async Task WriteAsync(ushort id, byte[] payload)
+    {
+        await _write.WaitAsync();
+        try { await WriteReportAsync(VitureProtocol.Build(id, payload)); }
+        finally { _write.Release(); }
+    }
+
+    public override async Task PostAsync(ushort id, byte[] payload)
+    {
+        if (_closed) return;
+        try { await WriteAsync(id, payload); }
+        catch (IOException e) { Log.Warn($"HID 0x{id:X4}: {e.Message}"); }
+        catch (ObjectDisposedException) { }
     }
 
     /// <summary>Запускает поток IMU, снижая частоту, если прошивка отказала.</summary>

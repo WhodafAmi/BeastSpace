@@ -45,7 +45,7 @@ public sealed record BridgeWish(string Id, bool Take, Action<string>? Digits, Ca
 /// </summary>
 public sealed class BridgeHost : IDisposable
 {
-    public const ushort Recalibrate = 0xFFFF, Adjust = 0xFFFE;
+    public const ushort Recalibrate = 0xFFFF, Adjust = 0xFFFE, HoldButtons = 0xFFFD;
     private readonly Func<GlassesLink?> _glasses;
     private readonly IHostPlatform _platform;
     private readonly BridgeConfig _config;
@@ -441,6 +441,8 @@ public sealed class BridgeHost : IDisposable
         catch (Exception e) when (BridgeConnection.IsLinkError(e) || e is ArgumentException) { if (!_cancel.IsCancellationRequested && ReferenceEquals(_client, c)) Log.Warn($"Мост: связь прервана: {e.Message}"); }
         audio?.Dispose();
         _audio = "";
+        // Тот компьютер мог пропасть посреди режима: кнопки снова принадлежат здешней системе.
+        _ = _glasses()?.HoldButtonsAsync(false);
         c.Dispose();
         lock (_gate) { if (!ReferenceEquals(_client, c)) return; _client = null; }
         CloseViewer();
@@ -450,9 +452,16 @@ public sealed class BridgeHost : IDisposable
     private async Task AnswerAsync(BridgeConnection c, ushort sequence, ushort id, byte[] payload)
     {
         VitureFrame? reply = null;
+        // Нулевой номер — ответа не ждут: возврат настройки после нажатия кнопки не должен стоять в очереди.
+        if (sequence == 0)
+        {
+            if (VitureProtocol.IsKnownRequest(id) && payload.Length is > 0 and <= VitureProtocol.ReportSize - VitureProtocol.HeaderSize && _glasses() is { } now) await now.PostAsync(id, payload);
+            return;
+        }
         if (_glasses() is { } g)
         {
             if (id == Recalibrate) g.Recalibrate();
+            else if (id == HoldButtons && payload.Length == 1) { await g.HoldButtonsAsync(payload[0] != 0); reply = new VitureFrame(0, [0]); }
             else if (id == Adjust && payload.Length == 8)
                 reply = new VitureFrame(0, [(byte)(await g.AdjustAsync(new(MemoryMarshal.Read<float>(payload), MemoryMarshal.Read<float>(payload.AsSpan(4)))) ? 0 : 1)]);
             else if (id == VitureProtocol.ImuControl && payload is [2, var rate]) reply = new VitureFrame(0, [(byte)(await g.StartImuAsync(rate) ? 0 : 1)]);

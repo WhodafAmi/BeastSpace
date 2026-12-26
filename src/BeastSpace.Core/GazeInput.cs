@@ -33,6 +33,8 @@ public sealed class ButtonDecoder
     };
 
     public void Clear() => _rest.Clear();
+    /// <summary>Значение покоя; −1 — ещё неизвестно.</summary>
+    public int Rest(ushort report) => _rest.GetValueOrDefault(report, -1);
 
     /// <summary>Задаёт значение покоя. Возвращает команду, если с края шкалы нужно отступить на шаг.</summary>
     public (ushort Id, byte[] Payload)? SetRest(ushort report, int value)

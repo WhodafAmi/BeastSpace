@@ -240,6 +240,7 @@ public sealed class Session : IDisposable, IBridgeOwner
                     opened.Disconnected += () => { if (ReferenceEquals(Glasses, opened)) { Glasses = null; opened.Dispose(); } Changed?.Invoke(); };
                     if (opened is HidGlasses own) own.Adjusted += () => { Config.Glasses.Adjustment = own.Adjustment!.Value; SettingsChanged?.Invoke(); };
                     opened.Reported += OnReported;
+                    opened.Sent += (id, value) => Gaze.OnSent(opened, id, value);
                     await opened.StartImuAsync(Config.Glasses.ImuRateCode);
                     Network?.Announce();
                     Changed?.Invoke();
@@ -411,6 +412,7 @@ public sealed class Session : IDisposable, IBridgeOwner
         {
             g.Disconnected += () => { if (ReferenceEquals(Glasses, g)) Glasses = null; Changed?.Invoke(); };
             g.Reported += OnReported;
+            g.Sent += (id, value) => Gaze.OnSent(g, id, value);
             if (!g.ImuRunning) await g.StartImuAsync(Config.Glasses.ImuRateCode);
         }
         Changed?.Invoke();

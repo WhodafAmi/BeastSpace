@@ -81,6 +81,18 @@ internal static class PictureCheck
                 using var client = await BridgeClient.ConnectAsync(peer, ["127.0.0.1"], host.Port, new BridgeHello(BridgeRequest.Connect, BridgeBeacon.NewId(), "Проверка"), 120);
                 client.Detail = detail;
                 for (int i = 0; client.Display is null && i < 50; i++) await Task.Delay(100);
+                if (client.Glasses is { } far)
+                {
+                    // Кнопки очков: возврат настройки доходит без ожидания ответа, а та сторона знает, что кнопки заняты.
+                    await far.PostAsync(VitureProtocol.SetBrightness, [3, 0]);
+                    await far.HoldButtonsAsync(true);
+                    int now = await far.GetAsync(VitureProtocol.GetBrightness);
+                    bool held = glasses.Held;
+                    await far.HoldButtonsAsync(false);
+                    bool fine = now == 3 && held && !glasses.Held;
+                    if (!fine) code = 1;
+                    t.AppendLine($"×{detail}: кнопки очков через мост: яркость {now} из 3, заняты {held}, потом {glasses.Held} — {(fine ? "верно" : "ОШИБКА")}");
+                }
                 using (var engine = new RenderEngine(client.Display, new Scene(ws, [new(ws.Screens[0], shown.DeviceName, 0, shown)], false), () => client.Glasses?.Pose ?? default, client))
                 {
                     await Task.Delay(5000);
@@ -110,7 +122,9 @@ internal static class PictureCheck
             {
                 var at = Enumerable.Range(-4, 9).Select(dx => (dx, d: Difference(dx))).ToList();
                 t.AppendLine($"Разница кадров по сдвигу: {string.Join("; ", at.Select(a => $"{a.dx}: {a.d:F2}"))}");
-                if (at.MinBy(a => a.d).dx != 0) code = 1;
+                // На мониторе в это время могли идти видео или работа: тогда ни один сдвиг не лучше других, и сравнивать нечего.
+                if (at.Max(a => a.d) - at.Min(a => a.d) < 0.5) t.AppendLine("Картинка на мониторе между снимками сменилась, совпадение кадров проверяет линия калибровки.");
+                else if (at.MinBy(a => a.d).dx != 0) code = 1;
             }
         }
         catch (Exception e) { t.AppendLine(e.ToString()); code = 1; }

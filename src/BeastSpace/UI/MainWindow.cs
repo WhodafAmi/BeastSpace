@@ -257,6 +257,18 @@ public sealed class MainWindow : Window
         _placesBefore = (Ws, _session.RestorePlaces());
         Ws.Screens.Remove(s);
 
+        // Громкость с очков Windows не достаётся, с настоящей клавиатуры — возвращается ей. Сама громкость при проверке не меняется.
+        foreach (bool own in new[] { true, false })
+        {
+            var pressed = new List<bool>();
+            var replayed = new List<byte>();
+            using var keys = new VolumeKeys(() => own ? System.Diagnostics.Stopwatch.GetTimestamp() : 0, up => { lock (pressed) pressed.Add(up); }, key => { lock (replayed) replayed.Add(key); });
+            VolumeKeys.Press(0xAF, VolumeKeys.TestMark);
+            VolumeKeys.Press(0xAE, VolumeKeys.TestMark);
+            await Task.Delay(300);
+            Check(own ? replayed.Count == 0 && pressed is [true, false] or [false, true] : pressed.Count == 0 && replayed.Count == 2, $"клавиши громкости {(own ? "очков стали нажатиями" : "клавиатуры вернулись в Windows")}: {pressed.Count} и {replayed.Count}");
+        }
+
         await _session.Glasses!.SetAsync(VitureProtocol.SetDof, 1);
         await _session.TickAsync();
         for (int i = 0; i < 20 && await _session.Glasses.GetAsync(VitureProtocol.GetDof) != 0; i++) await Task.Delay(100);
@@ -1022,7 +1034,7 @@ public sealed class MainWindow : Window
         string left = c.SwapClicks ? "правый щелчок" : "левый щелчок", right = c.SwapClicks ? "левый щелчок" : "правый щелчок";
         TextBlock Text(string t) { var l = Ui.Label(t, 13); l.Margin = new Thickness(0, 2, 0, 2); return l; }
         page.Children.Add(Ui.Section("Кнопки очков, пока идёт вывод",
-            Ui.Check("Управлять мышью и экранами кнопками очков", c.Buttons, v => { c.Buttons = v; _saveNeeded = true; }),
+            Ui.Check("Управлять мышью и экранами кнопками очков", c.Buttons, v => { _session.Gaze.Stop(); c.Buttons = v; _saveNeeded = true; }),
             Ui.Label("L+ и L− — кнопки яркости и громкости, R+ и R− — затемнения линз, R1 — встроенного 3DoF.", 12, color: Ui.Muted),
             Text("R1 — по кругу: режим курсора, расстановка экранов, обычный режим. Долгое R1 — центрировать.")));
         page.Children.Add(Ui.Section("Режим курсора: мышь идёт за взглядом",
@@ -1040,7 +1052,7 @@ public sealed class MainWindow : Window
         page.Children.Add(Ui.Section("Без кнопок очков",
             Text("То же самое делают горячие клавиши, их можно сменить на странице «Клавиши»."),
             Ui.Check("Показывать подсказки в очках", c.Hints, v => { c.Hints = v; _saveNeeded = true; }),
-            Ui.Label("В этих режимах кнопки не меняют яркость, громкость и затемнение. Если нажатие не срабатывает, нажмите все кнопки по разу и отправьте логи: каждое сообщение очков туда попадает.", 12, color: Ui.Muted)));
+            Ui.Label("Отключить свои кнопки Beast не умеет, поэтому в этих режимах программа сразу возвращает яркость, громкость и затемнение назад. Значок настройки в самих очках может мелькнуть. Нажимайте коротко: долгое нажатие L+ открывает меню очков. Если нажатие не срабатывает, нажмите все кнопки по разу и отправьте логи: каждое сообщение очков туда попадает.", 12, color: Ui.Muted)));
         return page;
     }
 

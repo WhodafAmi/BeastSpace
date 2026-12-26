@@ -48,6 +48,8 @@ public static class VitureProtocol
     public const ushort ReportDof = 0x7143, ReportDisplayMode = 0x7142, ReportWear = 0x7321;
     /// <summary>Долгое нажатие R1; приходит без значения.</summary>
     public const ushort ReportRecenter = 0x7130;
+    /// <summary>Не из протокола очков: громкость, нажатая на очках и пойманная в Windows. 1 — громче, 0 — тише.</summary>
+    public const ushort SystemVolume = 0x7F01;
 
     public const int MaxBrightness = 8, MaxVolume = 15, MaxFilm = 8;
 

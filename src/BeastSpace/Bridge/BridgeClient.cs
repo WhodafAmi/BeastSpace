@@ -184,6 +184,8 @@ public sealed class RemoteGlasses(BridgeClient client, int productId) : GlassesL
     {
         if (_closed) return null;
         ushort sequence = (ushort)Interlocked.Increment(ref _sequence);
+        // Ноль занят командами без ответа.
+        if (sequence == 0) sequence = (ushort)Interlocked.Increment(ref _sequence);
         var tcs = new TaskCompletionSource<VitureFrame?>(TaskCreationOptions.RunContinuationsAsynchronously);
         _waiting[sequence] = tcs;
         var data = new byte[4 + payload.Length];
@@ -199,6 +201,17 @@ public sealed class RemoteGlasses(BridgeClient client, int productId) : GlassesL
         catch (TimeoutException) { return null; }
         finally { _waiting.TryRemove(sequence, out _); }
     }
+
+    public override Task PostAsync(ushort id, byte[] payload)
+    {
+        if (_closed) return Task.CompletedTask;
+        var data = new byte[4 + payload.Length];
+        MemoryMarshal.Write(data.AsSpan(2), in id);
+        payload.CopyTo(data, 4);
+        return Task.Run(() => client.Send(() => client.Link.Send(BridgeMessage.HidRequest, data)));
+    }
+
+    public override Task HoldButtonsAsync(bool on) => RequestAsync(BridgeHost.HoldButtons, [(byte)(on ? 1 : 0)]);
 
     public override async Task<bool> StartImuAsync(int rateCode) =>
         // Хозяин сам снижает частоту, если прошивка отказала: на это нужно больше времени.

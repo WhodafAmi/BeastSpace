@@ -15,9 +15,8 @@ public sealed class GazeControl(Session session)
 {
     private readonly SynchronizationContext _ui = SynchronizationContext.Current ?? new SynchronizationContext();
     private readonly Lock _gate = new();
-    private readonly ButtonDecoder _buttons = new();
+    private readonly LevelGuard _levels = new();
     private readonly GazeCursor _cursor = new();
-    private readonly Dictionary<ushort, int> _original = [];
     private GazePoint? _gaze;
     private (int X, int Y)? _placed, _manual;
     private bool _held, _touching, _touchReady;
@@ -47,7 +46,10 @@ public sealed class GazeControl(Session session)
     // ───────────── Кнопки очков ─────────────
 
     /// <summary>Вызывается при запуске вывода: встроенный 3DoF выключен, его кнопка теперь наша.</summary>
-    public void Start() { lock (_gate) { _buttons.Clear(); _buttons.SetRest(VitureProtocol.ReportDof, 0); } }
+    public void Start() => _ = _levels.StartAsync(session.Glasses);
+
+    /// <summary>Яркость, громкость или затемнение поменяли из программы.</summary>
+    public void OnSent(GlassesLink g, ushort id, int value) => _levels.OnSent(g, id, value);
 
     /// <summary>Отпускает всё зажатое и возвращает очкам прежние настройки.</summary>
     public void Stop() { Release(); SetMode(GazeMode.Off, quiet: true); _ui.Post(_ => Drop(), null); }
@@ -62,18 +64,12 @@ public sealed class GazeControl(Session session)
         if (!Config.Buttons && Confirm is null)
         {
             // Кнопки не наши, но встроенное слежение поверх нашего двигало бы экраны дважды.
-            if (id == VitureProtocol.ReportDof && value != 0) _ = session.Glasses?.SetAsync(VitureProtocol.SetDof, 0);
+            if (id == VitureProtocol.ReportDof && value != 0) _ = session.Glasses?.PostAsync(VitureProtocol.SetDof, [0]);
             return;
         }
-        ButtonPress? press;
-        lock (_gate)
-        {
-            press = _buttons.Decode(id, value);
-            // Вне наших режимов яркость, звук и затемнение меняет сам пользователь.
-            if (Mode == GazeMode.Off && press is { Button: not (GlassesButton.Mode or GlassesButton.Recenter) }) { _buttons.SetRest(id, value); return; }
-        }
-        if (press is not { } p) return;
-        if (p.RestoreId != 0) _ = session.Glasses?.SetAsync(p.RestoreId, p.RestorePayload);
+        if (_levels.OnReport(session.Glasses, id, value) is not { } p) return;
+        // Режим выключили, пока нажатие шло сюда.
+        if (Mode == GazeMode.Off && p.Button is not (GlassesButton.Mode or GlassesButton.Recenter)) return;
         if (Confirm is { } confirm) { if (p.Button == GlassesButton.Mode) confirm(); return; }
         Log.Info($"Кнопка очков: {p.Button}, режим {Mode}.");
         _usedAt = Now;
@@ -106,8 +102,8 @@ public sealed class GazeControl(Session session)
         if (session.Engine is { } e) e.Highlight = mode == GazeMode.Move ? ScreenHighlight.Gaze : ScreenHighlight.None;
         if (session.Glasses is { } g)
         {
-            if (wasOff) _ = HoldLevelsAsync(g);
-            else if (mode == GazeMode.Off) RestoreLevels(g);
+            if (wasOff && Config.Buttons) _ = _levels.HoldAsync(g);
+            if (mode == GazeMode.Off) _ = _levels.ReleaseAsync(g);
         }
         if (quiet) return;
         Log.Info($"Режим взгляда: {mode}.");
@@ -117,34 +113,6 @@ public sealed class GazeControl(Session session)
             GazeMode.Move => "Расстановка экранов\nL+ взять / поставить · L− наклон, расстояние · R± размер",
             _ => "Обычный режим",
         });
-    }
-
-    /// <summary>Отводит яркость, звук и затемнение от краёв шкалы: на краю очки о нажатиях не сообщают.</summary>
-    private async Task HoldLevelsAsync(GlassesLink g)
-    {
-        foreach (var (get, report) in new[] { (VitureProtocol.GetBrightness, VitureProtocol.ReportBrightness), (VitureProtocol.GetVolume, VitureProtocol.ReportVolume), (VitureProtocol.GetFilm, VitureProtocol.ReportFilm) })
-        {
-            int value = await g.GetAsync(get);
-            (ushort Id, byte[] Payload)? step;
-            lock (_gate)
-            {
-                if (value < 0 || Mode == GazeMode.Off) continue;
-                step = _buttons.SetRest(report, value);
-                if (step is not null) _original[report] = value;
-            }
-            if (step is { } s) await g.SetAsync(s.Id, s.Payload);
-        }
-    }
-
-    private void RestoreLevels(GlassesLink g)
-    {
-        List<KeyValuePair<ushort, int>> back;
-        lock (_gate) { back = [.. _original]; _original.Clear(); }
-        foreach (var (report, value) in back)
-        {
-            ushort set = report switch { VitureProtocol.ReportBrightness => VitureProtocol.SetBrightness, VitureProtocol.ReportVolume => VitureProtocol.SetVolume, _ => VitureProtocol.SetFilm };
-            _ = g.SetAsync(set, ButtonDecoder.Payload(set, value));
-        }
     }
 
     // ───────────── Курсор ─────────────
