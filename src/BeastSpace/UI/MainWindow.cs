@@ -238,8 +238,10 @@ public sealed class MainWindow : Window
         await Take();
         await Look(120, 10);
         Check(gaze.Grabbing && s.Yaw == 120, $"взятый экран идёт за головой: {s.Yaw}");
-        _session.Recenter();
+        settings.Buttons = false;
+        gaze.OnReport(VitureProtocol.ReportRecenter, 0);
         await Look(0, 0);
+        settings.Buttons = old;
         Check(!gaze.Grabbing && Math.Abs(s.Yaw) > 90, $"центр отпускает экран, и он не прыгает: {s.Yaw}");
         gaze.Stop();
 
@@ -1053,7 +1055,7 @@ public sealed class MainWindow : Window
         page.Children.Add(Ui.Section("Управление с клавиатуры",
             Text($"{keys.Key(HotkeyAction.GazeCursor)} — курсор вкл/выкл · {keys.Key(HotkeyAction.GazeMove)} — расстановка вкл/выкл"),
             Text($"{keys.Key(HotkeyAction.GazeLeft)} — левый щелчок · {keys.Key(HotkeyAction.GazeRight)} — правый · {keys.Key(HotkeyAction.GazeHold)} — зажать · {keys.Key(HotkeyAction.GazeTouch)} — касание"),
-            Text("При снятии очков режим выключается. R1 не включает курсор.")));
+            Text("Долгое R1 — центрировать даже без кнопок мыши. Короткое R1 не включает курсор. При снятии очков режим выключается.")));
         page.Children.Add(Ui.Section("Дополнительно · кнопки очков",
             Ui.Check("Управлять мышью и экранами кнопками очков", c.Buttons, v => { _session.Gaze.Stop(); c.Buttons = v; _saveNeeded = true; }),
             Ui.Label("L+ и L− — кнопки яркости и громкости, R+ и R− — затемнения линз, R1 — встроенного 3DoF.", 12, color: Ui.Muted),

@@ -64,6 +64,17 @@ public sealed class GazeControl(Session session)
     public void OnReport(ushort id, int value)
     {
         if (!session.Active || session.Engine is null) return;
+        // Долгое R1 — отдельная команда очков, независимая от эмуляции мыши.
+        if (id == VitureProtocol.ReportRecenter)
+        {
+            if (Confirm is null) _ui.Post(_ =>
+            {
+                if (Confirm is not null || !session.Active || session.Engine is null) return;
+                Log.Info("Кнопка очков: Recenter.");
+                session.Recenter();
+            }, null);
+            return;
+        }
         if (Confirm is null && (!Config.Buttons || id == VitureProtocol.ReportDof))
         {
             // Кнопки не наши, но встроенное слежение поверх нашего двигало бы экраны дважды.
@@ -72,14 +83,14 @@ public sealed class GazeControl(Session session)
         }
         if (_levels.OnReport(session.Glasses, id, value) is not { } p) return;
         // Режим выключили, пока нажатие шло сюда.
-        if (Mode == GazeMode.Off && p.Button is not (GlassesButton.Mode or GlassesButton.Recenter)) return;
+        if (Mode == GazeMode.Off && p.Button != GlassesButton.Mode) return;
         if (Confirm is { } confirm) { if (p.Button == GlassesButton.Mode) confirm(); return; }
         Log.Info($"Кнопка очков: {p.Button}, режим {Mode}.");
         _usedAt = Now;
         switch (p.Button)
         {
             case GlassesButton.Mode: return;
-            case GlassesButton.Recenter: _ui.Post(_ => session.Recenter(), null); break;
+
             case GlassesButton.LeftPlus when Mode == GazeMode.Cursor: Click(Config.SwapClicks); break;
             case GlassesButton.LeftMinus when Mode == GazeMode.Cursor: Click(!Config.SwapClicks); break;
             case GlassesButton.RightPlus when Mode == GazeMode.Cursor: ToggleHold(); break;
