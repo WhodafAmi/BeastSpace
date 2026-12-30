@@ -22,7 +22,7 @@ public sealed class AndroidHost(Context app, Func<Activity?> activity, Action<bo
     public (bool Blocked, string Problem) CheckIncoming() => (false, "");
     public string LocalAddress() => Networks().FirstOrDefault()?.Address.ToString() ?? "127.0.0.1";
     public string Explain(IReadOnlyList<string> addresses, Exception e) =>
-        "Компьютер виден, но не отвечает. Проверьте, что телефон и компьютер в одной сети и BeastSpace на компьютере открыт.";
+        $"Компьютер {addresses.FirstOrDefault()} не отвечает. Проверьте, что BeastSpace на нём открыт и обновлён, а телефон с ним в одной сети или VPN включён на обоих.";
 
     /// <summary>Wi-Fi, провод и собственная точка доступа. Мобильная сеть и VPN не подходят.</summary>
     public static IEnumerable<LocalNetwork> Networks()

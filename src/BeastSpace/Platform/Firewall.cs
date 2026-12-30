@@ -8,6 +8,8 @@ public static class Firewall
 {
     private const string RuleName = "BeastSpace: мост";
     private const int Inbound = 1, Block = 0;
+    /// <summary>Своя подсеть, домашние диапазоны и Tailscale: телефон подключается и по VPN. Дальше всё равно нужен общий секрет.</summary>
+    private const string Trusted = "localsubnet,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10";
 
     private static readonly Lock Gate = new();
     private static bool _allowed;
@@ -26,7 +28,7 @@ public static class Firewall
             if (!VirtualDisplayDriver.IsAdministrator) { Log.Warn("Брандмауэр: нет прав администратора, правила для моста не добавлены."); return; }
             Delete();
             foreach (string protocol in new[] { "TCP", "UDP" })
-                if (Netsh($"add rule name=\"{RuleName}\" dir=in action=allow protocol={protocol} remoteip=localsubnet program=\"{Environment.ProcessPath}\"") is var code and not 0)
+                if (Netsh($"add rule name=\"{RuleName}\" dir=in action=allow protocol={protocol} remoteip={(protocol == "TCP" ? Trusted : "localsubnet")} program=\"{Environment.ProcessPath}\"") is var code and not 0)
                     Log.Warn($"Правило брандмауэра {protocol} не добавлено: код {code}.");
         }
     }

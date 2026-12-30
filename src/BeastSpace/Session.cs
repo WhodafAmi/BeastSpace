@@ -10,7 +10,7 @@ using BeastSpace.Rendering;
 namespace BeastSpace;
 
 /// <summary>Связывает настройки, драйвер мониторов, очки и рендер. Публичные методы вызываются из потока интерфейса.</summary>
-public sealed class Session : IDisposable, IBridgeOwner
+public sealed partial class Session : IDisposable, IBridgeOwner
 {
     public static readonly string ConfigPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "BeastSpace", "config.json");
     private readonly SemaphoreSlim _gate = new(1, 1);
@@ -225,6 +225,7 @@ public sealed class Session : IDisposable, IBridgeOwner
     {
         WatchDrift();
         WatchGlasses();
+        SendRemote();
         if (Glasses is HidGlasses hid) _ = hid.ReviveImuAsync();
         if (!await _gate.WaitAsync(0)) return;
         try
@@ -432,7 +433,8 @@ public sealed class Session : IDisposable, IBridgeOwner
     {
         DropBridge();
         Bridge = client;
-        client.Changed += () => Changed?.Invoke();
+        client.Changed += () => { if (client.Closed) ReleaseRemote(); Changed?.Invoke(); };
+        AttachRemote(client);
         BridgeError = "";
         Ask(null);
     }
@@ -556,6 +558,7 @@ public sealed class Session : IDisposable, IBridgeOwner
         if (Engine?.Target?.DeviceName.StartsWith(BridgeClient.DisplayPrefix) == true) CloseEngine();
         Bridge.Dispose();
         Bridge = null;
+        ReleaseRemote();
         if (Glasses is RemoteGlasses) Glasses = null;
         Changed?.Invoke();
     }

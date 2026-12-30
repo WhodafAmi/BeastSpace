@@ -91,6 +91,24 @@ public sealed class RenderEngine : IDisposable
     public void ClearHint() { lock (_hintGate) _hint = null; }
 
     public void SetScene(Scene scene) => _scene = scene;
+
+    private readonly Lock _headGate = new();
+    private Quaternion _head = Quaternion.Identity;
+
+    /// <summary>Куда попадает луч указки: курс и высота в градусах от центра пространства.</summary>
+    public GazePoint Aim(double yaw, double pitch)
+    {
+        var scene = _scene;
+        Quaternion head;
+        lock (_headGate) head = _head;
+        var ray = Pointing.Ray(yaw, pitch);
+        ResolvedScreen? hit = null;
+        Vector2 at = default;
+        // Ближние перекрывают дальние, как при отрисовке.
+        foreach (var s in scene.Screens.OrderByDescending(s => s.Config.Distance))
+            if (ScreenGeometry.HitTest(s.Config, s.Config.HeadLocked ? Quaternion.Conjugate(head) * ray : ray, scene.Workspace.Surface) is { } uv) (hit, at) = (s, uv);
+        return new GazePoint(hit?.Config.Id, hit is null ? at : StereoContent.ToSource(hit.Config, at), hit?.Area, yaw, pitch);
+    }
     public void Recenter() => Interlocked.Exchange(ref _recenter, 1);
 
     public Task<FrameImage> SnapshotAsync()
@@ -327,6 +345,7 @@ public sealed class RenderEngine : IDisposable
                 var head = view.Update(raw, pose.AngularVelocity.Length(), dt);
                 if (IsPreview && window is not null) head = Quaternion.Normalize(Quaternion.CreateFromYawPitchRoll(window.DragYaw, 0, 0) * head * Quaternion.CreateFromYawPitchRoll(0, window.DragPitch, 0));
 
+                lock (_headGate) _head = head;
                 ResolvedScreen? gaze = null;
                 Vector2 gazeUv = default;
                 foreach (var m in meshes)

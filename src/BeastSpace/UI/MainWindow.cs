@@ -93,6 +93,7 @@ public sealed class MainWindow : Window
         _session.Gaze.Hint += text => { if (_session.Engine is { } e) e.ShowHint(HintImage.Draw(text), 3.5); };
         _session.Gaze.Placed += s => { _selected = s; SceneMoved(); if (_nav.SelectedIndex == 0) ShowPage(); };
         _session.Changed += () => Dispatcher.BeginInvoke(Refresh);
+        _session.RemoteChanged += () => { _selected = null; _saveNeeded = true; ShowPage(); };
         _session.SettingsChanged += () => _saveNeeded = true;
         _session.Confirm = (request, cancel) => Dispatcher.InvokeAsync(() => PairWindow.AskAsync(this, request, cancel)).Task.Unwrap();
         _session.GlassesReported += (id, value) => Dispatcher.BeginInvoke(() => { if (_glassesRows.TryGetValue(id, out var row)) row.Show(value); });
@@ -672,14 +673,7 @@ public sealed class MainWindow : Window
         if (s.Source == ScreenSource.Physical && Session.Displays().FirstOrDefault(d => s.SourceName.Length > 0 ? d.DeviceName == s.SourceName : d.Primary) is { } host)
             (s.Width, s.Height, s.ScalePercent) = (host.Width, host.Height, DisplayManager.GetScale(host.DeviceName));
         s.SetPixelPerfect(Ws.FovDiagonal);
-        // Новый экран продолжает средний ряд вправо, потом влево, а когда по бокам далеко — встаёт сверху.
-        var row = Ws.Screens.Where(x => x is { Enabled: true, HeadLocked: false } && Math.Abs(x.Pitch) < 8).Select(x => SpaceLayout.BoxOf(x, Ws.Surface)).ToList();
-        if (row.Count > 0)
-        {
-            double half = SpaceLayout.BoxOf(s, Ws.Surface).HalfU, right = row.Max(b => b.U + b.HalfU), left = row.Min(b => b.U - b.HalfU);
-            (s.Yaw, s.Pitch) = right + half <= 90 ? (right + half + SpaceLayout.Gap, 0) : left - half >= -90 ? (left - half - SpaceLayout.Gap, 0) : (0, 30);
-        }
-        SpaceLayout.Resolve(s, Ws.Screens, Ws.Surface);
+        Layouts.Place(s, Ws.Screens, Ws.Surface);
         if (s.Source == ScreenSource.Virtual) s.Name = $"Монитор {Ws.Screens.Count + 1}";
         Ws.Screens.Add(s);
         _selected = s;

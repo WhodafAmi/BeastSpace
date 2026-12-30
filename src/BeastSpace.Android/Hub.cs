@@ -43,11 +43,25 @@ public sealed class PhoneScreenConfig
     }
 }
 
+/// <summary>Компьютер, к которому уже подключались: адреса запоминаются, чтобы позже попасть на него через VPN.</summary>
+public sealed class SavedComputer
+{
+    public string Id { get; set; } = "";
+    public string Name { get; set; } = "";
+    public List<string> Addresses { get; set; } = [];
+}
+
 public sealed class PhoneConfig
 {
     public BridgeConfig Bridge { get; set; } = new();
     public GlassesConfig Glasses { get; set; } = new();
     public PhoneScreenConfig Screen { get; set; } = new();
+    public List<SavedComputer> Computers { get; set; } = [];
+    /// <summary>Поток видео с компьютера, Мбит/с; 0 — по сети: дома больше, через VPN меньше.</summary>
+    public int Bitrate { get; set; }
+    /// <summary>Скорость тачпада.</summary>
+    public double PointerSpeed { get; set; } = 1.6;
+    public string Voice { get; set; } = "ru-RU";
 
     public static PhoneConfig Load(string path)
     {
@@ -62,6 +76,8 @@ public sealed class PhoneConfig
         // Телефон очки только отдаёт.
         c.Bridge.UseRemote = false;
         c.Screen.Normalize();
+        c.Computers = (c.Computers ?? []).Where(x => x is { Id: not null, Addresses.Count: > 0 }).Take(8).ToList();
+        c.PointerSpeed = double.IsFinite(c.PointerSpeed) ? Math.Clamp(c.PointerSpeed, 0.5, 5) : 1.6;
         return c;
     }
 
@@ -145,7 +161,8 @@ public sealed class Hub : IBridgeOwner
         // Мост только что придумал имя и код: без записи они менялись бы при каждом запуске.
         Save();
         Network = new Discovery(Beacon, AndroidHost.Networks);
-        Host.Changed += () => { Network.Announce(); Notify(); };
+        Host.Changed += () => { if (Host.Client is null) { Remote = null; _greeted = ""; } Network.Announce(); Notify(); };
+        Host.RemoteReceived += OnRemote;
         Network.Changed += Notify;
         Network.Called += OnCalled;
         _receiver = new Receiver(this);
@@ -277,6 +294,64 @@ public sealed class Hub : IBridgeOwner
         Notify();
     }
 
+    // ───────────── Пульт ─────────────
+
+    private string _greeted = "";
+    private volatile bool _wantStart;
+
+    /// <summary>Что сейчас на подключённом компьютере; null — не подключён или там старая версия.</summary>
+    public RemoteState? Remote { get; private set; }
+    /// <summary>Поток для нынешней сети, если человек не выбрал свой.</summary>
+    public int AutoBitrate { get; private set; } = 80;
+
+    public void Input(InputKind kind, int a = 0, int b = 0, string text = "") => Host.Send(BridgeMessage.Input, new BeastSpace.Core.RemoteInput(kind, a, b, text).Pack());
+    public void Command(string op, string id = "", string value = "", double number = 0) => Host.Send(BridgeMessage.Command, JsonSerializer.SerializeToUtf8Bytes(new RemoteCommand(op, id, value, number)));
+
+    private void OnRemote(byte[] data)
+    {
+        RemoteState? state;
+        try { state = JsonSerializer.Deserialize<RemoteState>(data); }
+        catch (JsonException e) { Log.Warn($"Пульт: {e.Message}"); return; }
+        if (state is not { Screens: not null, Addresses: not null, Id: not null } || Host.Client is not { } client) return;
+        _ui.Post(() =>
+        {
+            if (Host.Client != client) return;
+            Remote = state;
+            if (_greeted != client)
+            {
+                _greeted = client;
+                string used = client[..client.LastIndexOf(':')];
+                Remember(state, used);
+                // Через VPN канал узкий: большой поток копил бы задержку.
+                bool home = System.Net.IPAddress.TryParse(used, out var ip) && AndroidHost.Networks().Any(n => SameNetwork(n, ip));
+                AutoBitrate = home ? 80 : 20;
+                Command("bitrate", number: Config.Bitrate > 0 ? Config.Bitrate : AutoBitrate);
+                if (_wantStart && !state.Showing) Command("start");
+                _wantStart = false;
+            }
+            Notify();
+        });
+    }
+
+    private static bool SameNetwork(LocalNetwork n, System.Net.IPAddress ip)
+    {
+        byte[] a = n.Address.GetAddressBytes(), b = ip.GetAddressBytes(), m = n.Mask.GetAddressBytes();
+        return b.Length == 4 && Enumerable.Range(0, 4).All(i => (a[i] & m[i]) == (b[i] & m[i]));
+    }
+
+    private void Remember(RemoteState state, string used)
+    {
+        var old = Config.Computers.FirstOrDefault(c => c.Id == state.Id);
+        var addresses = state.Addresses.Prepend(used).Concat(old?.Addresses ?? []).Distinct().Take(8).ToList();
+        Config.Computers.RemoveAll(c => c.Id == state.Id || c.Id.Length == 0 && c.Addresses.Contains(used));
+        Config.Computers.Insert(0, new SavedComputer { Id = state.Id, Name = state.Name, Addresses = addresses });
+        Save();
+    }
+
+    /// <summary>Подключается к компьютеру по запомненным или введённым адресам: так он доступен и через VPN.</summary>
+    public Task ConnectAsync(SavedComputer computer, Action<string> digits, CancellationToken cancel) =>
+        GiveAsync(new BridgeDevice(computer.Id, computer.Name, Version(_app), BridgeConfig.Protocol, BridgeConfig.DefaultPort, false, false, false, computer.Addresses), digits, cancel);
+
     // ───────────── Мост ─────────────
 
     async Task<bool> IBridgeOwner.ConfirmAsync(PairRequest request, CancellationToken cancel)
@@ -314,6 +389,7 @@ public sealed class Hub : IBridgeOwner
     public async Task GiveAsync(BridgeDevice device, Action<string> digits, CancellationToken cancel)
     {
         if (Interlocked.Exchange(ref _offering, 1) == 1) throw new InvalidOperationException("Подключение уже идёт.");
+        _wantStart = true;
         try { await Task.Run(() => Host.OfferAsync(device, true, digits, cancel), CancellationToken.None); }
         finally { Volatile.Write(ref _offering, 0); }
     }

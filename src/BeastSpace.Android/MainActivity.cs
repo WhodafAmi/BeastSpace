@@ -25,7 +25,7 @@ namespace BeastSpace.Droid;
 public sealed class MainActivity : Activity
 {
     private const int AskProjection = 7;
-    private static readonly Color Back = Color.Rgb(0x16, 0x19, 0x1F), Card = Color.Rgb(0x23, 0x27, 0x2F), Ink = Color.Rgb(0xEE, 0xF1, 0xF5), Soft = Color.Rgb(0x9A, 0xA4, 0xB2), Accent = Color.Rgb(0x2D, 0x9C, 0xFF), Warn = Color.Rgb(0xFF, 0xB0, 0x3A), Good = Color.Rgb(0x4D, 0xD8, 0x7A);
+    internal static readonly Color Back = Color.Rgb(0x16, 0x19, 0x1F), Card = Color.Rgb(0x23, 0x27, 0x2F), Ink = Color.Rgb(0xEE, 0xF1, 0xF5), Soft = Color.Rgb(0x9A, 0xA4, 0xB2), Accent = Color.Rgb(0x2D, 0x9C, 0xFF), Warn = Color.Rgb(0xFF, 0xB0, 0x3A), Good = Color.Rgb(0x4D, 0xD8, 0x7A);
     private readonly Handler _ui = new(Looper.MainLooper!);
     private Hub? _hub;
     private LinearLayout _page = null!, _computers = null!, _levels = null!;
@@ -36,6 +36,8 @@ public sealed class MainActivity : Activity
     private PairQuestion? _asked;
     private FrameLayout _root = null!;
     private View? _pocket;
+    private ControlView? _control;
+    private Button _remote = null!;
 
     protected override void OnCreate(Bundle? state)
     {
@@ -72,9 +74,9 @@ public sealed class MainActivity : Activity
 
     // ───────────── Вид ─────────────
 
-    private int Dp(double v) => (int)(v * Resources!.DisplayMetrics!.Density + 0.5);
+    internal int Dp(double v) => (int)(v * Resources!.DisplayMetrics!.Density + 0.5);
 
-    private TextView Label(string text, float size = 15, Color? color = null, bool bold = false)
+    internal TextView Label(string text, float size = 15, Color? color = null, bool bold = false)
     {
         var t = new TextView(this) { Text = text };
         t.SetTextSize(Android.Util.ComplexUnitType.Sp, size);
@@ -84,7 +86,7 @@ public sealed class MainActivity : Activity
         return t;
     }
 
-    private Button Push(string text, Action click, bool accent = false)
+    internal Button Push(string text, Action click, bool accent = false)
     {
         var b = new Button(this) { Text = text };
         b.SetAllCaps(false);
@@ -107,7 +109,7 @@ public sealed class MainActivity : Activity
         return box;
     }
 
-    private LinearLayout Slider(string title, double min, double max, double step, double value, string unit, Action<double> set)
+    internal LinearLayout Slider(string title, double min, double max, double step, double value, string unit, Action<double> set)
     {
         var box = new LinearLayout(this) { Orientation = Orientation.Vertical };
         string Show(double v) => $"{title}: {v.ToString(step >= 1 ? "0" : step >= 0.1 ? "0.0" : "0.00")}{unit}";
@@ -119,7 +121,7 @@ public sealed class MainActivity : Activity
         return box;
     }
 
-    private LinearLayout Choice<T>(string title, IReadOnlyList<(T Value, string Name)> items, T value, Action<T> set)
+    internal LinearLayout Choice<T>(string title, IReadOnlyList<(T Value, string Name)> items, T value, Action<T> set)
     {
         var box = new LinearLayout(this) { Orientation = Orientation.Vertical };
         box.AddView(Label(title, 14, Soft));
@@ -153,6 +155,8 @@ public sealed class MainActivity : Activity
         var pc = Section("Компьютер");
         pc.AddView(_bridge = Label("", 14, Soft));
         pc.AddView(_computers = new LinearLayout(this) { Orientation = Orientation.Vertical });
+        pc.AddView(_remote = Push("Пульт: тачпад, указка, клавиатура, экраны", OpenControl, true));
+        pc.AddView(Push("Подключиться по адресу (VPN)", AskAddress));
         pc.AddView(_release = Push("Забрать очки", () => _hub?.Host.Release()));
         pc.AddView(Push("Код для подключения вручную", ShowCode));
 
@@ -232,8 +236,9 @@ public sealed class MainActivity : Activity
         Put(_bridge, h.Host.Client is not null
             ? $"Очками пользуется {h.Host.ClientName}.{(stats is null ? " Жду картинку." : $" В очках {stats.Fps:F0} кадр/с, с компьютера {stats.DecodedFps:F0}, опозданий {h.Host.Viewer?.Stalls}.")}"
             : g is null ? "Сначала подключите очки." : "Откройте BeastSpace на компьютере в той же сети и выберите там этот телефон — или отдайте очки отсюда.");
-        _release.Visibility = h.Host.Client is null ? ViewStates.Gone : ViewStates.Visible;
-        string listed = string.Join(';', h.Network.Devices.Select(d => d.Key)) + h.Host.ClientId + (g is not null);
+        _remote.Visibility = _release.Visibility = h.Host.Client is null ? ViewStates.Gone : ViewStates.Visible;
+        if (h.Host.Client is null) CloseControl(); else _control?.Refresh();
+        string listed = string.Join(';', h.Network.Devices.Select(d => d.Key)) + h.Host.ClientId + (g is not null) + string.Join(';', h.Config.Computers.Select(c => c.Id + c.Name));
         if (listed != _listed) { _listed = listed; FillComputers(h, g is not null); }
 
         Put(_screenState, h.SceneError);
@@ -259,7 +264,13 @@ public sealed class MainActivity : Activity
             _computers.AddView(Label($"{d.Name}{(mine ? " — подключён" : "")}", 15, mine ? Good : Ink));
             if (!mine && glasses) _computers.AddView(Push("Отдать очки", () => Give(d), true));
         }
-        if (h.Network.Devices.Count == 0) _computers.AddView(Label("В этой сети компьютеров с BeastSpace пока не видно.", 13, Soft));
+        foreach (var c in h.Config.Computers.Where(c => h.Network.Devices.All(d => d.Id != c.Id)))
+        {
+            bool mine = c.Id == h.Host.ClientId;
+            _computers.AddView(Label($"{(c.Name.Length > 0 ? c.Name : c.Addresses[0])} — {(mine ? "подключён" : "запомнен")}", 15, mine ? Good : Ink));
+            if (glasses && h.Host.Client is null) _computers.AddView(Push("Подключиться (и через VPN)", () => Connect(c), true));
+        }
+        if (h.Network.Devices.Count == 0 && h.Config.Computers.Count == 0) _computers.AddView(Label("В этой сети компьютеров с BeastSpace пока не видно.", 13, Soft));
     }
 
     private async void FillLevels(GlassesLink g)
@@ -283,12 +294,53 @@ public sealed class MainActivity : Activity
         new AlertDialog.Builder(this).SetTitle("Код этого телефона")!.SetMessage($"{h.Host.Code}\n\nВведите его на компьютере: «Мост» → «Подключиться по коду». Кто знает код, сможет взять ваши очки, поэтому никому его не показывайте.")!.SetPositiveButton("Закрыть", (_, _) => { })!.Show();
     }
 
-    private async void Give(BridgeDevice device)
+    private void Give(BridgeDevice device) => Link(device.Name, (h, digits, cancel) => h.GiveAsync(device, digits, cancel));
+    private void Connect(SavedComputer c) => Link(c.Name.Length > 0 ? c.Name : c.Addresses[0], (h, digits, cancel) => h.ConnectAsync(c, digits, cancel));
+
+    private void AskAddress()
+    {
+        if (_hub is not { } h) return;
+        if (h.Glasses is null) { Tell("Сначала подключите очки."); return; }
+        var box = new EditText(this) { Hint = "например 100.101.102.103" };
+        box.InputType = Android.Text.InputTypes.ClassText | Android.Text.InputTypes.TextVariationUri;
+        new AlertDialog.Builder(this).SetTitle("Адрес компьютера")!.SetMessage("Адрес в VPN или домашней сети. Первый раз на компьютере нужно разрешить подключение.")!.SetView(box)!
+            .SetPositiveButton("Подключиться", (_, _) => { if (box.Text?.Trim() is { Length: > 0 } a) Connect(new SavedComputer { Addresses = [a] }); })!.SetNegativeButton("Отмена", (_, _) => { })!.Show();
+    }
+
+    private void OpenControl()
+    {
+        if (_hub is not { } h || _control is not null) return;
+        _control = new ControlView(this, h, CloseControl);
+        _root.AddView(_control);
+        RequestedOrientation = ScreenOrientation.Portrait;
+    }
+
+    private void CloseControl()
+    {
+        if (_control is null) return;
+        _control.Close();
+        _root.RemoveView(_control);
+        _control = null;
+        RequestedOrientation = ScreenOrientation.Unspecified;
+    }
+
+    public override bool DispatchKeyEvent(KeyEvent? e) => e is not null && _control?.Key(e) == true || base.DispatchKeyEvent(e);
+
+    public override void OnWindowFocusChanged(bool hasFocus)
+    {
+        base.OnWindowFocusChanged(hasFocus);
+        if (hasFocus) _control?.CaptureMouse();
+    }
+
+    protected override void OnPause() { _control?.Pause(); base.OnPause(); }
+    protected override void OnResume() { base.OnResume(); _control?.Resume(); }
+
+    private async void Link(string name, Func<Hub, Action<string>, CancellationToken, Task> connect)
     {
         if (_hub is not { } h) return;
         using var cancel = new CancellationTokenSource();
-        var dialog = new AlertDialog.Builder(this).SetTitle(device.Name)!.SetMessage("Подключаюсь…")!.SetNegativeButton("Отмена", (_, _) => cancel.Cancel())!.SetCancelable(false)!.Show()!;
-        try { await h.GiveAsync(device, digits => _ui.Post(() => dialog.SetMessage($"Сверьте цифры на компьютере и разрешите там подключение:\n\n{digits}")), cancel.Token); }
+        var dialog = new AlertDialog.Builder(this).SetTitle(name)!.SetMessage("Подключаюсь…")!.SetNegativeButton("Отмена", (_, _) => cancel.Cancel())!.SetCancelable(false)!.Show()!;
+        try { await connect(h, digits => _ui.Post(() => dialog.SetMessage($"Сверьте цифры на компьютере и разрешите там подключение:\n\n{digits}")), cancel.Token); }
         catch (Exception e) when (cancel.IsCancellationRequested) { Log.Info($"Отдать очки: отменено ({e.GetType().Name})."); }
         catch (Exception e) { Log.Warn($"Отдать очки: {e.Message}"); if (!IsFinishing) Tell(e.Message); }
         if (!IsDestroyed) dialog.Dismiss();
@@ -319,6 +371,7 @@ public sealed class MainActivity : Activity
     protected override void OnActivityResult(int request, Result result, Intent? data)
     {
         base.OnActivityResult(request, result, data);
+        if (request == ControlView.AskVoice && result == Result.Ok) _control?.Heard(data?.GetStringArrayListExtra(Android.Speech.RecognizerIntent.ExtraResults)?.FirstOrDefault());
         if (request == AskProjection && result == Result.Ok && data is not null) GlassesService.ShowPhone(this, (int)result, data);
     }
 
@@ -386,6 +439,7 @@ public sealed class MainActivity : Activity
 #pragma warning restore CS0672
     {
         if (_pocket is not null) return;
+        if (_control is not null) { CloseControl(); return; }
         MoveTaskToBack(true);
     }
 #pragma warning restore CA1422

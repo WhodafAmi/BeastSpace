@@ -26,6 +26,18 @@ public static class Layouts
     ];
 
     /// <param name="host">Настоящие экраны компьютера: встают рядом под остальными.</param>
+    /// <summary>Место для нового экрана: продолжает средний ряд вправо, потом влево, а когда по бокам далеко — встаёт сверху.</summary>
+    public static void Place(ScreenConfig s, IReadOnlyList<ScreenConfig> screens, SpaceSurface surface)
+    {
+        var row = screens.Where(x => x is { Enabled: true, HeadLocked: false } && Math.Abs(x.Pitch) < 8).Select(x => SpaceLayout.BoxOf(x, surface)).ToList();
+        if (row.Count > 0)
+        {
+            double half = SpaceLayout.BoxOf(s, surface).HalfU, right = row.Max(b => b.U + b.HalfU), left = row.Min(b => b.U - b.HalfU);
+            (s.Yaw, s.Pitch) = right + half <= 90 ? (right + half + SpaceLayout.Gap, 0) : left - half >= -90 ? (left - half - SpaceLayout.Gap, 0) : (0, 30);
+        }
+        SpaceLayout.Resolve(s, screens, surface);
+    }
+
     public static List<ScreenConfig> Build(string id, int hz, SpaceSurface surface = SpaceSurface.Cylinder, IReadOnlyList<ScreenConfig>? host = null, double fovDiagonal = 58)
     {
         if (hz <= 0) hz = 60;

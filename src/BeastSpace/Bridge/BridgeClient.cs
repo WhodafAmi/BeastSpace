@@ -15,7 +15,6 @@ public sealed class BridgeClient : IDisposable
     /// <summary>Начало имени дисплея, который на самом деле находится на другом компьютере.</summary>
     public const string DisplayPrefix = "BRIDGE#";
     private readonly BridgeConnection _link;
-    private readonly int _bitrate;
     private readonly Timer _ping;
     private volatile BridgeVideoStream? _stream;
 
@@ -30,11 +29,23 @@ public sealed class BridgeClient : IDisposable
     public double TakeWorstMs() => _stream?.TakeWorstMs() ?? 0;
     public string Remote => _link.Remote;
     public event Action? Changed;
+    /// <summary>Мышь, клавиатура и указка телефона; из сетевого потока.</summary>
+    public event Action<RemoteInput>? Input;
+    /// <summary>Настройка с пульта телефона; из сетевого потока.</summary>
+    public event Action<RemoteCommand>? Command;
+    /// <summary>Поток видео, Мбит/с. Действует со следующего начала показа.</summary>
+    public int Bitrate { get; set; }
+
+    public void SendRemote(RemoteState state)
+    {
+        byte[] data = JsonSerializer.SerializeToUtf8Bytes(state);
+        _ = Task.Run(() => Send(() => _link.Send(BridgeMessage.Remote, data.AsSpan())));
+    }
 
     private BridgeClient(BridgeConnection link, int bitrate)
     {
         _link = link;
-        _bitrate = bitrate;
+        Bitrate = bitrate;
         new Thread(ReceiveLoop) { IsBackground = true, Name = "Мост: приём", Priority = ThreadPriority.Highest }.Start();
         _ping = new Timer(_ => Send(() => _link.Send(BridgeMessage.Ping, [])), null, 1000, 1000);
         Log.Info($"Мост: подключён к {link.Remote}.");
@@ -103,7 +114,7 @@ public sealed class BridgeClient : IDisposable
     }
 
     public BridgeVideoStream OpenVideo(ID3D11Device device, ID3D11DeviceContext context, int width, int height, int hz) =>
-        _stream = new BridgeVideoStream(this, device, context, new BridgeVideo { Width = width, Height = height, Hz = hz }, _bitrate);
+        _stream = new BridgeVideoStream(this, device, context, new BridgeVideo { Width = width, Height = height, Hz = hz }, Bitrate);
 
     private void ReceiveLoop()
     {
@@ -114,6 +125,8 @@ public sealed class BridgeClient : IDisposable
                 using var packet = _link.Receive();
                 switch (packet.Type)
                 {
+                    case BridgeMessage.Input: if (RemoteInput.Parse(packet.Data) is { } input) Input?.Invoke(input); break;
+                    case BridgeMessage.Command: if (JsonSerializer.Deserialize<RemoteCommand>(packet.Data) is { Op: not null } command) Command?.Invoke(command); break;
                     case BridgeMessage.TraceResult: _trace?.TrySetResult(packet.Data.ToArray()); break;
                     case BridgeMessage.Pose: Glasses?.SetPose(packet.Read<BridgePose>()); break;
                     case BridgeMessage.VideoAck: _stream?.Acknowledge(packet.Read<int>()); break;

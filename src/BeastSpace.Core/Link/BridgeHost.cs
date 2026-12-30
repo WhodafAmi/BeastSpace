@@ -69,6 +69,19 @@ public sealed class BridgeHost : IDisposable
     private volatile bool _kept;
 
     public event Action? Changed;
+    /// <summary>Состояние компьютера для пульта (JSON); приходит из сетевого потока.</summary>
+    public event Action<byte[]>? RemoteReceived;
+    private readonly System.Threading.Channels.Channel<(BridgeMessage Type, byte[] Data)> _outbox =
+        System.Threading.Channels.Channel.CreateBounded<(BridgeMessage, byte[])>(new System.Threading.Channels.BoundedChannelOptions(256) { FullMode = System.Threading.Channels.BoundedChannelFullMode.DropOldest });
+
+    /// <summary>Ввод и настройки с пульта. Из любого потока, не ждёт сеть и сохраняет порядок.</summary>
+    public void Send(BridgeMessage type, byte[] data) { if (_client is not null) _outbox.Writer.TryWrite((type, data)); }
+
+    private async Task SendLoop()
+    {
+        await foreach (var (type, data) in _outbox.Reader.ReadAllAsync())
+            if (_client is { } c) TrySend(c, () => c.Send(type, data.AsSpan()));
+    }
     public IBridgeViewer? Viewer => _viewer;
     /// <summary>Адрес подключённого компьютера.</summary>
     public string? Client => _client?.Remote;
@@ -88,6 +101,7 @@ public sealed class BridgeHost : IDisposable
         Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
         _certificate = CreateCertificate();
         _ = AcceptLoop();
+        _ = Task.Run(SendLoop);
         _pump = new Thread(PumpLoop) { IsBackground = true, Name = "Мост: датчики", Priority = ThreadPriority.Highest };
         _pump.Start();
         Log.Info($"Мост ждёт подключений на порту {Port}, адрес {_platform.LocalAddress()}.");
@@ -276,7 +290,8 @@ public sealed class BridgeHost : IDisposable
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancel, _cancel.Token);
         try
         {
-            if (_config.Trusted.FirstOrDefault(p => p.Id == device.Id) is { } known && await TryOfferAsync(device, known.Secret, mine, stop.Token)) return;
+            // По адресу, введённому вручную, номер компьютера ещё неизвестен: узнаём знакомого по адресу.
+            if (_config.Trusted.FirstOrDefault(p => device.Id.Length > 0 ? p.Id == device.Id : device.Addresses.Contains(p.Address)) is { } known && await TryOfferAsync(device, known.Secret, mine, stop.Token)) return;
             string secret = await PairOfferAsync(device, mine, digits, stop.Token);
             if (!await TryOfferAsync(device, secret, mine, stop.Token)) throw new BridgeRefusedException(BridgeAnswer.Unknown);
         }
@@ -300,10 +315,11 @@ public sealed class BridgeHost : IDisposable
         if (welcome.Answer != BridgeAnswer.Ok) throw new BridgeRefusedException(welcome.Answer);
         // До этой проверки просьбе не верим: визитку мог прислать кто угодно.
         if (!CryptographicOperations.FixedTimeEquals(proof, BridgeCode.Proof(secret, "offer accepted", door.CertificateHash))) throw new AuthenticationException("Тот компьютер не подтвердил, что это он.");
-        bool give = await MayGiveAsync(mine || welcome.Take, device.Id);
+        string id = device.Id.Length > 0 ? device.Id : welcome.Id;
+        bool give = await MayGiveAsync(mine || welcome.Take, id);
         await door.SendAsync(new byte[BridgeDoor.BlockSize], Welcome(give ? BridgeAnswer.Ok : BridgeAnswer.Busy), limit.Token);
         if (!give) throw new BridgeRefusedException(BridgeAnswer.Busy);
-        Adopt(door.ToConnection(), device.Id, welcome.Name);
+        Adopt(door.ToConnection(), id, welcome.Name);
         return true;
     }
 
@@ -345,7 +361,7 @@ public sealed class BridgeHost : IDisposable
             }
             finally { Volatile.Write(ref _asking, 0); }
         }
-        _config.Trust(new BridgePeer { Id = device.Id, Name = BridgeBeacon.CleanName(welcome.Name), Address = door.Address, Port = device.Port, Secret = secret });
+        _config.Trust(new BridgePeer { Id = device.Id.Length > 0 ? device.Id : welcome.Id, Name = BridgeBeacon.CleanName(welcome.Name), Address = door.Address, Port = device.Port, Secret = secret });
         _owner.SettingsChanged();
         return secret;
     }
@@ -416,6 +432,7 @@ public sealed class BridgeHost : IDisposable
                             ushort sequence = MemoryMarshal.Read<ushort>(packet.Data), id = MemoryMarshal.Read<ushort>(packet.Data[2..]);
                             _ = AnswerAsync(c, sequence, id, packet.Data[4..].ToArray());
                             break;
+                        case BridgeMessage.Remote: RemoteReceived?.Invoke(packet.Data.ToArray()); break;
                         case BridgeMessage.TraceRequest when packet.Length == 0:
                             if (Interlocked.CompareExchange(ref _tracing, 1, 0) == 0) _ = ReplyTraceAsync(c);
                             break;
@@ -589,6 +606,7 @@ public sealed class BridgeHost : IDisposable
     {
         lock (_gate) { _cancel.Cancel(); }
         _listener.Stop();
+        _outbox.Writer.TryComplete();
         Interlocked.Exchange(ref _client, null)?.Dispose();
         CloseViewer();
         _wake.Set();
