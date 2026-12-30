@@ -189,6 +189,10 @@ public sealed class RenderEngine : IDisposable
         var (panelWidth, panelHeight) = _target is { } panel ? (panel.Width, panel.Height) : (1, 1);
         double detail = Reprojection.FitDetail(panelWidth, panelHeight, _target?.Hz ?? 60, _scene.Stereo, _bridge?.Detail ?? 1);
         var (videoWidth, videoHeight) = Reprojection.FrameSize(panelWidth, panelHeight, _scene.Stereo, detail);
+        // Хозяин умеет расставить экраны сам: шлём их плоскими, а поворот головы считает он. Узору калибровки нужен готовый вид.
+        bool WantAtlas() => _bridge?.State?.Atlas == true && Pattern is null;
+        bool atlas = WantAtlas();
+        if (atlas) (videoWidth, videoHeight) = (Atlas.Width, Atlas.Height);
         using var video = _bridge?.OpenVideo(device, context, videoWidth, videoHeight, _target!.Hz);
         using var frame = video is null ? null : device.CreateTexture2D(new Texture2DDescription(Format.B8G8R8A8_UNorm, (uint)videoWidth, (uint)videoHeight, 1, 1, BindFlags.RenderTarget | BindFlags.ShaderResource));
         using var pacer = video is null ? null : new PreciseTimer(_target!.Hz);
@@ -206,7 +210,10 @@ public sealed class RenderEngine : IDisposable
         var retry = new Dictionary<string, (long At, int Failures, string Error)>();
         var polled = new Dictionary<string, long>();
         var meshes = new List<SpacePanel>();
-        (Quaternion Head, long Frames, Scene? Scene, ScreenHighlight Highlight, object? Hint, CalibrationPattern? Pattern) drawn = default;
+        (Quaternion Head, long Frames, Scene? Scene, ScreenHighlight Highlight, object? Hint, CalibrationPattern? Pattern, string? Gaze) drawn = default;
+        using var tile = atlas ? device.CreateBuffer(FlatTile(), BindFlags.VertexBuffer, ResourceUsage.Immutable) : null;
+        (Scene? Scene, object? Hint) laid = default;
+        ((int X, int Y, int Width, int Height) Place, SpacePanel Panel)[] tiles = [];
         (FrameImage Image, StillImage Texture, SpacePanel Panel)? hint = null;
         bool slot = false;
         int skipped = 0;
@@ -317,6 +324,7 @@ public sealed class RenderEngine : IDisposable
                 // Позу берём последней, чтобы задержка от движения до картинки была минимальной.
                 var ws = scene.Workspace;
                 var pattern = Pattern;
+                if (atlas != WantAtlas()) return true;
                 var pose = keeper.Take(_poseSource(), view, ws.RecenterPitch);
                 long now = Stopwatch.GetTimestamp();
                 float dt = Math.Clamp((float)Stopwatch.GetElapsedTime(previous, now).TotalSeconds, 0.0005f, 0.1f);
@@ -367,14 +375,26 @@ public sealed class RenderEngine : IDisposable
                 }
                 seen = head;
                 var highlight = Highlight;
+                bool relaid = atlas && !(ReferenceEquals(laid.Scene, scene) && ReferenceEquals(laid.Hint, hint?.Image));
+                if (relaid)
+                {
+                    laid = (scene, hint?.Image);
+                    SpacePanel[] panels = hint is { } shownHint ? [.. meshes, shownHint.Panel] : [.. meshes];
+                    var places = Atlas.Place([.. panels.Select(p => (p.Screen.Config.Width, p.Screen.Config.Height))]);
+                    tiles = [.. panels.Select((p, i) => (places[i], p))];
+                    video!.SendLayout(new AtlasLayout(0, ws.Surface, ws.IpdMm, ws.NeckModel, ws.SwapEyes, ws.Background, ws.BackgroundBrightness,
+                        [.. tiles.Select(t => new AtlasScreen(t.Panel.Screen.Config, t.Place.Width / (float)Atlas.Width, t.Place.Height / (float)Atlas.Height, t.Place.X / (float)Atlas.Width, t.Place.Y / (float)Atlas.Height))]));
+                }
                 sky.Prepare(context, ws);
                 long captured = sky.Version;
                 foreach (var c in captures.Values) captured += c.Frames;
                 // Голова неподвижна и на экранах ничего не изменилось: прежний кадр ещё верен, видеокарта отдыхает.
                 // Через мост доворот идёт там же, где очки, поэтому малые повороты нового кадра не требуют. Но сначала несколько
                 // кадров подряд доводят чёткость картинки у кодировщика, а дальше кадр уходит хотя бы десять раз в секунду.
-                bool unchanged = target is not null && _snapshot is null && ReferenceEquals(drawn.Scene, scene) && drawn.Frames == captured && drawn.Highlight == highlight && ReferenceEquals(drawn.Hint, hint?.Image) && ReferenceEquals(drawn.Pattern, pattern)
-                    && AngleBetween(drawn.Head, head) < (video is null ? 0.00008f : 0.003f);
+                // В общем кадре поворот головы ничего не меняет: новый нужен, только когда переехал центр или взгляд.
+                var turnedTo = atlas ? view.Reference : head;
+                bool unchanged = target is not null && _snapshot is null && !relaid && (!atlas || drawn.Gaze == gaze?.Config.Id) && ReferenceEquals(drawn.Scene, scene) && drawn.Frames == captured && drawn.Highlight == highlight && ReferenceEquals(drawn.Hint, hint?.Image) && ReferenceEquals(drawn.Pattern, pattern)
+                    && AngleBetween(drawn.Head, turnedTo) < (video is null ? 0.00008f : 0.003f);
                 still = unchanged ? still + 1 : 0;
                 if (unchanged && (video is null || still > 12 && Stopwatch.GetElapsedTime(sentAt).TotalMilliseconds < 100))
                 {
@@ -385,7 +405,7 @@ public sealed class RenderEngine : IDisposable
                     continue;
                 }
                 // Пока картинка «та же», угол отсчитывается от последнего нарисованного кадра, а не от предыдущего такта.
-                drawn = (head, captured, scene, highlight, hint?.Image, pattern);
+                drawn = (turnedTo, captured, scene, highlight, hint?.Image, pattern, gaze?.Config.Id);
                 sentAt = now;
 
                 context.ClearRenderTargetView(target, new Color4(0, 0, 0, 1));
@@ -393,17 +413,44 @@ public sealed class RenderEngine : IDisposable
                 float eyeWidth = bufferWidth / (float)eyes;
                 double zoom = (pattern is null ? ws.Zoom : 100) * (IsPreview && window is not null ? window.PreviewZoom : 1);
                 float marginX = 1, marginY = 1, tanX, tanY, offsetX = MathF.Tan((float)(ws.OffsetX * Math.PI / 180)), offsetY = MathF.Tan((float)(ws.OffsetY * Math.PI / 180));
-                if (video is not null) (marginX, marginY) = ((float)(bufferWidth / (panelWidth * detail)), (float)(bufferHeight / (panelHeight * detail)));
+                if (video is not null && !atlas) (marginX, marginY) = ((float)(bufferWidth / (panelWidth * detail)), (float)(bufferHeight / (panelHeight * detail)));
                 tanX = ScreenGeometry.TanHalfHorizontal(ws.FovDiagonal) / (float)(zoom / 100);
-                tanY = tanX * (bufferHeight / marginY) / (eyeWidth / marginX);
+                // Общий кадр своих пропорций поля зрения не имеет: они от дисплея очков.
+                tanY = atlas ? tanX * panelHeight * eyes / panelWidth : tanX * (bufferHeight / marginY) / (eyeWidth / marginX);
                 var projection = ScreenGeometry.ProjectionFromTangents(tanX * marginX, tanY * marginY, offsetX, offsetY);
-                seenRadius = MathF.Atan(MathF.Sqrt(tanX * tanX * marginX * marginX + tanY * tanY * marginY * marginY)) * 180 / MathF.PI + 6 + pose.AngularVelocity.Length() * 6;
+                seenRadius = MathF.Atan(MathF.Sqrt(tanX * tanX * marginX * marginX + tanY * tanY * marginY * marginY)) * 180 / MathF.PI + 6 + pose.AngularVelocity.Length() * 6
+                    // Хозяин общего кадра поворачивает голову раньше, чем мы об этом узнаём: захватываем и то, что сбоку.
+                    + (atlas ? 40 : 0);
                 float pixels = eyeWidth / marginX / (2 * tanX);
-                foreach (var m in meshes)
+                if (!atlas) foreach (var m in meshes)
                     if (m.IsVisible(head, seenRadius) && captures.TryGetValue(m.Screen.Key, out var c) && m.IsShrunk(c, pixels)) c.EnsureMips(context);
                 var bars = pattern?.Bars(tanX, eyeWidth / marginX / (bufferHeight / marginY), ws.IpdMm);
                 var kernel = TextFilter.Weights(ws.Sharpness) with { W = ws.CleanText ? 1 : 0 };
-                for (int eye = 0; eye < eyes; eye++)
+                if (atlas)
+                {
+                    gpu.Begin(context, target!);
+                    foreach (var (place, tiled) in tiles)
+                    {
+                        var s = tiled.Screen;
+                        ScreenCapture? c = hint is { } own && ReferenceEquals(own.Panel, tiled) ? own.Texture : captures.GetValueOrDefault(s.Key);
+                        if (c?.View is null) continue;
+                        bool shrunk = c.Width > place.Width * 2;
+                        if (shrunk) { c.EnsureMips(context); gpu.Begin(context, target!); }
+                        bool focused = ReferenceEquals(s, gaze), marked = highlight.Id is null ? focused : highlight.Id == s.Config.Id;
+                        context.RSSetViewport(new Viewport(place.X, place.Y, place.Width, place.Height));
+                        gpu.Draw(context, tile!, c, new ScreenConstants
+                        {
+                            Transform = Matrix4x4.Identity,
+                            Tone = new((float)ws.Brightness / 100, (float)ws.Contrast / 100, (float)ws.Saturation / 100, (float)Math.Max(0.1, ws.Gamma / 100)),
+                            Look = new((float)ws.Warmth / 100, 0, (float)s.Config.Opacity / 100, focused || s.Config.HeadLocked ? 0 : (float)ws.DimUnfocused / 100),
+                            Size = new(c.Width, c.Height, marked ? 6 : ws.FocusBorder && focused ? 3 : 0, shrunk ? 1 : 0),
+                            Frame = marked && highlight.Grabbed ? new(1, 0.6f, 0.1f, 1) : new(0.15f, 0.65f, 1, 1),
+                            Kernel = s.Config.Content == ScreenContent.Flat ? kernel : kernel with { W = 0 },
+                            Part = new(1, 1, 0, 0),
+                        });
+                    }
+                }
+                else for (int eye = 0; eye < eyes; eye++)
                 {
                     context.RSSetViewport(new Viewport(eye * eyeWidth, 0, eyeWidth, bufferHeight));
                     // Номер глаза, для которого рисуем, и место его кадра обычно совпадают.
@@ -447,7 +494,7 @@ public sealed class RenderEngine : IDisposable
                     video.Submit(frame!, new FrameMeta
                     {
                         Head = head, Reference = view.Reference, Smoothing = (float)ws.Smoothing / 100, PredictionSeconds = (float)ws.PredictionMs / 1000,
-                        Flags = (view.LockRoll ? FrameFlags.LockRoll : 0) | (view.Mode == FollowMode.HeadLocked || pattern is { HeadLocked: true } ? FrameFlags.HeadLocked : 0) | (eyes == 2 ? FrameFlags.Stereo : 0),
+                        Flags = (atlas ? FrameFlags.Atlas : 0) | (view.LockRoll ? FrameFlags.LockRoll : 0) | (view.Mode == FollowMode.HeadLocked || pattern is { HeadLocked: true } ? FrameFlags.HeadLocked : 0) | (eyes == 2 ? FrameFlags.Stereo : 0),
                         TanX = tanX, TanY = tanY, OffsetX = offsetX, OffsetY = offsetY, MarginX = marginX, MarginY = marginY,
                     });
                 else (tearing ? swap!.Present(0, PresentFlags.AllowTearing) : swap!.Present(ws.HalfRate ? 2u : 1u, PresentFlags.None)).CheckError();
@@ -494,6 +541,19 @@ public sealed class RenderEngine : IDisposable
     }
 
     /// <summary>Подсказка висит перед глазами чуть ниже центра, пиксель в пиксель.</summary>
+    /// <summary>Плоская картинка во всю область вывода — той же полосой, что и панели экранов.</summary>
+    private static ScreenVertex[] FlatTile()
+    {
+        var v = new ScreenVertex[(ScreenGeometry.Columns + 1) * 2];
+        for (int i = 0; i <= ScreenGeometry.Columns; i++)
+        {
+            float u = i / (float)ScreenGeometry.Columns;
+            v[i * 2] = new(new(u * 2 - 1, 1, 0.5f), new(u, 0));
+            v[i * 2 + 1] = new(new(u * 2 - 1, -1, 0.5f), new(u, 1));
+        }
+        return v;
+    }
+
     private static ResolvedScreen HintScreen(FrameImage image, Workspace ws)
     {
         var s = new ScreenConfig { Width = image.Width, Height = image.Height, Pitch = -9, HeadLocked = true };

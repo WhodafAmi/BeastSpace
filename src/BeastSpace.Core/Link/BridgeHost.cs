@@ -432,6 +432,7 @@ public sealed class BridgeHost : IDisposable
                             ushort sequence = MemoryMarshal.Read<ushort>(packet.Data), id = MemoryMarshal.Read<ushort>(packet.Data[2..]);
                             _ = AnswerAsync(c, sequence, id, packet.Data[4..].ToArray());
                             break;
+                        case BridgeMessage.Layout when _viewer is { } l: l.Layout(packet.Data.ToArray()); break;
                         case BridgeMessage.Remote: RemoteReceived?.Invoke(packet.Data.ToArray()); break;
                         case BridgeMessage.TraceRequest when packet.Length == 0:
                             if (Interlocked.CompareExchange(ref _tracing, 1, 0) == 0) _ = ReplyTraceAsync(c);
@@ -572,7 +573,7 @@ public sealed class BridgeHost : IDisposable
                 var d = _display;
                 var bias = g?.GyroBias ?? default;
                 c.Send(BridgeMessage.State, JsonSerializer.SerializeToUtf8Bytes(new BridgeState(g?.ProductId ?? 0, g?.ImuRate ?? 0, g?.ImuRunning ?? false, g?.Temperature ?? 0, g?.BiasReady ?? false,
-                    [bias.X, bias.Y, bias.Z], d?.Width ?? 0, d?.Height ?? 0, d?.Hz ?? 0, _generation, _viewer?.Stats?.Fps ?? 0, _error, _viewer?.Stalls ?? 0, _audio, g?.Adjustment is { } own ? [own.YawScale, own.RollDeg] : null)));
+                    [bias.X, bias.Y, bias.Z], d?.Width ?? 0, d?.Height ?? 0, d?.Hz ?? 0, _generation, _viewer?.Stats?.Fps ?? 0, _error, _viewer?.Stalls ?? 0, _audio, g?.Adjustment is { } own ? [own.YawScale, own.RollDeg] : null, _platform.Atlas)));
             });
         }
         _platform.KeepAwake(false);

@@ -102,14 +102,14 @@ public enum BridgeAnswer { Ok, Unknown, Busy, Asking, Declined, Confirm }
 /// <param name="Take">Очки нужны, даже если на том компьютере ими сейчас пользуются.</param>
 public sealed record BridgeWelcome(BridgeAnswer Answer, string Id, string Name, string Secret = "", bool Take = false);
 
-public enum BridgeMessage : byte { Hello = 1, State, Pose, HidRequest, HidReply, HidReport, VideoStart, VideoFrame, VideoAck, VideoStop, Hidden, Ping, AudioFrame, AudioStop, TraceRequest, TraceResult, Input, Command, Remote, PhoneLog }
+public enum BridgeMessage : byte { Hello = 1, State, Pose, HidRequest, HidReply, HidReport, VideoStart, VideoFrame, VideoAck, VideoStop, Hidden, Ping, AudioFrame, AudioStop, TraceRequest, TraceResult, Input, Command, Remote, PhoneLog, Layout }
 
 /// <summary>Состояние хозяина очков. ProductId 0 — очки не подключены, Width 0 — их дисплея нет.</summary>
 /// <param name="Stalls">Сколько раз с начала показа кадр в очках опоздал.</param>
 /// <param name="Audio">Устройство, где сейчас звучит присланный звук; пусто — не звучит.</param>
 /// <param name="Adjust">Поправки датчика: масштаб поворота, наклон. null — та версия их ещё не знает.</param>
 public sealed record BridgeState(int ProductId, double ImuRate, bool ImuRunning, float Temperature, bool BiasReady, float[] Bias, int Width, int Height, int Hz, int Generation, double Fps, string Error,
-    long Stalls = 0, string Audio = "", float[]? Adjust = null);
+    long Stalls = 0, string Audio = "", float[]? Adjust = null, bool Atlas = false);
 
 [StructLayout(LayoutKind.Sequential, Pack = 4)]
 public struct BridgePose
@@ -123,7 +123,34 @@ public struct BridgePose
 public struct BridgeVideo { public int Width, Height, Hz; }
 
 [Flags]
-public enum FrameFlags { None = 0, LockRoll = 1, HeadLocked = 2, Stereo = 4 }
+public enum FrameFlags { None = 0, LockRoll = 1, HeadLocked = 2, Stereo = 4, Atlas = 8 }
+
+/// <summary>Экран в общем кадре: где он стоит в пространстве и какой участок кадра занимает (масштаб и начало, доли).</summary>
+public sealed record AtlasScreen(ScreenConfig Screen, float ScaleX, float ScaleY, float X, float Y);
+
+/// <summary>Расстановка для показа на хозяине: действует с кадра FromTag.</summary>
+public sealed record AtlasLayout(int FromTag, SpaceSurface Surface, double IpdMm, bool NeckModel, bool SwapEyes, SpaceBackground Background, double BackgroundBrightness, AtlasScreen[] Screens);
+
+/// <summary>
+/// Общий кадр: экраны плоскими картинками рядом друг с другом. Расставляет их в пространстве сам хозяин очков по своему датчику,
+/// поэтому поворот головы не ждёт ни сети, ни кодека.
+/// </summary>
+public static class Atlas
+{
+    /// <summary>Самый большой кадр H.264 уровня 5.2 при 60 Гц.</summary>
+    public const int Width = 4096, Height = 2160;
+
+    /// <summary>Сетка, в которой самый мелкий экран остаётся как можно крупнее.</summary>
+    public static (int X, int Y, int Width, int Height)[] Place(IReadOnlyList<(int Width, int Height)> sources)
+    {
+        int n = sources.Count, best = 1;
+        double Scale(int i, int columns) => Math.Min(1, Math.Min(Width / columns / (double)Math.Max(1, sources[i].Width), Height / ((n + columns - 1) / columns) / (double)Math.Max(1, sources[i].Height)));
+        double Worst(int columns) => Enumerable.Range(0, n).Min(i => Scale(i, columns));
+        for (int columns = 2; columns <= n; columns++) if (Worst(columns) > Worst(best)) best = columns;
+        int rows = (n + best - 1) / Math.Max(1, best);
+        return [.. sources.Select((s, i) => (i % best * (Width / best), i / best * (Height / rows), Math.Max(2, (int)(s.Width * Scale(i, best)) & ~1), Math.Max(2, (int)(s.Height * Scale(i, best)) & ~1)))];
+    }
+}
 
 /// <summary>С какой позой и проекцией нарисован кадр: по этим данным хозяин доворачивает его под текущую позу.</summary>
 [StructLayout(LayoutKind.Sequential, Pack = 4)]

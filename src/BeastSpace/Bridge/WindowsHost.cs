@@ -9,8 +9,11 @@ namespace BeastSpace.Bridge;
 
 /// <summary>Этот компьютер как хозяин очков.</summary>
 /// <param name="windowed">Показ в окне: для проверок без очков.</param>
-public sealed class WindowsHost(Func<DisplayInfo?> findDisplay, bool windowed = false) : IHostPlatform
+public sealed class WindowsHost(Func<DisplayInfo?> findDisplay, bool windowed = false, bool atlas = false) : IHostPlatform
 {
+    /// <summary>Только для проверки: сам компьютер экраны общего кадра не расставляет, это умеет телефон.</summary>
+    public bool Atlas => atlas;
+
     // Правило только для своей сети и только пока программа работает; порядок важен, см. Firewall.Allow.
     public void AllowIncoming() => Firewall.Allow();
     public (bool Blocked, string Problem) CheckIncoming() => (Firewall.IsBlocked, Firewall.Problem());

@@ -326,6 +326,13 @@ public sealed class BridgeVideoStream : IDisposable
         _client.Send(() => _client.Link.Send(BridgeMessage.Hidden, [(byte)(hidden ? 1 : 0)]));
     }
 
+    /// <summary>Расстановка для следующих кадров общего вида; уходит по той же связи раньше них.</summary>
+    public void SendLayout(AtlasLayout layout)
+    {
+        var data = JsonSerializer.SerializeToUtf8Bytes(layout with { FromTag = _tag + 1 });
+        _client.Send(() => _client.Link.Send(BridgeMessage.Layout, data));
+    }
+
     public void Submit(ID3D11Texture2D frame, FrameMeta meta)
     {
         meta.Tag = ++_tag;

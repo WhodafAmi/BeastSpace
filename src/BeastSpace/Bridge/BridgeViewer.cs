@@ -55,6 +55,10 @@ public sealed class BridgeViewer : IBridgeViewer
     }
 
     /// <summary>Забирает пакет себе. Кадр: FrameMeta, затем данные H.264.</summary>
+    /// <summary>Последняя присланная расстановка общего кадра: по ней проверяется связь.</summary>
+    public AtlasLayout? LastLayout { get; private set; }
+    public void Layout(byte[] json) => LastLayout = System.Text.Json.JsonSerializer.Deserialize<AtlasLayout>(json);
+
     public void Push(BridgePacket packet)
     {
         try { if (!_stop && _queue.TryAdd((packet.Read<FrameMeta>(), packet), 1000)) return; }

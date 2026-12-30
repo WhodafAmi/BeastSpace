@@ -62,7 +62,7 @@ public sealed class PhoneConfig
     /// <summary>Скорость тачпада.</summary>
     public double PointerSpeed { get; set; } = 1.6;
     /// <summary>Картинка с компьютера пишется прямо в выводимый буфер: задержка меньше, возможен разрыв при быстром повороте.</summary>
-    public bool LowLatency { get; set; } = true;
+    public bool FrontBuffer { get; set; }
     public string Voice { get; set; } = "ru-RU";
 
     public static PhoneConfig Load(string path)

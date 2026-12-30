@@ -20,6 +20,8 @@ public interface IBridgeViewer : IDisposable
     event Action<Exception>? Failed;
     /// <summary>Забирает пакет себе. Кадр: FrameMeta, затем данные H.264.</summary>
     void Push(BridgePacket packet);
+    /// <summary>Расстановка экранов общего кадра, см. <see cref="AtlasLayout"/>.</summary>
+    void Layout(byte[] json) { }
     Task<byte[]> CaptureTraceAsync() => Task.FromResult(Array.Empty<byte>());
 }
 
@@ -36,6 +38,8 @@ public interface ITicker : IDisposable { void Wait(); }
 /// <summary>Всё, что хозяину очков нужно от системы: Windows и Android делают это по-разному.</summary>
 public interface IHostPlatform
 {
+    /// <summary>Умеет сам расставить экраны общего кадра.</summary>
+    bool Atlas => false;
     /// <summary>Разрешает входящие соединения своей сети; вызывается до открытия порта.</summary>
     void AllowIncoming();
     /// <summary>Что помешает подключиться сюда; пусто — помех не видно.</summary>

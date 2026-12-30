@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Numerics;
 using System.Runtime.InteropServices;
+using System.Text.Json;
 using Android.App;
 using Android.Content;
 using Android.Graphics;
@@ -9,6 +10,7 @@ using Android.Media;
 using Android.OS;
 using Android.Opengl;
 using Android.Views;
+using Java.Nio;
 using BeastSpace.Bridge;
 using BeastSpace.Core;
 using BeastSpace.Platform;
@@ -28,7 +30,12 @@ public sealed class RemoteViewer : IBridgeViewer, IGlassesScene
     private readonly BlockingCollection<BridgePacket> _queue = new(16);
     private readonly ConcurrentDictionary<int, FrameMeta> _metas = new();
     private readonly float[] _place = new float[16];
-    private GlProgram? _program;
+    private GlProgram? _program, _panel, _sky;
+    private bool _noSky;
+    private volatile bool _atlas;
+    private readonly ConcurrentQueue<AtlasLayout> _layouts = new();
+    private AtlasLayout? _layout;
+    private readonly List<(AtlasScreen Screen, int Mesh)> _panels = [];
     private SurfaceTexture? _texture;
     private Surface? _surface;
     private int _textureId, _waiting, _frames;
@@ -56,7 +63,8 @@ public sealed class RemoteViewer : IBridgeViewer, IGlassesScene
     public RemoteViewer(Context app, Activity? activity, Display display, BridgeVideo format, PoseTracker tracker, Action<int> shown)
     {
         (_format, _tracker, _shown, _hz) = (format, tracker, shown, GlassesOutput.BestMode(display).RefreshRate);
-        _output = new GlassesOutput(app, activity, display, this, Fail, () => Hub.Current?.Config.LowLatency ?? false);
+        _output = new GlassesOutput(app, activity, display, this, Fail, // Общий кадр рисуется в несколько проходов: в выводимом буфере это мигало бы и рвалось.
+            () => !_atlas && (Hub.Current?.Config.FrontBuffer ?? false));
     }
 
     private void Fail(Exception e) { if (!_stop) { _stop = true; Failed?.Invoke(e); } }
@@ -66,6 +74,12 @@ public sealed class RemoteViewer : IBridgeViewer, IGlassesScene
         try { if (!_stop && _queue.TryAdd(packet, 1000)) return; }
         catch (InvalidOperationException) { }
         packet.Dispose();
+    }
+
+    public void Layout(byte[] json)
+    {
+        try { if (JsonSerializer.Deserialize<AtlasLayout>(json) is { Screens: not null } layout) _layouts.Enqueue(layout); }
+        catch (JsonException e) { Log.Warn($"Мост: расстановка экранов не разобрана: {e.Message}"); }
     }
 
     // ───────────── Распаковка ─────────────
@@ -157,6 +171,7 @@ public sealed class RemoteViewer : IBridgeViewer, IGlassesScene
     void IGlassesScene.Created()
     {
         _program = new GlProgram(GlProgram.FullScreen, Reproject);
+        _panel = new GlProgram(PanelVertex, PanelFragment);
         _textureId = GlProgram.ExternalTexture();
         _texture = new SurfaceTexture(_textureId);
         _texture.SetDefaultBufferSize(_format.Width, _format.Height);
@@ -189,6 +204,14 @@ public sealed class RemoteViewer : IBridgeViewer, IGlassesScene
             var ahead = _meta;
             ahead.PredictionSeconds += (float)((_output.Front ? FrontFrames : QueuedFrames) / _hz);
             var head = _tracker.TryPredict(ahead, out var raw) ? Reprojection.Head(_meta, raw) : _meta.Head;
+            _atlas = _meta.Flags.HasFlag(FrameFlags.Atlas);
+            if (_atlas)
+            {
+                _turn = 0;
+                DrawAtlas(head, width, height);
+                Count();
+                return;
+            }
             var delta = Reprojection.Delta(_meta, head);
             _turn = 2 * MathF.Acos(Math.Clamp(MathF.Abs(delta.W), 0, 1)) * 180 / MathF.PI;
             int eyes = _meta.Flags.HasFlag(FrameFlags.Stereo) ? 2 : 1;
@@ -208,6 +231,86 @@ public sealed class RemoteViewer : IBridgeViewer, IGlassesScene
             }
         }
         Count();
+    }
+
+    /// <summary>Экраны из общего кадра ставятся в пространство здесь, по свежей позе головы.</summary>
+    private void DrawAtlas(Quaternion head, int width, int height)
+    {
+        while (_layouts.TryPeek(out var next) && next.FromTag <= _meta.Tag)
+        {
+            _layouts.TryDequeue(out _);
+            Build(next);
+        }
+        if (_layout is not { } layout) return;
+        int eyes = _meta.Flags.HasFlag(FrameFlags.Stereo) ? 2 : 1, eyeWidth = width / eyes;
+        var projection = ScreenGeometry.ProjectionFromTangents(_meta.TanX, _meta.TanY, _meta.OffsetX, _meta.OffsetY);
+        for (int eye = 0; eye < eyes; eye++)
+        {
+            GLES30.GlViewport(eye * eyeWidth, 0, eyeWidth, height);
+            if (layout.Background is not (SpaceBackground.None or SpaceBackground.Photo) && Sky() is { } sky)
+            {
+                sky.Use();
+                sky.Set("Head", Matrix4x4.CreateFromQuaternion(head));
+                sky.Set("View", _meta.TanX, _meta.TanY, _meta.OffsetX, _meta.OffsetY);
+                sky.Set("Look", (float)layout.Background, (float)layout.BackgroundBrightness / 100, 0, 2 * _meta.TanX / eyeWidth);
+                GLES30.GlDrawArrays(GLES30.GlTriangles, 0, 3);
+            }
+            int side = eyes == 2 && layout.SwapEyes ? 1 - eye : eye;
+            float offset = eyes == 2 ? (side == 0 ? -0.5f : 0.5f) * (float)layout.IpdMm / 1000 : 0;
+            var world = ScreenGeometry.View(head, offset, layout.NeckModel) * projection;
+            var locked = ScreenGeometry.View(Quaternion.Identity, offset) * projection;
+            _panel!.Use();
+            _panel.Set("Place", _place);
+            _panel.Set("Size", _format.Width, _format.Height, 0, 0);
+            _panel.Set("Source", 0);
+            GLES30.GlActiveTexture(GLES30.GlTexture0);
+            GLES30.GlBindTexture(GLES11Ext.GlTextureExternalOes, _textureId);
+            GLES30.GlEnable(GLES30.GlBlend);
+            GLES30.GlBlendFunc(GLES30.GlOne, GLES30.GlOneMinusSrcAlpha);
+            GLES30.GlEnableVertexAttribArray(0);
+            GLES30.GlEnableVertexAttribArray(1);
+            foreach (var (item, mesh) in _panels)
+            {
+                var screen = item.Screen;
+                var part = StereoContent.Part(screen.Content, side, screen.SwapEyes);
+                _panel.Set("Transform", ScreenGeometry.World(screen, layout.Surface) * (screen.HeadLocked ? locked : world));
+                _panel.Set("Part", part.X * item.ScaleX, part.Y * item.ScaleY, item.X + part.Z * item.ScaleX, item.Y + part.W * item.ScaleY);
+                GLES30.GlBindBuffer(GLES30.GlArrayBuffer, mesh);
+                GLES30.GlVertexAttribPointer(0, 3, GLES30.GlFloat, false, 20, 0);
+                GLES30.GlVertexAttribPointer(1, 2, GLES30.GlFloat, false, 20, 12);
+                GLES30.GlDrawArrays(GLES30.GlTriangleStrip, 0, (ScreenGeometry.Columns + 1) * 2);
+            }
+            GLES30.GlBindBuffer(GLES30.GlArrayBuffer, 0);
+            GLES30.GlDisableVertexAttribArray(0);
+            GLES30.GlDisableVertexAttribArray(1);
+            GLES30.GlDisable(GLES30.GlBlend);
+        }
+    }
+
+    private void Build(AtlasLayout layout)
+    {
+        foreach (var (_, old) in _panels) GLES30.GlDeleteBuffers(1, [old], 0);
+        _panels.Clear();
+        // Дальние экраны рисуются первыми, ближние перекрывают их.
+        foreach (var item in layout.Screens.OrderByDescending(s => s.Screen.Distance))
+        {
+            var data = ScreenGeometry.BuildMesh(item.Screen).SelectMany(v => new[] { v.Position.X, v.Position.Y, v.Position.Z, v.Uv.X, v.Uv.Y }).ToArray();
+            var id = new int[1];
+            GLES30.GlGenBuffers(1, id, 0);
+            GLES30.GlBindBuffer(GLES30.GlArrayBuffer, id[0]);
+            GLES30.GlBufferData(GLES30.GlArrayBuffer, data.Length * 4, FloatBuffer.Wrap(data), GLES30.GlStaticDraw);
+            _panels.Add((item, id[0]));
+        }
+        _layout = layout;
+        Log.Info($"Мост: экраны расставляет телефон, их {_panels.Count}.");
+    }
+
+    private GlProgram? Sky()
+    {
+        if (_sky is not null || _noSky) return _sky;
+        try { _sky = new GlProgram(GlProgram.FullScreen, SkyShader.Source); }
+        catch (InvalidOperationException e) { _noSky = true; Log.Error("Фон", e); }
+        return _sky;
     }
 
     private void Count()
@@ -232,6 +335,47 @@ public sealed class RemoteViewer : IBridgeViewer, IGlassesScene
         _queue.CompleteAdding();
         _output.Dispose();
     }
+
+    private const string PanelVertex = """
+        #version 300 es
+        layout(location = 0) in vec3 Position;
+        layout(location = 1) in vec2 Texture;
+        uniform mat4 Transform;
+        out vec2 Uv;
+        void main() { gl_Position = Transform * vec4(Position, 1.0); Uv = Texture; }
+        """;
+
+    /// <summary>Бикубическая выборка пятью пробами внутри своего участка общего кадра и ровный край панели.</summary>
+    private const string PanelFragment = """
+        #version 300 es
+        #extension GL_OES_EGL_image_external_essl3 : require
+        precision highp float;
+        uniform highp samplerExternalOES Source;
+        uniform mat4 Place;
+        uniform vec4 Part, Size;
+        in vec2 Uv;
+        out vec4 Color;
+
+        vec3 Fetch(vec2 uv)
+        {
+            vec2 rim = 0.5 / Size.xy;
+            uv = clamp(uv, Part.zw + rim, Part.zw + Part.xy - rim);
+            return texture(Source, (Place * vec4(uv.x, 1.0 - uv.y, 0.0, 1.0)).xy).rgb;
+        }
+
+        void main()
+        {
+            vec2 p = (Uv * Part.xy + Part.zw) * Size.xy, c = floor(p - 0.5) + 0.5, f = p - c;
+            vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f)), w1 = 1.0 + f * f * (-2.5 + 1.5 * f), w2 = f * (0.5 + f * (2.0 - 1.5 * f)), w3 = f * f * (-0.5 + 0.5 * f);
+            vec2 w12 = w1 + w2, t0 = (c - 1.0) / Size.xy, t12 = (c + w2 / w12) / Size.xy, t3 = (c + 2.0) / Size.xy;
+            float a = w12.x * w0.y, b = w0.x * w12.y, m = w12.x * w12.y, d = w3.x * w12.y, e = w12.x * w3.y;
+            vec3 r = Fetch(vec2(t12.x, t0.y)) * a + Fetch(vec2(t0.x, t12.y)) * b + Fetch(t12) * m
+                   + Fetch(vec2(t3.x, t12.y)) * d + Fetch(vec2(t12.x, t3.y)) * e;
+            vec2 edge = min(Uv, 1.0 - Uv) / max(fwidth(Uv), vec2(1e-6));
+            float alpha = clamp(min(edge.x, edge.y), 0.0, 1.0);
+            Color = vec4(clamp(r / (a + b + m + d + e), 0.0, 1.0) * alpha, alpha);
+        }
+        """;
 
     /// <summary>То же, что reproject.hlsl на компьютере: доворот луча и бикубическая выборка.</summary>
     private const string Reproject = """
