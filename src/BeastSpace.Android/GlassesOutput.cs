@@ -62,7 +62,7 @@ public sealed class GlassesOutput : IDisposable
             var manager = own.GetSystemService(Context.WindowService).JavaCast<IWindowManager>()!;
             var p = new WindowManagerLayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.MatchParent, WindowManagerTypes.ApplicationOverlay, 0, Android.Graphics.Format.Opaque);
             Prepare(p);
-            var view = new GlassesView(own, scene, Fail);
+            var view = new GlassesView(own, scene, Fail, mode.RefreshRate);
             manager.AddView(view, p);
             Report(view);
             _overlay = (manager, view);
@@ -73,7 +73,7 @@ public sealed class GlassesOutput : IDisposable
             _presentation = new Presentation(activity, display, Resource.Style.Glasses);
             Prepare(_presentation.Window!.Attributes!);
             _presentation.Window.Attributes = _presentation.Window.Attributes;
-            var view = new GlassesView(_presentation.Context, scene, Fail);
+            var view = new GlassesView(_presentation.Context, scene, Fail, mode.RefreshRate);
             _presentation.SetContentView(view);
             Report(view);
             _presentation.DismissEvent += (_, _) => { if (!_disposed) Fail(new InvalidOperationException("Окно в очках закрылось.")); };
@@ -103,21 +103,50 @@ public sealed class GlassesOutput : IDisposable
     }
 }
 
-internal sealed class GlassesView : GLSurfaceView, GLSurfaceView.IRenderer
+internal sealed class GlassesView : GLSurfaceView, GLSurfaceView.IRenderer, Choreographer.IFrameCallback
 {
     private readonly IGlassesScene _scene;
     private readonly Action<Exception> _failed;
     private int _width, _height;
     private bool _created, _broken;
+    private readonly long _period;
+    private long _due;
+    private bool _running;
 
-    public GlassesView(Context context, IGlassesScene scene, Action<Exception> failed) : base(context)
+    public GlassesView(Context context, IGlassesScene scene, Action<Exception> failed, float hz) : base(context)
     {
-        (_scene, _failed) = (scene, failed);
+        (_scene, _failed, _period) = (scene, failed, (long)(1e9 / Math.Max(30, hz)));
         SetEGLContextClientVersion(3);
         SetEGLConfigChooser(8, 8, 8, 0, 0, 0);
         PreserveEGLContextOnPause = true;
         SetRenderer(this);
-        RenderMode = Rendermode.Continuously;
+        RenderMode = Rendermode.WhenDirty;
+    }
+
+    // Рисуем по кадру на такт дисплея. Непрерывная отрисовка копила очередь из нескольких кадров,
+    // и поза головы успевала устареть, пока кадр ждал показа.
+    protected override void OnAttachedToWindow()
+    {
+        base.OnAttachedToWindow();
+        _running = true;
+        Choreographer.Instance!.PostFrameCallback(this);
+    }
+
+    protected override void OnDetachedFromWindow()
+    {
+        _running = false;
+        Choreographer.Instance!.RemoveFrameCallback(this);
+        base.OnDetachedFromWindow();
+    }
+
+    public void DoFrame(long frameTimeNanos)
+    {
+        if (!_running) return;
+        Choreographer.Instance!.PostFrameCallback(this);
+        // Экран самого телефона может обновляться чаще очков.
+        if (frameTimeNanos + 4_000_000 < _due) return;
+        _due = Math.Max(_due + _period, frameTimeNanos + _period / 2);
+        RequestRender();
     }
 
     public void OnSurfaceCreated(IGL10? gl, EGLConfig? config) => Guard(() =>

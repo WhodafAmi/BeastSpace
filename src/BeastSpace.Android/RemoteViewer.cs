@@ -37,6 +37,8 @@ public sealed class RemoteViewer : IBridgeViewer, IGlassesScene
     private bool _has;
     private long _decoded, _decodedAt, _statsAt = Stopwatch.GetTimestamp(), _drawnAt, _stalls;
     private float _turn;
+    /// <summary>Сколько кадров проходит от отрисовки до очков; измерено на Galaxy S21 по SurfaceFlinger.</summary>
+    private const double DisplayFrames = 3.2;
     private long _reportedAt;
     private volatile ViewerStats? _stats;
 
@@ -172,7 +174,10 @@ public sealed class RemoteViewer : IBridgeViewer, IGlassesScene
         {
             _texture!.GetTransformMatrix(_place);
             // Поза берётся в последний момент: сеть и кодек не влияют на то, как экраны держатся на месте.
-            var head = _tracker.TryPredict(_meta, out var raw) ? Reprojection.Head(_meta, raw) : _meta.Head;
+            // Нарисованное появится в очках только через несколько кадров: голову берём там, где она будет тогда.
+            var ahead = _meta;
+            ahead.PredictionSeconds += (float)(DisplayFrames / _hz);
+            var head = _tracker.TryPredict(ahead, out var raw) ? Reprojection.Head(_meta, raw) : _meta.Head;
             var delta = Reprojection.Delta(_meta, head);
             _turn = 2 * MathF.Acos(Math.Clamp(MathF.Abs(delta.W), 0, 1)) * 180 / MathF.PI;
             int eyes = _meta.Flags.HasFlag(FrameFlags.Stereo) ? 2 : 1;
@@ -234,15 +239,16 @@ public sealed class RemoteViewer : IBridgeViewer, IGlassesScene
             return texture(Source, (Place * vec4(uv.x, 1.0 - uv.y, 0.0, 1.0)).xy).rgb;
         }
 
+        // Пять выборок вместо девяти: углы почти ничего не дают, а видеоядро телефона успевает раньше.
         vec3 Bicubic(vec2 uv, vec2 lo, vec2 hi)
         {
             vec2 p = uv * Size.xy, c = floor(p - 0.5) + 0.5, f = p - c;
             vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f)), w1 = 1.0 + f * f * (-2.5 + 1.5 * f), w2 = f * (0.5 + f * (2.0 - 1.5 * f)), w3 = f * f * (-0.5 + 0.5 * f);
             vec2 w12 = w1 + w2, t0 = (c - 1.0) / Size.xy, t12 = (c + w2 / w12) / Size.xy, t3 = (c + 2.0) / Size.xy;
-            vec3 r = Fetch(vec2(t0.x, t0.y), lo, hi) * w0.x * w0.y + Fetch(vec2(t12.x, t0.y), lo, hi) * w12.x * w0.y + Fetch(vec2(t3.x, t0.y), lo, hi) * w3.x * w0.y
-                   + Fetch(vec2(t0.x, t12.y), lo, hi) * w0.x * w12.y + Fetch(t12, lo, hi) * w12.x * w12.y + Fetch(vec2(t3.x, t12.y), lo, hi) * w3.x * w12.y
-                   + Fetch(vec2(t0.x, t3.y), lo, hi) * w0.x * w3.y + Fetch(vec2(t12.x, t3.y), lo, hi) * w12.x * w3.y + Fetch(vec2(t3.x, t3.y), lo, hi) * w3.x * w3.y;
-            return clamp(r, 0.0, 1.0);
+            float a = w12.x * w0.y, b = w0.x * w12.y, m = w12.x * w12.y, d = w3.x * w12.y, e = w12.x * w3.y;
+            vec3 r = Fetch(vec2(t12.x, t0.y), lo, hi) * a + Fetch(vec2(t0.x, t12.y), lo, hi) * b + Fetch(t12, lo, hi) * m
+                   + Fetch(vec2(t3.x, t12.y), lo, hi) * d + Fetch(vec2(t12.x, t3.y), lo, hi) * e;
+            return clamp(r / (a + b + m + d + e), 0.0, 1.0);
         }
 
         void main()
