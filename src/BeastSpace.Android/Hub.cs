@@ -119,6 +119,8 @@ public sealed class Hub : IBridgeOwner
     /// <summary>Почему очков нет; пусто — очки открыты.</summary>
     public string GlassesProblem { get; private set; } = "";
     private volatile GlassesLink? _glasses;
+    /// <summary>Samsung DeX занял очки.</summary>
+    public bool DexOn { get; private set; }
     private readonly DofKeeper _dof = new();
 
     public PhoneConfig Config { get; }
@@ -272,6 +274,9 @@ public sealed class Hub : IBridgeOwner
     {
         var all = ((Android.Hardware.Display.DisplayManager)_app.GetSystemService(Context.DisplayService)!).GetDisplays() ?? [];
         string seen = string.Join("; ", all.Select(d => $"{d.DisplayId} «{d.Name}» {d.GetMode()?.PhysicalWidth}×{d.GetMode()?.PhysicalHeight}@{d.GetMode()?.RefreshRate:F0}, {d.Flags}"));
+        bool dex = AndroidHost.DexOn(_app);
+        if (dex != DexOn) { DexOn = dex; Notify(); }
+        seen += dex ? ". Samsung DeX включён" : "";
         if (seen == _displaysSeen) return;
         _displaysSeen = seen;
         Log.Info($"Дисплеи телефона: {seen}. Поверх приложений: {(GlassesOutput.CanOverlay(_app) ? "разрешено" : "нет")}.");

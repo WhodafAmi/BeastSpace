@@ -50,6 +50,21 @@ public sealed class AndroidHost(Context app, Func<Activity?> activity, Action<bo
     /// <summary>Внешний дисплей. Очков среди нескольких дисплеев не узнать, но второго у телефона и не бывает.</summary>
     public static Display? GlassesDisplay(Context c) => ((DisplayManager)c.GetSystemService(Context.DisplayService)!).GetDisplays(DisplayManager.DisplayCategoryPresentation)?.FirstOrDefault(d => d.IsValid && d.DisplayId != Display.DefaultDisplay);
 
+    /// <summary>
+    /// Включён ли Samsung DeX. Он отдаёт очки своему рабочему столу: окна приложений на них не попадают, хотя система считает их видимыми.
+    /// </summary>
+    public static bool DexOn(Context c)
+    {
+        try
+        {
+            var config = c.Resources!.Configuration!;
+            var type = config.Class;
+            return type.GetField("semDesktopModeEnabled").GetInt(config) == type.GetField("SEM_DESKTOP_MODE_ENABLED").GetInt(null);
+        }
+        // Не Samsung: таких полей нет.
+        catch (Java.Lang.Exception) { return false; }
+    }
+
     public HostDisplay? FindDisplay()
     {
         if (GlassesDisplay(app) is not { } d) return null;

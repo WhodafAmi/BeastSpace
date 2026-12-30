@@ -231,6 +231,12 @@ public sealed class MainActivity : Activity
         Put(_detail, g is null
             ? $"{(display is null ? "Дисплея очков не видно." : $"Внешний дисплей есть ({picture}).")} {h.GlassesProblem}"
             : $"Датчики {g.ImuRate:F0} Гц, {g.Temperature:F0} °C · картинка: {picture}{(display is null ? ". Телефону нужен видеовыход по USB-C (DisplayPort Alt Mode)." : "")}");
+        if (h.DexOn)
+        {
+            Put(_status, "Выключите Samsung DeX");
+            _status.SetTextColor(Warn);
+            Put(_detail, "DeX занимает очки: вместо картинки BeastSpace на них рабочий стол телефона. Опустите шторку и нажмите плитку «DeX», чтобы выключить его.");
+        }
         _allow.Visibility = g is null ? ViewStates.Visible : ViewStates.Gone;
         if (g is not null != _levelsFor) { _levelsFor = g is not null; _levels.RemoveAllViews(); if (g is not null) FillLevels(g); }
 
