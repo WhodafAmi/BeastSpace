@@ -73,6 +73,7 @@ public sealed class AndroidHost(Context app, Func<Activity?> activity, Action<bo
     }
 
     public bool Atlas => true;
+    public bool NativeAnchor => Hub.Current?.Config.GlassesAnchor ?? false;
 
     public IBridgeViewer OpenViewer(HostDisplay display, BridgeVideo format, PoseTracker tracker, Action<int> shown) =>
         new RemoteViewer(app, activity(), ((DisplayManager)app.GetSystemService(Context.DisplayService)!).GetDisplay((int)display.Native!) ?? throw new InvalidOperationException("Дисплей очков пропал."), format, tracker, shown);

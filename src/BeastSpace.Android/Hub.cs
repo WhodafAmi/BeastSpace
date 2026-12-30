@@ -53,6 +53,8 @@ public sealed class SavedComputer
 
 public sealed class PhoneConfig
 {
+    /// <summary>Экраны в пространстве держит чип очков: без задержки и дрожи, но это один экран — тот, где мышь.</summary>
+    public bool GlassesAnchor { get; set; } = true;
     public BridgeConfig Bridge { get; set; } = new();
     public GlassesConfig Glasses { get; set; } = new();
     public PhoneScreenConfig Screen { get; set; } = new();
@@ -208,9 +210,9 @@ public sealed class Hub : IBridgeOwner
                 if (_glasses is not null) GlassesProblem = "";
                 if (_glasses is HidGlasses own) await own.ReviveImuAsync();
                 // Свободные очки не трогаем: встроенное закрепление и кнопки остаются человеку.
-                if (_glasses is { } free) await _dof.TickAsync(free, Busy, seconds % 5 == 0);
+                if (_glasses is { } free) await _dof.TickAsync(free, Busy && !Config.GlassesAnchor, seconds % 5 == 0);
                 // Пока очками пользуется компьютер, за встроенным 3DoF следит он.
-                if (Scene is not null && _glasses is { } mine && seconds % 5 == 0) await mine.HoldDofOffAsync();
+                if (Scene is not null && !Config.GlassesAnchor && _glasses is { } mine && seconds % 5 == 0) await mine.HoldDofOffAsync();
                 // Раз в пять минут: по этим строкам видно, отчего уходят экраны.
                 if (seconds++ % 300 == 60 && _glasses is HidGlasses g)
                 {
@@ -254,7 +256,7 @@ public sealed class Hub : IBridgeOwner
         _glasses = g;
         await g.StartImuAsync(Config.Glasses.ImuRateCode);
         // После переподключения очки могли вернуться к встроенному слежению, а картинка уже наша.
-        if (Busy) await g.SetAsync(VitureProtocol.SetDof, 0);
+        if (Busy && !Config.GlassesAnchor) await g.SetAsync(VitureProtocol.SetDof, 0);
         Network.Announce();
         Notify();
     }
@@ -301,7 +303,7 @@ public sealed class Hub : IBridgeOwner
     /// <summary>Кнопка R1 на очках: коротко — встроенный 3DoF, он мешал бы нашему; долго — центр.</summary>
     private void OnReport(GlassesLink g, ushort id, int value)
     {
-        if (id == VitureProtocol.ReportDof && value != 0 && Busy) _ = g.SetAsync(VitureProtocol.SetDof, 0);
+        if (id == VitureProtocol.ReportDof && value != 0 && Busy && !Config.GlassesAnchor) _ = g.SetAsync(VitureProtocol.SetDof, 0);
         else if (id == VitureProtocol.ReportRecenter) Scene?.Recenter();
         else if (id == VitureProtocol.ReportWear && _worn.Update(value == 1, System.Environment.TickCount64 / 1000.0)) Scene?.Recenter();
     }

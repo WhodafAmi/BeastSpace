@@ -502,6 +502,8 @@ public sealed class BridgeHost : IDisposable
             else if (id == Adjust && payload.Length == 8)
                 reply = new VitureFrame(0, [(byte)(await g.AdjustAsync(new(MemoryMarshal.Read<float>(payload), MemoryMarshal.Read<float>(payload.AsSpan(4)))) ? 0 : 1)]);
             else if (id == VitureProtocol.ImuControl && payload is [2, var rate]) reply = new VitureFrame(0, [(byte)(await g.StartImuAsync(rate) ? 0 : 1)]);
+            // Закрепление в очках сейчас работает на человека: компьютеру отвечаем, что всё выключено, и ничего не меняем.
+            else if (_platform.NativeAnchor && id is VitureProtocol.SetDof or VitureProtocol.GetDof) reply = new VitureFrame(0, [0]);
             else if (VitureProtocol.IsKnownRequest(id) && payload.Length <= VitureProtocol.ReportSize - VitureProtocol.HeaderSize) reply = await g.RequestAsync(id, payload);
             else Log.Warn($"Мост: команда 0x{id:X4} не из списка разрешённых.");
         }
@@ -573,7 +575,7 @@ public sealed class BridgeHost : IDisposable
                 var d = _display;
                 var bias = g?.GyroBias ?? default;
                 c.Send(BridgeMessage.State, JsonSerializer.SerializeToUtf8Bytes(new BridgeState(g?.ProductId ?? 0, g?.ImuRate ?? 0, g?.ImuRunning ?? false, g?.Temperature ?? 0, g?.BiasReady ?? false,
-                    [bias.X, bias.Y, bias.Z], d?.Width ?? 0, d?.Height ?? 0, d?.Hz ?? 0, _generation, _viewer?.Stats?.Fps ?? 0, _error, _viewer?.Stalls ?? 0, _audio, g?.Adjustment is { } own ? [own.YawScale, own.RollDeg] : null, _platform.Atlas)));
+                    [bias.X, bias.Y, bias.Z], d?.Width ?? 0, d?.Height ?? 0, d?.Hz ?? 0, _generation, _viewer?.Stats?.Fps ?? 0, _error, _viewer?.Stalls ?? 0, _audio, g?.Adjustment is { } own ? [own.YawScale, own.RollDeg] : null, _platform.Atlas, _platform.NativeAnchor)));
             });
         }
         _platform.KeepAwake(false);
@@ -598,6 +600,8 @@ public sealed class BridgeHost : IDisposable
 
     private void OnReported(ushort id, int value)
     {
+        // Кнопка закрепления сейчас принадлежит очкам: компьютер не должен ни отменять выбор, ни менять по ней свой режим.
+        if (_platform.NativeAnchor && id == VitureProtocol.ReportDof) return;
         if (_client is { } c) TrySend(c, () => c.Send(BridgeMessage.HidReport, (long)id << 32 | (uint)value));
     }
 

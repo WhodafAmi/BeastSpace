@@ -242,10 +242,12 @@ public sealed class RemoteViewer : IBridgeViewer, IGlassesScene
         if (_layout is not { } layout) return;
         int eyes = _meta.Flags.HasFlag(FrameFlags.Stereo) ? 2 : 1, eyeWidth = width / eyes;
         var projection = ScreenGeometry.ProjectionFromTangents(_meta.TanX, _meta.TanY, _meta.OffsetX, _meta.OffsetY);
+        // Плоский экран во всю картинку: в пространстве его держат сами очки.
+        if (layout.Flat) (eyes, eyeWidth) = (1, width);
         for (int eye = 0; eye < eyes; eye++)
         {
             GLES30.GlViewport(eye * eyeWidth, 0, eyeWidth, height);
-            if (layout.Background is not (SpaceBackground.None or SpaceBackground.Photo) && Sky() is { } sky)
+            if (!layout.Flat && layout.Background is not (SpaceBackground.None or SpaceBackground.Photo) && Sky() is { } sky)
             {
                 sky.Use();
                 sky.Set("Head", Matrix4x4.CreateFromQuaternion(head));
@@ -271,7 +273,10 @@ public sealed class RemoteViewer : IBridgeViewer, IGlassesScene
             {
                 var screen = item.Screen;
                 var part = StereoContent.Part(screen.Content, side, screen.SwapEyes);
-                _panel.Set("Transform", ScreenGeometry.World(screen, layout.Surface) * (screen.HeadLocked ? locked : world));
+                float fit = (float)(screen.Aspect * height / width);
+                _panel.Set("Transform", layout.Flat
+                    ? Matrix4x4.CreateScale(2 / (float)screen.WidthMeters * Math.Min(1, fit), 2 / (float)screen.HeightMeters * Math.Min(1, 1 / fit), 0)
+                    : ScreenGeometry.World(screen, layout.Surface) * (screen.HeadLocked ? locked : world));
                 _panel.Set("Part", part.X * item.ScaleX, part.Y * item.ScaleY, item.X + part.Z * item.ScaleX, item.Y + part.W * item.ScaleY);
                 GLES30.GlBindBuffer(GLES30.GlArrayBuffer, mesh);
                 GLES30.GlVertexAttribPointer(0, 3, GLES30.GlFloat, false, 20, 0);
@@ -292,6 +297,7 @@ public sealed class RemoteViewer : IBridgeViewer, IGlassesScene
         // Дальние экраны рисуются первыми, ближние перекрывают их.
         foreach (var item in layout.Screens.OrderByDescending(s => s.Screen.Distance))
         {
+            if (layout.Flat) item.Screen.Curvature = 0;
             var data = ScreenGeometry.BuildMesh(item.Screen).SelectMany(v => new[] { v.Position.X, v.Position.Y, v.Position.Z, v.Uv.X, v.Uv.Y }).ToArray();
             var id = new int[1];
             GLES30.GlGenBuffers(1, id, 0);
@@ -300,7 +306,7 @@ public sealed class RemoteViewer : IBridgeViewer, IGlassesScene
             _panels.Add((item, id[0]));
         }
         _layout = layout;
-        Log.Info($"Мост: экраны расставляет телефон, их {_panels.Count}.");
+        Log.Info(layout.Flat ? "Мост: экран держат очки, показываю тот, где мышь." : $"Мост: экраны расставляет телефон, их {_panels.Count}.");
     }
 
     private GlProgram? Sky()

@@ -109,7 +109,7 @@ public enum BridgeMessage : byte { Hello = 1, State, Pose, HidRequest, HidReply,
 /// <param name="Audio">Устройство, где сейчас звучит присланный звук; пусто — не звучит.</param>
 /// <param name="Adjust">Поправки датчика: масштаб поворота, наклон. null — та версия их ещё не знает.</param>
 public sealed record BridgeState(int ProductId, double ImuRate, bool ImuRunning, float Temperature, bool BiasReady, float[] Bias, int Width, int Height, int Hz, int Generation, double Fps, string Error,
-    long Stalls = 0, string Audio = "", float[]? Adjust = null, bool Atlas = false);
+    long Stalls = 0, string Audio = "", float[]? Adjust = null, bool Atlas = false, bool Native = false);
 
 [StructLayout(LayoutKind.Sequential, Pack = 4)]
 public struct BridgePose
@@ -129,7 +129,7 @@ public enum FrameFlags { None = 0, LockRoll = 1, HeadLocked = 2, Stereo = 4, Atl
 public sealed record AtlasScreen(ScreenConfig Screen, float ScaleX, float ScaleY, float X, float Y);
 
 /// <summary>Расстановка для показа на хозяине: действует с кадра FromTag.</summary>
-public sealed record AtlasLayout(int FromTag, SpaceSurface Surface, double IpdMm, bool NeckModel, bool SwapEyes, SpaceBackground Background, double BackgroundBrightness, AtlasScreen[] Screens);
+public sealed record AtlasLayout(int FromTag, SpaceSurface Surface, double IpdMm, bool NeckModel, bool SwapEyes, SpaceBackground Background, double BackgroundBrightness, AtlasScreen[] Screens, bool Flat = false);
 
 /// <summary>
 /// Общий кадр: экраны плоскими картинками рядом друг с другом. Расставляет их в пространстве сам хозяин очков по своему датчику,

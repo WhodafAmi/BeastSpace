@@ -112,6 +112,8 @@ public sealed class PhoneScene : IGlassesScene, IDisposable
         _view.Mode = c.Follow;
         if (Interlocked.Exchange(ref _recenter, 0) == 1) _view.Recenter(raw, true);
         var head = _view.Update(raw, pose.AngularVelocity.Length(), dt);
+        // Закрепляют очки: здесь картинка стоит перед глазами, иначе поворот учёлся бы дважды.
+        if (Hub.Current?.Config.GlassesAnchor == true) head = Quaternion.Identity;
 
         int eyes = width >= height * 3 ? 2 : 1, eyeWidth = width / eyes;
         float tanX = ScreenGeometry.TanHalfHorizontal(c.Fov), tanY = tanX * height / eyeWidth;

@@ -117,12 +117,13 @@ internal static class PictureCheck
                     t.AppendLine($"×{detail}: кадр {s?.Width}×{s?.Height}, мост {s?.LinkMs:F1} мс, худший {client.TakeWorstMs():F0} мс, показ {viewer.Stats}, опозданий по данным с той стороны {client.State?.Stalls}");
                 }
             }
-            // Общий кадр для телефона: компьютер шлёт экраны плоскими и расстановку к ним.
+            // Общий кадр для телефона: компьютер шлёт экраны плоскими и расстановку к ним; с закреплением в очках — один.
+            foreach (bool native in new[] { false, true })
             {
                 using var glasses = new Diagnostics.FakeGlasses(true);
                 var config = new BridgeConfig { Port = 47831, Name = "Проверка" };
                 config.Normalize();
-                using var host = new BridgeHost(config, new Diagnostics.CheckOwner(folder, true), () => glasses, new WindowsHost(() => display, windowed: true, atlas: true));
+                using var host = new BridgeHost(config, new Diagnostics.CheckOwner(folder, true), () => glasses, new WindowsHost(() => display, windowed: true, atlas: true, native: native));
                 var peer = new BridgePeer { Address = "127.0.0.1", Port = host.Port, Secret = config.ShareSecret };
                 using var client = await BridgeClient.ConnectAsync(peer, ["127.0.0.1"], host.Port, new BridgeHello(BridgeRequest.Connect, BridgeBeacon.NewId(), "Проверка"), 40);
                 for (int i = 0; client.Display is null && i < 50; i++) await Task.Delay(100);
@@ -130,11 +131,11 @@ internal static class PictureCheck
                 using var engine = new RenderEngine(client.Display, new Scene(new Workspace { Screens = five }, [.. five.Select(s => new ResolvedScreen(s, shown.DeviceName, 0, shown))], false), () => client.Glasses?.Pose ?? default, client);
                 await Task.Delay(5000);
                 var viewer = host.Viewer as BridgeViewer ?? throw new InvalidOperationException("Показ не открылся.");
-                Diagnostics.SavePng(await viewer.SnapshotAsync().WaitAsync(TimeSpan.FromSeconds(3)), Path.Combine(folder, "link-atlas.png"));
+                Diagnostics.SavePng(await viewer.SnapshotAsync().WaitAsync(TimeSpan.FromSeconds(3)), Path.Combine(folder, native ? "link-flat.png" : "link-atlas.png"));
                 var s = engine.Stats;
-                bool fine = s is { Width: Atlas.Width, Height: Atlas.Height } && viewer.LastLayout is { Screens.Length: 5 } && viewer.Stats is { Decoded: > 20 };
+                bool fine = (s?.Width, s?.Height) == (native ? (1920, 1088) : (Atlas.Width, Atlas.Height)) && viewer.LastLayout is { } got && got.Flat == native && got.Screens.Length == (native ? 1 : 5) && viewer.Stats is { Decoded: > 5 };
                 if (!fine) code = 1;
-                t.AppendLine($"общий кадр: {s?.Width}×{s?.Height}, экранов в расстановке {viewer.LastLayout?.Screens.Length}, мост {s?.LinkMs:F1} мс, показ {viewer.Stats} — {(fine ? "верно" : "ОШИБКА")}");
+                t.AppendLine($"{(native ? "закрепление в очках" : "общий кадр")}: {s?.Width}×{s?.Height}, экранов в расстановке {viewer.LastLayout?.Screens.Length}, мост {s?.LinkMs:F1} мс, показ {viewer.Stats} — {(fine ? "верно" : "ОШИБКА")}");
             }
             double Difference(int dx)
             {

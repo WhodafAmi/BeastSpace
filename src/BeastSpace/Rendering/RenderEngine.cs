@@ -192,7 +192,10 @@ public sealed class RenderEngine : IDisposable
         // Хозяин умеет расставить экраны сам: шлём их плоскими, а поворот головы считает он. Узору калибровки нужен готовый вид.
         bool WantAtlas() => _bridge?.State?.Atlas == true && Pattern is null;
         bool atlas = WantAtlas();
-        if (atlas) (videoWidth, videoHeight) = (Atlas.Width, Atlas.Height);
+        // Экран закрепляют сами очки: нужен один плоский монитор — тот, где мышь, — а поворот головы не считает никто из нас.
+        bool WantFlat() => WantAtlas() && _bridge?.State?.Native == true;
+        bool flat = WantFlat();
+        if (atlas) (videoWidth, videoHeight) = flat ? (1920, 1088) : (Atlas.Width, Atlas.Height);
         using var video = _bridge?.OpenVideo(device, context, videoWidth, videoHeight, _target!.Hz);
         using var frame = video is null ? null : device.CreateTexture2D(new Texture2DDescription(Format.B8G8R8A8_UNorm, (uint)videoWidth, (uint)videoHeight, 1, 1, BindFlags.RenderTarget | BindFlags.ShaderResource));
         using var pacer = video is null ? null : new PreciseTimer(_target!.Hz);
@@ -212,7 +215,8 @@ public sealed class RenderEngine : IDisposable
         var meshes = new List<SpacePanel>();
         (Quaternion Head, long Frames, Scene? Scene, ScreenHighlight Highlight, object? Hint, CalibrationPattern? Pattern, string? Gaze) drawn = default;
         using var tile = atlas ? device.CreateBuffer(FlatTile(), BindFlags.VertexBuffer, ResourceUsage.Immutable) : null;
-        (Scene? Scene, object? Hint) laid = default;
+        (Scene? Scene, object? Hint, SpacePanel? Shown) laid = default;
+        SpacePanel? underMouse = null;
         ((int X, int Y, int Width, int Height) Place, SpacePanel Panel)[] tiles = [];
         (FrameImage Image, StillImage Texture, SpacePanel Panel)? hint = null;
         bool slot = false;
@@ -324,7 +328,7 @@ public sealed class RenderEngine : IDisposable
                 // Позу берём последней, чтобы задержка от движения до картинки была минимальной.
                 var ws = scene.Workspace;
                 var pattern = Pattern;
-                if (atlas != WantAtlas()) return true;
+                if (atlas != WantAtlas() || flat != WantFlat()) return true;
                 var pose = keeper.Take(_poseSource(), view, ws.RecenterPitch);
                 long now = Stopwatch.GetTimestamp();
                 float dt = Math.Clamp((float)Stopwatch.GetElapsedTime(previous, now).TotalSeconds, 0.0005f, 0.1f);
@@ -360,10 +364,12 @@ public sealed class RenderEngine : IDisposable
                     if (ScreenGeometry.HitTest(m.Screen.Config, m.Screen.Config.HeadLocked ? Quaternion.Identity : head, ws.Surface) is { } uv) { gaze = m.Screen; gazeUv = uv; }
                 var (headYaw, headPitch) = ViewController.YawPitch(head);
                 var look = new GazePoint(gaze?.Config.Id, gaze is null ? gazeUv : StereoContent.ToSource(gaze.Config, gazeUv), gaze?.Area, -headYaw * 180 / Math.PI, headPitch * 180 / Math.PI);
+                if (flat) (gaze, look) = (null, new GazePoint(null, default, null, 0, 0));
                 Gaze = look;
                 // Взгляд в просвет между экранами не должен замедлять тот, что читали секунду назад.
                 focus = gaze?.Config.Id ?? focus;
-                GazeMoved?.Invoke(look);
+                // Взгляд при закреплении очками неизвестен: курсор по нему не водим.
+                if (!flat) GazeMoved?.Invoke(look);
 
                 (FrameImage Image, long Until)? wanted;
                 lock (_hintGate) { if (_hint is { } h && h.Until < now) _hint = null; wanted = _hint; }
@@ -375,15 +381,22 @@ public sealed class RenderEngine : IDisposable
                 }
                 seen = head;
                 var highlight = Highlight;
-                bool relaid = atlas && !(ReferenceEquals(laid.Scene, scene) && ReferenceEquals(laid.Hint, hint?.Image));
+                if (flat)
+                {
+                    var hit = meshes.FirstOrDefault(m => hasCursor && m.Screen.Area is { } a && cursor.X >= a.X && cursor.X < a.X + a.Width && cursor.Y >= a.Y && cursor.Y < a.Y + a.Height);
+                    underMouse = hit ?? (underMouse is not null && meshes.Contains(underMouse) ? underMouse : meshes.FirstOrDefault());
+                }
+                bool relaid = atlas && !(ReferenceEquals(laid.Scene, scene) && ReferenceEquals(laid.Hint, hint?.Image) && ReferenceEquals(laid.Shown, underMouse));
                 if (relaid)
                 {
-                    laid = (scene, hint?.Image);
-                    SpacePanel[] panels = hint is { } shownHint ? [.. meshes, shownHint.Panel] : [.. meshes];
-                    var places = Atlas.Place([.. panels.Select(p => (p.Screen.Config.Width, p.Screen.Config.Height))]);
+                    laid = (scene, hint?.Image, underMouse);
+                    SpacePanel[] panels = flat ? (underMouse is null ? [] : [underMouse]) : hint is { } shownHint ? [.. meshes, shownHint.Panel] : [.. meshes];
+                    var places = flat
+                        ? [.. panels.Select(p => { double k = Math.Min(1, Math.Min(1920.0 / p.Screen.Config.Width, 1080.0 / p.Screen.Config.Height)); return (X: 0, Y: 0, Width: (int)(p.Screen.Config.Width * k), Height: (int)(p.Screen.Config.Height * k)); })]
+                        : Atlas.Place([.. panels.Select(p => (p.Screen.Config.Width, p.Screen.Config.Height))]);
                     tiles = [.. panels.Select((p, i) => (places[i], p))];
                     video!.SendLayout(new AtlasLayout(0, ws.Surface, ws.IpdMm, ws.NeckModel, ws.SwapEyes, ws.Background, ws.BackgroundBrightness,
-                        [.. tiles.Select(t => new AtlasScreen(t.Panel.Screen.Config, t.Place.Width / (float)Atlas.Width, t.Place.Height / (float)Atlas.Height, t.Place.X / (float)Atlas.Width, t.Place.Y / (float)Atlas.Height))]));
+                        [.. tiles.Select(t => new AtlasScreen(t.Panel.Screen.Config, t.Place.Width / (float)videoWidth, t.Place.Height / (float)videoHeight, t.Place.X / (float)videoWidth, t.Place.Y / (float)videoHeight))], flat));
                 }
                 sky.Prepare(context, ws);
                 long captured = sky.Version;
@@ -392,8 +405,8 @@ public sealed class RenderEngine : IDisposable
                 // Через мост доворот идёт там же, где очки, поэтому малые повороты нового кадра не требуют. Но сначала несколько
                 // кадров подряд доводят чёткость картинки у кодировщика, а дальше кадр уходит хотя бы десять раз в секунду.
                 // В общем кадре поворот головы ничего не меняет: новый нужен, только когда переехал центр или взгляд.
-                var turnedTo = atlas ? view.Reference : head;
-                bool unchanged = target is not null && _snapshot is null && !relaid && (!atlas || drawn.Gaze == gaze?.Config.Id) && ReferenceEquals(drawn.Scene, scene) && drawn.Frames == captured && drawn.Highlight == highlight && ReferenceEquals(drawn.Hint, hint?.Image) && ReferenceEquals(drawn.Pattern, pattern)
+                var turnedTo = flat ? Quaternion.Identity : atlas ? view.Reference : head;
+                bool unchanged = target is not null && _snapshot is null && !relaid && (!atlas || flat || drawn.Gaze == gaze?.Config.Id) && ReferenceEquals(drawn.Scene, scene) && drawn.Frames == captured && drawn.Highlight == highlight && ReferenceEquals(drawn.Hint, hint?.Image) && ReferenceEquals(drawn.Pattern, pattern)
                     && AngleBetween(drawn.Head, turnedTo) < (video is null ? 0.00008f : 0.003f);
                 still = unchanged ? still + 1 : 0;
                 if (unchanged && (video is null || still > 12 && Stopwatch.GetElapsedTime(sentAt).TotalMilliseconds < 100))
@@ -420,7 +433,7 @@ public sealed class RenderEngine : IDisposable
                 var projection = ScreenGeometry.ProjectionFromTangents(tanX * marginX, tanY * marginY, offsetX, offsetY);
                 seenRadius = MathF.Atan(MathF.Sqrt(tanX * tanX * marginX * marginX + tanY * tanY * marginY * marginY)) * 180 / MathF.PI + 6 + pose.AngularVelocity.Length() * 6
                     // Хозяин общего кадра поворачивает голову раньше, чем мы об этом узнаём: захватываем и то, что сбоку.
-                    + (atlas ? 40 : 0);
+                    + (flat ? 360 : atlas ? 40 : 0);
                 float pixels = eyeWidth / marginX / (2 * tanX);
                 if (!atlas) foreach (var m in meshes)
                     if (m.IsVisible(head, seenRadius) && captures.TryGetValue(m.Screen.Key, out var c) && m.IsShrunk(c, pixels)) c.EnsureMips(context);
@@ -436,7 +449,7 @@ public sealed class RenderEngine : IDisposable
                         if (c?.View is null) continue;
                         bool shrunk = c.Width > place.Width * 2;
                         if (shrunk) { c.EnsureMips(context); gpu.Begin(context, target!); }
-                        bool focused = ReferenceEquals(s, gaze), marked = highlight.Id is null ? focused : highlight.Id == s.Config.Id;
+                        bool focused = flat || ReferenceEquals(s, gaze), marked = !flat && (highlight.Id is null ? focused : highlight.Id == s.Config.Id);
                         context.RSSetViewport(new Viewport(place.X, place.Y, place.Width, place.Height));
                         gpu.Draw(context, tile!, c, new ScreenConstants
                         {

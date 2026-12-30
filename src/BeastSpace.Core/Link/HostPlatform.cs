@@ -40,6 +40,8 @@ public interface IHostPlatform
 {
     /// <summary>Умеет сам расставить экраны общего кадра.</summary>
     bool Atlas => false;
+    /// <summary>Картинку в пространстве держат сами очки: их закрепление не трогаем, шлите один плоский экран.</summary>
+    bool NativeAnchor => false;
     /// <summary>Разрешает входящие соединения своей сети; вызывается до открытия порта.</summary>
     void AllowIncoming();
     /// <summary>Что помешает подключиться сюда; пусто — помех не видно.</summary>
