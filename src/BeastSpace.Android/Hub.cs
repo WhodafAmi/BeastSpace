@@ -119,6 +119,7 @@ public sealed class Hub : IBridgeOwner
     /// <summary>Почему очков нет; пусто — очки открыты.</summary>
     public string GlassesProblem { get; private set; } = "";
     private volatile GlassesLink? _glasses;
+    private readonly DofKeeper _dof = new();
 
     public PhoneConfig Config { get; }
     public GlassesLink? Glasses => _glasses;
@@ -204,6 +205,8 @@ public sealed class Hub : IBridgeOwner
                 if (_glasses is null) await OpenGlassesAsync();
                 if (_glasses is not null) GlassesProblem = "";
                 if (_glasses is HidGlasses own) await own.ReviveImuAsync();
+                // Свободные очки не трогаем: встроенное закрепление и кнопки остаются человеку.
+                if (_glasses is { } free) await _dof.TickAsync(free, Busy, seconds % 5 == 0);
                 // Пока очками пользуется компьютер, за встроенным 3DoF следит он.
                 if (Scene is not null && _glasses is { } mine && seconds % 5 == 0) await mine.HoldDofOffAsync();
                 // Раз в пять минут: по этим строкам видно, отчего уходят экраны.
@@ -248,8 +251,8 @@ public sealed class Hub : IBridgeOwner
         g.Adjusted += () => { Config.Glasses.Adjustment = g.Adjustment!.Value; Save(); Notify(); };
         _glasses = g;
         await g.StartImuAsync(Config.Glasses.ImuRateCode);
-        // Встроенное слежение выключаем: картинку держит на месте программа.
-        await g.SetAsync(VitureProtocol.SetDof, 0);
+        // После переподключения очки могли вернуться к встроенному слежению, а картинка уже наша.
+        if (Busy) await g.SetAsync(VitureProtocol.SetDof, 0);
         Network.Announce();
         Notify();
     }
@@ -293,7 +296,7 @@ public sealed class Hub : IBridgeOwner
     /// <summary>Кнопка R1 на очках: коротко — встроенный 3DoF, он мешал бы нашему; долго — центр.</summary>
     private void OnReport(GlassesLink g, ushort id, int value)
     {
-        if (id == VitureProtocol.ReportDof && value != 0) _ = g.SetAsync(VitureProtocol.SetDof, 0);
+        if (id == VitureProtocol.ReportDof && value != 0 && Busy) _ = g.SetAsync(VitureProtocol.SetDof, 0);
         else if (id == VitureProtocol.ReportRecenter) Scene?.Recenter();
         else if (id == VitureProtocol.ReportWear && _worn.Update(value == 1, System.Environment.TickCount64 / 1000.0)) Scene?.Recenter();
     }

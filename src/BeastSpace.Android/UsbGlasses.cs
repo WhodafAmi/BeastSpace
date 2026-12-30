@@ -16,6 +16,8 @@ public sealed class UsbGlasses : HidGlasses
     private readonly (UsbRequest Request, ByteBuffer Buffer, nint Address)[] _reads;
     private readonly Lock _use = new();
     private bool _released;
+    private UsbSilence _silence;
+    private int _empty;
 
     public string DeviceName { get; }
 
@@ -81,9 +83,18 @@ public sealed class UsbGlasses : HidGlasses
             {
                 if (_released || Closed) throw new IOException("USB закрыт.");
                 UsbRequest? done;
+                long asked = System.Diagnostics.Stopwatch.GetTimestamp();
                 try { done = _connection.RequestWait(200); }
                 catch (Java.Util.Concurrent.TimeoutException) { continue; }
-                if (done is null) throw new IOException("Очки отключены.");
+                if (done is null)
+                {
+                    var waited = System.Diagnostics.Stopwatch.GetElapsedTime(asked);
+                    if (_silence.Failed(waited)) throw new IOException("Очки отключены.");
+                    if (_empty++ < 10) Log.Info($"USB очков: пустой ответ через {waited.TotalMilliseconds:F0} мс, жду дальше.");
+                    Thread.Sleep(10);
+                    continue;
+                }
+                _silence.Heard();
                 foreach (var (request, buffer, address) in _reads)
                 {
                     if (!done.Equals(request)) continue;

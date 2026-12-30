@@ -37,6 +37,7 @@ public sealed class RemoteViewer : IBridgeViewer, IGlassesScene
     private bool _has;
     private long _decoded, _decodedAt, _statsAt = Stopwatch.GetTimestamp(), _drawnAt, _stalls;
     private float _turn;
+    private long _reportedAt;
     private volatile ViewerStats? _stats;
 
     private volatile bool _hidden;
@@ -164,7 +165,8 @@ public sealed class RemoteViewer : IBridgeViewer, IGlassesScene
             (_meta, _has) = (meta, true);
             foreach (int old in _metas.Keys) if (old < tag - 30) _metas.TryRemove(old, out _);
         }
-        GLES30.GlClearColor(0, 0, 0, 1);
+        // Пока кадров нет, окно синее: так видно, что оно на месте, а не пропало.
+        GLES30.GlClearColor(0, 0, _has || _hidden ? 0 : 0.35f, 1);
         GLES30.GlClear(GLES30.GlColorBufferBit);
         if (_has && !_hidden)
         {
@@ -203,6 +205,9 @@ public sealed class RemoteViewer : IBridgeViewer, IGlassesScene
         long decoded = Interlocked.Read(ref _decoded);
         _stats = new ViewerStats(_frames / elapsed, (decoded - _decodedAt) / elapsed, _turn, decoded);
         (_frames, _decodedAt, _statsAt) = (0, decoded, now);
+        if (Stopwatch.GetElapsedTime(_reportedAt, now).TotalSeconds < 10) return;
+        _reportedAt = now;
+        Log.Info($"Мост: в очках рисую {_stats.Fps:F0}/с, с компьютера распаковано {_stats.DecodedFps:F0}/с (всего {decoded}), кадр {(_has ? "есть" : "не получен")}{(_hidden ? ", скрыт" : "")}.");
     }
 
     public void Dispose()

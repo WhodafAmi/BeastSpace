@@ -64,6 +64,7 @@ public sealed class GlassesOutput : IDisposable
             Prepare(p);
             var view = new GlassesView(own, scene, Fail);
             manager.AddView(view, p);
+            Report(view);
             _overlay = (manager, view);
         }
         else
@@ -72,12 +73,20 @@ public sealed class GlassesOutput : IDisposable
             _presentation = new Presentation(activity, display, Resource.Style.Glasses);
             Prepare(_presentation.Window!.Attributes!);
             _presentation.Window.Attributes = _presentation.Window.Attributes;
-            _presentation.SetContentView(new GlassesView(_presentation.Context, scene, Fail));
+            var view = new GlassesView(_presentation.Context, scene, Fail);
+            _presentation.SetContentView(view);
+            Report(view);
             _presentation.DismissEvent += (_, _) => { if (!_disposed) Fail(new InvalidOperationException("Окно в очках закрылось.")); };
             _presentation.Show();
         }
         Log.Info($"Окно в очках на дисплее {display.DisplayId} «{display.Name}»: {mode.PhysicalWidth}×{mode.PhysicalHeight}, {mode.RefreshRate:F0} Гц{(_overlay is null ? ", пока открыто приложение" : "")}.");
     }
+
+    /// <summary>По этой строке видно, показывает ли система окно, когда в очках вместо него экран телефона.</summary>
+    private void Report(View view) => Ui.PostDelayed(() =>
+    {
+        if (!_disposed) Log.Info($"Окно в очках через 3 с: прикреплено {(view.IsAttachedToWindow ? "да" : "нет")}, видимо {(view.WindowVisibility == ViewStates.Visible && view.IsShown ? "да" : "нет")}, {view.Width}×{view.Height}, дисплей {view.Display?.DisplayId}.");
+    }, 3000);
 
     private void Fail(Exception e) { if (!_disposed) _failed(e); }
 
