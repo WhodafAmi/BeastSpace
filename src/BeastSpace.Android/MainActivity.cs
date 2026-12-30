@@ -38,7 +38,6 @@ public sealed class MainActivity : Activity
     private View? _pocket;
     private ControlView? _control;
     private Button _remote = null!, _allow = null!;
-    private CheckBox _fast = null!;
 
     protected override void OnCreate(Bundle? state)
     {
@@ -152,10 +151,6 @@ public sealed class MainActivity : Activity
         glasses.AddView(_status = Label("Запускаюсь…", 16));
         glasses.AddView(_detail = Label("", 13, Soft));
         glasses.AddView(_allow = Push("Разрешить доступ к очкам", () => _hub?.AskAgain(), true));
-        var fast = _fast = new CheckBox(this) { Text = "Рисовать прямо в выводимый буфер (меньше задержка, но картинка рвётся)", Checked = _hub?.Config.FrontBuffer ?? false };
-        fast.SetTextColor(Soft);
-        fast.CheckedChange += (_, e) => { if (_hub is { } h) { h.Config.FrontBuffer = e.IsChecked; h.Save(); } };
-        glasses.AddView(fast);
         glasses.AddView(_levels = new LinearLayout(this) { Orientation = Orientation.Vertical });
 
         var pc = Section("Компьютер");
@@ -229,7 +224,6 @@ public sealed class MainActivity : Activity
     {
         if (_hub is not { } h) return;
         var g = h.Glasses;
-        if (_fast.Checked != h.Config.FrontBuffer) _fast.Checked = h.Config.FrontBuffer;
         var display = AndroidHost.GlassesDisplay(this);
         string picture = display is null ? "дисплея не видно" : GlassesOutput.BestMode(display) is var m ? $"{m.PhysicalWidth}×{m.PhysicalHeight}, {m.RefreshRate:F0} Гц" : "";
         Put(_status, g is null ? "Подключите VITURE Beast кабелем USB-C" : g.BiasReady ? "✓ Beast подключены" : "Beast подключены, гироскоп не откалиброван");

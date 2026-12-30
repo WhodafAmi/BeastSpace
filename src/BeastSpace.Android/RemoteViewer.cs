@@ -32,7 +32,9 @@ public sealed class RemoteViewer : IBridgeViewer, IGlassesScene
     private readonly float[] _place = new float[16];
     private GlProgram? _program, _panel, _sky;
     private bool _noSky;
-    private volatile bool _atlas;
+    // Для журнала: по нему видно, ровно ли идут кадры в очки, без отладки по кабелю.
+    private double _longest, _busiest;
+    private long _reportedStalls;
     private readonly ConcurrentQueue<AtlasLayout> _layouts = new();
     private AtlasLayout? _layout;
     private readonly List<(AtlasScreen Screen, int Mesh)> _panels = [];
@@ -44,11 +46,8 @@ public sealed class RemoteViewer : IBridgeViewer, IGlassesScene
     private bool _has;
     private long _decoded, _decodedAt, _statsAt = Stopwatch.GetTimestamp(), _drawnAt, _stalls;
     private float _turn;
-    /// <summary>
-    /// Сколько кадров проходит от взятия позы до очков: обычным выводом — по замеру SurfaceFlinger на Galaxy S21,
-    /// в общем буфере — отрисовка и половина развёртки.
-    /// </summary>
-    private const double QueuedFrames = 2.6, FrontFrames = 0.9;
+    /// <summary>Сколько кадров проходит от взятия позы до очков — по замеру SurfaceFlinger на Galaxy S21.</summary>
+    private const double QueuedFrames = 3;
     private readonly ConcurrentDictionary<int, long> _queued = new();
     private long _decodeTicks, _decodeCount;
     private long _reportedAt;
@@ -63,8 +62,7 @@ public sealed class RemoteViewer : IBridgeViewer, IGlassesScene
     public RemoteViewer(Context app, Activity? activity, Display display, BridgeVideo format, PoseTracker tracker, Action<int> shown)
     {
         (_format, _tracker, _shown, _hz) = (format, tracker, shown, GlassesOutput.BestMode(display).RefreshRate);
-        _output = new GlassesOutput(app, activity, display, this, Fail, // Общий кадр рисуется в несколько проходов: в выводимом буфере это мигало бы и рвалось.
-            () => !_atlas && (Hub.Current?.Config.FrontBuffer ?? false));
+        _output = new GlassesOutput(app, activity, display, this, Fail);
     }
 
     private void Fail(Exception e) { if (!_stop) { _stop = true; Failed?.Invoke(e); } }
@@ -183,6 +181,7 @@ public sealed class RemoteViewer : IBridgeViewer, IGlassesScene
 
     void IGlassesScene.Draw(int width, int height)
     {
+        long began = Stopwatch.GetTimestamp();
         // Декодер мог успеть больше одного кадра: показываем последний.
         while (Volatile.Read(ref _waiting) > 0)
         {
@@ -202,14 +201,13 @@ public sealed class RemoteViewer : IBridgeViewer, IGlassesScene
             // Поза берётся в последний момент: сеть и кодек не влияют на то, как экраны держатся на месте.
             // Нарисованное появится в очках только через несколько кадров: голову берём там, где она будет тогда.
             var ahead = _meta;
-            ahead.PredictionSeconds += (float)((_output.Front ? FrontFrames : QueuedFrames) / _hz);
+            ahead.PredictionSeconds += (float)(QueuedFrames / _hz);
             var head = _tracker.TryPredict(ahead, out var raw) ? Reprojection.Head(_meta, raw) : _meta.Head;
-            _atlas = _meta.Flags.HasFlag(FrameFlags.Atlas);
-            if (_atlas)
+            if (_meta.Flags.HasFlag(FrameFlags.Atlas))
             {
                 _turn = 0;
                 DrawAtlas(head, width, height);
-                Count();
+                Count(began);
                 return;
             }
             var delta = Reprojection.Delta(_meta, head);
@@ -230,7 +228,7 @@ public sealed class RemoteViewer : IBridgeViewer, IGlassesScene
                 GLES30.GlDrawArrays(GLES30.GlTriangles, 0, 3);
             }
         }
-        Count();
+        Count(began);
     }
 
     /// <summary>Экраны из общего кадра ставятся в пространство здесь, по свежей позе головы.</summary>
@@ -313,9 +311,11 @@ public sealed class RemoteViewer : IBridgeViewer, IGlassesScene
         return _sky;
     }
 
-    private void Count()
+    private void Count(long began)
     {
         long now = Stopwatch.GetTimestamp();
+        _busiest = Math.Max(_busiest, Stopwatch.GetElapsedTime(began, now).TotalMilliseconds);
+        if (_drawnAt != 0) _longest = Math.Max(_longest, Stopwatch.GetElapsedTime(_drawnAt, now).TotalMilliseconds);
         if (_drawnAt != 0 && Stopwatch.GetElapsedTime(_drawnAt, now).TotalSeconds > 1.6 / _hz) Interlocked.Increment(ref _stalls);
         _drawnAt = now;
         _frames++;
@@ -326,7 +326,8 @@ public sealed class RemoteViewer : IBridgeViewer, IGlassesScene
         (_frames, _decodedAt, _statsAt) = (0, decoded, now);
         if (Stopwatch.GetElapsedTime(_reportedAt, now).TotalSeconds < 10) return;
         _reportedAt = now;
-        Log.Info($"Мост: в очках рисую {_stats.Fps:F0}/с, с компьютера распаковано {_stats.DecodedFps:F0}/с (всего {decoded}), кадр {(_has ? "есть" : "не получен")}, распаковка {Interlocked.Exchange(ref _decodeTicks, 0) * 1000.0 / Stopwatch.Frequency / Math.Max(1, Interlocked.Exchange(ref _decodeCount, 0)):F0} мс{(_hidden ? ", скрыт" : "")}.");
+        Log.Info($"Мост: в очках рисую {_stats.Fps:F0}/с, с компьютера распаковано {_stats.DecodedFps:F0}/с (всего {decoded}), кадр {(_has ? "есть" : "не получен")}, распаковка {Interlocked.Exchange(ref _decodeTicks, 0) * 1000.0 / Stopwatch.Frequency / Math.Max(1, Interlocked.Exchange(ref _decodeCount, 0)):F0} мс{(_hidden ? ", скрыт" : "")}; пропусков {Stalls - _reportedStalls}, самый долгий кадр {_longest:F0} мс, отрисовка до {_busiest:F0} мс.");
+        (_reportedStalls, _longest, _busiest) = (Stalls, 0, 0);
     }
 
     public void Dispose()

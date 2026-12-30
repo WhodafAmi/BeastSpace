@@ -1,7 +1,6 @@
 using Android.App;
 using Android.Content;
 using Android.Opengl;
-using IEGLConfigChooser = Android.Opengl.GLSurfaceView.IEGLConfigChooser;
 using Android.OS;
 using Android.Runtime;
 using Android.Views;
@@ -29,15 +28,10 @@ public sealed class GlassesOutput : IDisposable
     private Presentation? _presentation;
     private (IWindowManager Manager, View View)? _overlay;
     private bool _disposed;
-    private GlassesView? _view;
-    private readonly Func<bool> _wantFront;
-    /// <summary>Картинка пишется сразу в тот буфер, который сейчас на дисплее.</summary>
-    public bool Front => _view?.Front ?? false;
 
-    public GlassesOutput(Context app, Activity? activity, Display display, IGlassesScene scene, Action<Exception> failed, Func<bool>? wantFront = null)
+    public GlassesOutput(Context app, Activity? activity, Display display, IGlassesScene scene, Action<Exception> failed)
     {
         _failed = failed;
-        _wantFront = wantFront ?? (() => false);
         Ui.Post(() =>
         {
             if (_disposed) return;
@@ -68,7 +62,7 @@ public sealed class GlassesOutput : IDisposable
             var manager = own.GetSystemService(Context.WindowService).JavaCast<IWindowManager>()!;
             var p = new WindowManagerLayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.MatchParent, WindowManagerTypes.ApplicationOverlay, 0, Android.Graphics.Format.Opaque);
             Prepare(p);
-            var view = _view = new GlassesView(own, scene, Fail, mode.RefreshRate, _wantFront);
+            var view = new GlassesView(own, scene, Fail);
             manager.AddView(view, p);
             Report(view);
             _overlay = (manager, view);
@@ -79,7 +73,7 @@ public sealed class GlassesOutput : IDisposable
             _presentation = new Presentation(activity, display, Resource.Style.Glasses);
             Prepare(_presentation.Window!.Attributes!);
             _presentation.Window.Attributes = _presentation.Window.Attributes;
-            var view = _view = new GlassesView(_presentation.Context, scene, Fail, mode.RefreshRate, _wantFront);
+            var view = new GlassesView(_presentation.Context, scene, Fail);
             _presentation.SetContentView(view);
             Report(view);
             _presentation.DismissEvent += (_, _) => { if (!_disposed) Fail(new InvalidOperationException("Окно в очках закрылось.")); };
@@ -109,55 +103,23 @@ public sealed class GlassesOutput : IDisposable
     }
 }
 
-internal sealed class GlassesView : GLSurfaceView, GLSurfaceView.IRenderer, Choreographer.IFrameCallback
+internal sealed class GlassesView : GLSurfaceView, GLSurfaceView.IRenderer
 {
     private readonly IGlassesScene _scene;
     private readonly Action<Exception> _failed;
     private int _width, _height;
     private bool _created, _broken;
-    private readonly long _period;
-    private long _due;
-    private bool _running;
-    private readonly Func<bool> _wantFront;
-    private bool? _asFront;
-    private volatile bool _front;
-    public bool Front => _front;
 
-    public GlassesView(Context context, IGlassesScene scene, Action<Exception> failed, float hz, Func<bool> wantFront) : base(context)
+    public GlassesView(Context context, IGlassesScene scene, Action<Exception> failed) : base(context)
     {
-        (_scene, _failed, _period) = (scene, failed, (long)(1e9 / Math.Max(30, hz)));
-        _wantFront = wantFront;
+        (_scene, _failed) = (scene, failed);
         SetEGLContextClientVersion(3);
-        SetEGLConfigChooser(new Chooser());
+        SetEGLConfigChooser(8, 8, 8, 0, 0, 0);
         PreserveEGLContextOnPause = true;
         SetRenderer(this);
-        RenderMode = Rendermode.WhenDirty;
-    }
-
-    // Рисуем по кадру на такт дисплея. Непрерывная отрисовка копила очередь из нескольких кадров,
-    // и поза головы успевала устареть, пока кадр ждал показа.
-    protected override void OnAttachedToWindow()
-    {
-        base.OnAttachedToWindow();
-        _running = true;
-        Choreographer.Instance!.PostFrameCallback(this);
-    }
-
-    protected override void OnDetachedFromWindow()
-    {
-        _running = false;
-        Choreographer.Instance!.RemoveFrameCallback(this);
-        base.OnDetachedFromWindow();
-    }
-
-    public void DoFrame(long frameTimeNanos)
-    {
-        if (!_running) return;
-        Choreographer.Instance!.PostFrameCallback(this);
-        // Экран самого телефона может обновляться чаще очков.
-        if (frameTimeNanos + 4_000_000 < _due) return;
-        _due = Math.Max(_due + _period, frameTimeNanos + _period / 2);
-        RequestRender();
+        // Такт задаёт сам дисплей очков: показ кадра ждёт его развёртки. Choreographer тикает в такт экрану телефона,
+        // с ним кадры очков то пропадали, то повторялись, и экраны дёргались при повороте головы.
+        RenderMode = Rendermode.Continuously;
     }
 
     public void OnSurfaceCreated(IGL10? gl, EGLConfig? config) => Guard(() =>
@@ -169,51 +131,9 @@ internal sealed class GlassesView : GLSurfaceView, GLSurfaceView.IRenderer, Chor
         GlProgram.Check("подготовка");
     });
 
-    public void OnSurfaceChanged(IGL10? gl, int width, int height)
-    {
-        (_width, _height, _asFront) = (width, height, null);
-        // Не ждать своей очереди: системе достаётся самый свежий кадр, старые отбрасываются.
-        EGL14.EglSwapInterval(EGL14.EglGetCurrentDisplay(), 0);
-    }
+    public void OnSurfaceChanged(IGL10? gl, int width, int height) => (_width, _height) = (width, height);
 
-    /// <summary>
-    /// Обычный кадр ждёт очереди и проходит конвейер вывода — на Galaxy S21 это около 60 мс. В общем буфере видеоядро пишет
-    /// прямо туда, откуда читает дисплей; цена — возможный разрыв картинки при быстром повороте головы.
-    /// </summary>
-    private void Apply(bool front)
-    {
-        const int RenderBuffer = 0x3086, BackBuffer = 0x3084, SingleBuffer = 0x3085, AutoRefresh = 0x314C;
-        _asFront = front;
-        var display = EGL14.EglGetCurrentDisplay();
-        var surface = EGL14.EglGetCurrentSurface(EGL14.EglDraw);
-        bool done = EGL14.EglSurfaceAttrib(display, surface, RenderBuffer, front ? SingleBuffer : BackBuffer);
-        if (done) EGL14.EglSurfaceAttrib(display, surface, AutoRefresh, front ? 1 : 0);
-        // Отказ не ошибка: остаёмся на обычном выводе.
-        int error = done ? 0 : EGL14.EglGetError();
-        _front = front && done;
-        Log.Info($"Очки: {(_front ? "минимальная задержка, рисую прямо в выводимый буфер" : front ? $"минимальная задержка недоступна (0x{error:X}), обычный вывод" : "обычный вывод")}.");
-    }
-
-    public void OnDrawFrame(IGL10? gl) => Guard(() =>
-    {
-        bool front = _wantFront();
-        if (front != _asFront) Apply(front);
-        _scene.Draw(_width, _height);
-    });
-
-    private sealed class Chooser : Java.Lang.Object, IEGLConfigChooser
-    {
-        public Javax.Microedition.Khronos.Egl.EGLConfig? ChooseConfig(Javax.Microedition.Khronos.Egl.IEGL10? egl, Javax.Microedition.Khronos.Egl.EGLDisplay? display)
-        {
-            const int Red = 0x3024, Green = 0x3023, Blue = 0x3022, SurfaceType = 0x3033, Renderable = 0x3040, None = 0x3038, Window = 4, Es3 = 0x40, Mutable = 0x1000;
-            var found = new Javax.Microedition.Khronos.Egl.EGLConfig[1];
-            var count = new int[1];
-            // Сначала с правом переключаться на общий буфер; не у всех видеоядер оно есть.
-            foreach (int type in new[] { Window | Mutable, Window })
-                if (egl!.EglChooseConfig(display, [Red, 8, Green, 8, Blue, 8, Renderable, Es3, SurfaceType, type, None], found, 1, count) && count[0] > 0) return found[0];
-            throw new InvalidOperationException("Нет подходящего режима OpenGL ES 3.");
-        }
-    }
+    public void OnDrawFrame(IGL10? gl) => Guard(() => _scene.Draw(_width, _height));
 
     private void Guard(Action action)
     {

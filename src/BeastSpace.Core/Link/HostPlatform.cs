@@ -65,7 +65,9 @@ public sealed class PoseTracker(Func<GlassesLink?> glasses)
     private readonly Lock _gate = new();
     private long _last;
     private Quaternion _pose = Quaternion.Identity;
+    private Vector3 _speed;
     public float Smoothing { get; set; } = 0.3f;
+    private const float SpeedSeconds = 0.012f;
 
     public HeadPose Update() => Update(out _);
 
@@ -80,8 +82,10 @@ public sealed class PoseTracker(Func<GlassesLink?> glasses)
                 float dt = _last == 0 ? 0.002f : Math.Clamp((float)Stopwatch.GetElapsedTime(_last, pose.Ticks).TotalSeconds, 0.0002f, 0.1f);
                 _pose = _smoother.Update(pose.Orientation, Smoothing, pose.AngularVelocity.Length(), dt);
                 _last = pose.Ticks;
+                // Прогноз тянется на десятки миллисекунд вперёд, и шум одного отсчёта гироскопа дрожал бы экранами.
+                _speed = Vector3.Lerp(_speed, pose.AngularVelocity, 1 - MathF.Exp(-dt / SpeedSeconds));
             }
-            return pose with { Orientation = _pose };
+            return pose with { Orientation = _pose, AngularVelocity = _speed };
         }
     }
 
