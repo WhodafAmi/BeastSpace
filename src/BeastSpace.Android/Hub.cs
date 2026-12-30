@@ -1,4 +1,4 @@
-using System.Text.Json;
+﻿using System.Text.Json;
 using Android.App;
 using Android.Content;
 using Android.Hardware.Usb;
@@ -115,6 +115,9 @@ public sealed class Hub : IBridgeOwner
     private readonly bool _demo;
     private int _offering;
     private bool _asked;
+    private string _usbSeen = "", _displaysSeen = "", _logSentTo = "";
+    /// <summary>Почему очков нет; пусто — очки открыты.</summary>
+    public string GlassesProblem { get; private set; } = "";
     private volatile GlassesLink? _glasses;
 
     public PhoneConfig Config { get; }
@@ -163,6 +166,8 @@ public sealed class Hub : IBridgeOwner
         Network = new Discovery(Beacon, AndroidHost.Networks);
         Host.Changed += () => { if (Host.Client is null) { Remote = null; _greeted = ""; } Network.Announce(); Notify(); };
         Host.RemoteReceived += OnRemote;
+        Host.Changed += SendLog;
+        Log.Written += line => Host.Send(BridgeMessage.PhoneLog, System.Text.Encoding.UTF8.GetBytes(line));
         Network.Changed += Notify;
         Network.Called += OnCalled;
         _receiver = new Receiver(this);
@@ -195,7 +200,9 @@ public sealed class Hub : IBridgeOwner
         {
             try
             {
+                LogDisplays();
                 if (_glasses is null) await OpenGlassesAsync();
+                if (_glasses is not null) GlassesProblem = "";
                 if (_glasses is HidGlasses own) await own.ReviveImuAsync();
                 // Пока очками пользуется компьютер, за встроенным 3DoF следит он.
                 if (Scene is not null && _glasses is { } mine && seconds % 5 == 0) await mine.HoldDofOffAsync();
@@ -213,16 +220,29 @@ public sealed class Hub : IBridgeOwner
 
     private async Task OpenGlassesAsync()
     {
-        if (UsbGlasses.Find(_usb) is not { } device) { _asked = false; return; }
+        LogUsb();
+        if (UsbGlasses.Find(_usb) is not { } device)
+        {
+            _asked = false;
+            GlassesProblem = _usbSeen.Length == 0 ? "Телефон не видит по USB ни одного устройства." : $"Среди USB-устройств телефона нет Beast: {_usbSeen}.";
+            return;
+        }
         if (!_usb.HasPermission(device))
         {
+            GlassesProblem = "Очки видны, но нет разрешения на USB. Нажмите «Разрешить доступ к очкам».";
             if (_asked) return;
             _asked = true;
+            Log.Info("Прошу разрешение на USB очков.");
             var intent = PendingIntent.GetBroadcast(_app, 0, new Intent(Permission).SetPackage(_app.PackageName), OperatingSystem.IsAndroidVersionAtLeast(31) ? PendingIntentFlags.Mutable : 0);
             _ui.Post(() => _usb.RequestPermission(device, intent));
             return;
         }
-        if (UsbGlasses.TryOpen(_usb, device, Config.Glasses.Calibration, Config.Glasses.Adjustment) is not { } g) { await Task.Delay(3000); return; }
+        if (UsbGlasses.TryOpen(_usb, device, Config.Glasses.Calibration, Config.Glasses.Adjustment) is not { } g)
+        {
+            GlassesProblem = "Разрешение есть, но очки не открылись. Переподключите их; подробности в журнале.";
+            await Task.Delay(3000);
+            return;
+        }
         g.Disconnected += () => Drop(g);
         g.Reported += (id, value) => OnReport(g, id, value);
         g.Adjusted += () => { Config.Glasses.Adjustment = g.Adjustment!.Value; Save(); Notify(); };
@@ -232,6 +252,42 @@ public sealed class Hub : IBridgeOwner
         await g.SetAsync(VitureProtocol.SetDof, 0);
         Network.Announce();
         Notify();
+    }
+
+    /// <summary>Спросить разрешение на USB ещё раз: первое окно легко пропустить.</summary>
+    public void AskAgain() => _asked = false;
+
+    private void LogUsb()
+    {
+        string seen = string.Join(", ", _usb.DeviceList?.Values.Select(d => $"{d.VendorId:X4}:{d.ProductId:X4} {d.ProductName}") ?? []);
+        if (seen == _usbSeen) return;
+        _usbSeen = seen;
+        Log.Info($"USB телефона: {(seen.Length > 0 ? seen : "пусто")}.");
+    }
+
+    private void LogDisplays()
+    {
+        var all = ((Android.Hardware.Display.DisplayManager)_app.GetSystemService(Context.DisplayService)!).GetDisplays() ?? [];
+        string seen = string.Join("; ", all.Select(d => $"{d.DisplayId} «{d.Name}» {d.GetMode()?.PhysicalWidth}×{d.GetMode()?.PhysicalHeight}@{d.GetMode()?.RefreshRate:F0}, {d.Flags}"));
+        if (seen == _displaysSeen) return;
+        _displaysSeen = seen;
+        Log.Info($"Дисплеи телефона: {seen}. Поверх приложений: {(GlassesOutput.CanOverlay(_app) ? "разрешено" : "нет")}.");
+    }
+
+    /// <summary>Только что подключившийся компьютер получает прошлые строки журнала, дальше они идут по одной.</summary>
+    private void SendLog()
+    {
+        string client = Host.Client ?? "";
+        if (client == _logSentTo) return;
+        _logSentTo = client;
+        if (client.Length == 0) return;
+        try
+        {
+            var tail = File.ReadAllLines(Log.FilePath).TakeLast(300);
+            string text = LogReport.Clean(string.Join('\n', tail), Build.User ?? "", Build.Host ?? "");
+            Host.Send(BridgeMessage.PhoneLog, System.Text.Encoding.UTF8.GetBytes(text));
+        }
+        catch (IOException e) { Log.Warn(e.Message); }
     }
 
     /// <summary>Кнопка R1 на очках: коротко — встроенный 3DoF, он мешал бы нашему; долго — центр.</summary>
@@ -265,6 +321,7 @@ public sealed class Hub : IBridgeOwner
         public override void OnReceive(Context? context, Intent? intent)
         {
             if (intent?.Action == UsbManager.ActionUsbDeviceDetached && hub._glasses is UsbGlasses g && UsbGlasses.Find(hub._usb) is null) hub.Drop(g);
+            if (intent?.Action == Permission) Log.Info($"Разрешение на USB: {(intent.GetBooleanExtra(UsbManager.ExtraPermissionGranted, false) ? "дано" : "отказано")}.");
             hub.Notify();
         }
     }

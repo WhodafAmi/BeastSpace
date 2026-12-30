@@ -76,7 +76,7 @@ public sealed class GlassesOutput : IDisposable
             _presentation.DismissEvent += (_, _) => { if (!_disposed) Fail(new InvalidOperationException("Окно в очках закрылось.")); };
             _presentation.Show();
         }
-        Log.Info($"Окно в очках: {mode.PhysicalWidth}×{mode.PhysicalHeight}, {mode.RefreshRate:F0} Гц{(_overlay is null ? ", пока открыто приложение" : "")}.");
+        Log.Info($"Окно в очках на дисплее {display.DisplayId} «{display.Name}»: {mode.PhysicalWidth}×{mode.PhysicalHeight}, {mode.RefreshRate:F0} Гц{(_overlay is null ? ", пока открыто приложение" : "")}.");
     }
 
     private void Fail(Exception e) { if (!_disposed) _failed(e); }

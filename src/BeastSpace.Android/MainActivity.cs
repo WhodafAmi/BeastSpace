@@ -37,7 +37,7 @@ public sealed class MainActivity : Activity
     private FrameLayout _root = null!;
     private View? _pocket;
     private ControlView? _control;
-    private Button _remote = null!;
+    private Button _remote = null!, _allow = null!;
 
     protected override void OnCreate(Bundle? state)
     {
@@ -150,6 +150,7 @@ public sealed class MainActivity : Activity
         var glasses = Section("Очки");
         glasses.AddView(_status = Label("Запускаюсь…", 16));
         glasses.AddView(_detail = Label("", 13, Soft));
+        glasses.AddView(_allow = Push("Разрешить доступ к очкам", () => _hub?.AskAgain(), true));
         glasses.AddView(_levels = new LinearLayout(this) { Orientation = Orientation.Vertical });
 
         var pc = Section("Компьютер");
@@ -228,8 +229,9 @@ public sealed class MainActivity : Activity
         Put(_status, g is null ? "Подключите VITURE Beast кабелем USB-C" : g.BiasReady ? "✓ Beast подключены" : "Beast подключены, гироскоп не откалиброван");
         _status.SetTextColor(g is null ? Soft : g.BiasReady ? Good : Warn);
         Put(_detail, g is null
-            ? display is null ? "" : $"Внешний дисплей есть ({picture}), но датчиков не видно: разрешите доступ к USB."
+            ? $"{(display is null ? "Дисплея очков не видно." : $"Внешний дисплей есть ({picture}).")} {h.GlassesProblem}"
             : $"Датчики {g.ImuRate:F0} Гц, {g.Temperature:F0} °C · картинка: {picture}{(display is null ? ". Телефону нужен видеовыход по USB-C (DisplayPort Alt Mode)." : "")}");
+        _allow.Visibility = g is null ? ViewStates.Visible : ViewStates.Gone;
         if (g is not null != _levelsFor) { _levelsFor = g is not null; _levels.RemoveAllViews(); if (g is not null) FillLevels(g); }
 
         var stats = h.Host.Viewer?.Stats;

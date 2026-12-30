@@ -127,6 +127,7 @@ public sealed class BridgeClient : IDisposable
                 {
                     case BridgeMessage.Input: if (RemoteInput.Parse(packet.Data) is { } input) Input?.Invoke(input); break;
                     case BridgeMessage.Command: if (JsonSerializer.Deserialize<RemoteCommand>(packet.Data) is { Op: not null } command) Command?.Invoke(command); break;
+                    case BridgeMessage.PhoneLog: SavePhoneLog(packet.Data); break;
                     case BridgeMessage.TraceResult: _trace?.TrySetResult(packet.Data.ToArray()); break;
                     case BridgeMessage.Pose: Glasses?.SetPose(packet.Read<BridgePose>()); break;
                     case BridgeMessage.VideoAck: _stream?.Acknowledge(packet.Read<int>()); break;
@@ -149,6 +150,20 @@ public sealed class BridgeClient : IDisposable
         Glasses = null;
         g?.Close();
         Changed?.Invoke();
+    }
+
+    /// <summary>Журнал телефона с очками: по нему видно, почему там не нашлись очки или не открылось окно.</summary>
+    private static void SavePhoneLog(ReadOnlySpan<byte> data)
+    {
+        try
+        {
+            string path = Path.Combine(Log.Folder, "phone-log.txt");
+            if (File.Exists(path) && new FileInfo(path).Length > 2_000_000) File.Move(path, path + ".old", true);
+            using var file = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.Read);
+            file.Write(data);
+            file.Write("\n"u8);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { Log.Warn($"Журнал телефона не сохранён: {e.Message}"); }
     }
 
     private void SetState(BridgeState s)
