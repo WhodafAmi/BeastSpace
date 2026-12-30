@@ -61,6 +61,8 @@ public sealed class PhoneConfig
     public int Bitrate { get; set; }
     /// <summary>Скорость тачпада.</summary>
     public double PointerSpeed { get; set; } = 1.6;
+    /// <summary>Картинка с компьютера пишется прямо в выводимый буфер: задержка меньше, возможен разрыв при быстром повороте.</summary>
+    public bool LowLatency { get; set; } = true;
     public string Voice { get; set; } = "ru-RU";
 
     public static PhoneConfig Load(string path)
@@ -389,7 +391,7 @@ public sealed class Hub : IBridgeOwner
                 Remember(state, used);
                 // Через VPN канал узкий: большой поток копил бы задержку.
                 bool home = System.Net.IPAddress.TryParse(used, out var ip) && AndroidHost.Networks().Any(n => SameNetwork(n, ip));
-                AutoBitrate = home ? 80 : 20;
+                AutoBitrate = home ? 40 : 20;
                 Command("bitrate", number: Config.Bitrate > 0 ? Config.Bitrate : AutoBitrate);
                 if (_wantStart && !state.Showing) Command("start");
                 _wantStart = false;

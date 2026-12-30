@@ -37,8 +37,13 @@ public sealed class RemoteViewer : IBridgeViewer, IGlassesScene
     private bool _has;
     private long _decoded, _decodedAt, _statsAt = Stopwatch.GetTimestamp(), _drawnAt, _stalls;
     private float _turn;
-    /// <summary>Сколько кадров проходит от отрисовки до очков; измерено на Galaxy S21 по SurfaceFlinger.</summary>
-    private const double DisplayFrames = 3.2;
+    /// <summary>
+    /// Сколько кадров проходит от взятия позы до очков: обычным выводом — по замеру SurfaceFlinger на Galaxy S21,
+    /// в общем буфере — отрисовка и половина развёртки.
+    /// </summary>
+    private const double QueuedFrames = 2.6, FrontFrames = 0.9;
+    private readonly ConcurrentDictionary<int, long> _queued = new();
+    private long _decodeTicks, _decodeCount;
     private long _reportedAt;
     private volatile ViewerStats? _stats;
 
@@ -51,7 +56,7 @@ public sealed class RemoteViewer : IBridgeViewer, IGlassesScene
     public RemoteViewer(Context app, Activity? activity, Display display, BridgeVideo format, PoseTracker tracker, Action<int> shown)
     {
         (_format, _tracker, _shown, _hz) = (format, tracker, shown, GlassesOutput.BestMode(display).RefreshRate);
-        _output = new GlassesOutput(app, activity, display, this, Fail);
+        _output = new GlassesOutput(app, activity, display, this, Fail, () => Hub.Current?.Config.LowLatency ?? false);
     }
 
     private void Fail(Exception e) { if (!_stop) { _stop = true; Failed?.Invoke(e); } }
@@ -76,7 +81,11 @@ public sealed class RemoteViewer : IBridgeViewer, IGlassesScene
             var f = MediaFormat.CreateVideoFormat(MediaFormat.MimetypeVideoAvc, _format.Width, _format.Height)!;
             f.SetInteger(MediaFormat.KeyMaxInputSize, 4 << 20);
             f.SetInteger(MediaFormat.KeyPriority, 0);
-            f.SetInteger(MediaFormat.KeyOperatingRate, _format.Hz);
+            // Декодер на полной частоте отдаёт кадр раньше; под темп потока он бы экономил.
+            f.SetInteger(MediaFormat.KeyOperatingRate, short.MaxValue);
+            // Свои имена той же просьбы у видеоблоков Samsung и Qualcomm: незнакомые декодер пропускает.
+            f.SetInteger("vendor.rtc-ext-dec-low-latency.enable", 1);
+            f.SetInteger("vendor.qti-ext-dec-low-latency.enable", 1);
             f.SetInteger(MediaFormat.KeyColorStandard, (int)ColorStandard.Bt709);
             f.SetInteger(MediaFormat.KeyColorRange, (int)ColorRange.Limited);
             f.SetInteger(MediaFormat.KeyColorTransfer, (int)ColorTransfer.SdrVideo);
@@ -110,6 +119,7 @@ public sealed class RemoteViewer : IBridgeViewer, IGlassesScene
                     if (length > buffer.Capacity()) throw new InvalidOperationException($"Кадр {length} байт не помещается в декодер.");
                     Marshal.Copy(packet.Buffer, head, buffer.GetDirectBufferAddress(), length);
                     _metas[meta.Tag] = meta;
+                    _queued[meta.Tag] = Stopwatch.GetTimestamp();
                     codec.QueueInputBuffer(index, 0, length, meta.Tag, MediaCodecBufferFlags.None);
                 }
             output.Join(2000);
@@ -134,6 +144,7 @@ public sealed class RemoteViewer : IBridgeViewer, IGlassesScene
                 int index = codec.DequeueOutputBuffer(info, 100_000);
                 if (index < 0) continue;
                 codec.ReleaseOutputBuffer(index, true);
+                if (_queued.TryRemove((int)info.PresentationTimeUs, out long since)) { Interlocked.Add(ref _decodeTicks, Stopwatch.GetTimestamp() - since); Interlocked.Increment(ref _decodeCount); }
                 Interlocked.Increment(ref _decoded);
                 _shown((int)info.PresentationTimeUs);
             }
@@ -176,7 +187,7 @@ public sealed class RemoteViewer : IBridgeViewer, IGlassesScene
             // Поза берётся в последний момент: сеть и кодек не влияют на то, как экраны держатся на месте.
             // Нарисованное появится в очках только через несколько кадров: голову берём там, где она будет тогда.
             var ahead = _meta;
-            ahead.PredictionSeconds += (float)(DisplayFrames / _hz);
+            ahead.PredictionSeconds += (float)((_output.Front ? FrontFrames : QueuedFrames) / _hz);
             var head = _tracker.TryPredict(ahead, out var raw) ? Reprojection.Head(_meta, raw) : _meta.Head;
             var delta = Reprojection.Delta(_meta, head);
             _turn = 2 * MathF.Acos(Math.Clamp(MathF.Abs(delta.W), 0, 1)) * 180 / MathF.PI;
@@ -212,7 +223,7 @@ public sealed class RemoteViewer : IBridgeViewer, IGlassesScene
         (_frames, _decodedAt, _statsAt) = (0, decoded, now);
         if (Stopwatch.GetElapsedTime(_reportedAt, now).TotalSeconds < 10) return;
         _reportedAt = now;
-        Log.Info($"Мост: в очках рисую {_stats.Fps:F0}/с, с компьютера распаковано {_stats.DecodedFps:F0}/с (всего {decoded}), кадр {(_has ? "есть" : "не получен")}{(_hidden ? ", скрыт" : "")}.");
+        Log.Info($"Мост: в очках рисую {_stats.Fps:F0}/с, с компьютера распаковано {_stats.DecodedFps:F0}/с (всего {decoded}), кадр {(_has ? "есть" : "не получен")}, распаковка {Interlocked.Exchange(ref _decodeTicks, 0) * 1000.0 / Stopwatch.Frequency / Math.Max(1, Interlocked.Exchange(ref _decodeCount, 0)):F0} мс{(_hidden ? ", скрыт" : "")}.");
     }
 
     public void Dispose()
